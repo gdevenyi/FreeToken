@@ -30,6 +30,7 @@ from .api_models import (
 )
 from .function_call_parser import ToolCallItem
 from .generation import (
+    BACKEND_FAILED,
     DEFAULT_MAX_OUTPUT_TOKENS,
     MAX_TOKEN_ID,
     ContentDelta,
@@ -444,7 +445,7 @@ async def handle_chat_completion(
             await asyncio.gather(
                 *(state.abort_user(u) for u in uids), return_exceptions=True
             )
-        return create_error_response(str(exc), code=exc.code)
+        return _reply_error_response(str(exc), exc.code)
     if results is None:
         return _client_disconnected_response()
 
@@ -568,7 +569,7 @@ async def stream_chat_completion_chunks(
                 {
                     "error": {
                         "message": str(exc),
-                        "type": "invalid_request_error",
+                        "type": _reply_error_type(exc.code),
                         "param": None,
                         "code": exc.code,
                     }
@@ -1002,8 +1003,8 @@ async def handle_completion(
         async for ack in state.wait_for_ack(uid):
             if getattr(ack, "error", None):
                 await _abort_siblings(uid)
-                return create_error_response(
-                    ack.error, code=getattr(ack, "error_code", None)
+                return _reply_error_response(
+                    ack.error, getattr(ack, "error_code", None)
                 )
             if sample_idx == 0:
                 prompt_tokens += ack.prompt_tokens_delta
@@ -1148,13 +1149,14 @@ async def stream_completion_chunks(
         )
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
+            code = getattr(ack, "error_code", None)
             yield _sse(
                 {
                     "error": {
                         "message": ack.error,
-                        "type": "invalid_request_error",
+                        "type": _reply_error_type(code),
                         "param": None,
-                        "code": getattr(ack, "error_code", None),
+                        "code": code,
                     }
                 }
             )
@@ -1504,6 +1506,16 @@ async def handle_detokenize(req: DetokenizeRequest, state: Any):
         skip_special_tokens=req.skip_special_tokens,
     )
     return {"prompt": text}
+
+
+def _reply_error_type(code: str | None) -> str:
+    return "server_error" if code == BACKEND_FAILED else "invalid_request_error"
+
+
+def _reply_error_response(message: str, code: str | None) -> JSONResponse:
+    """A failed generation reply: a dead backend is a server fault (500), anything else a bad request."""
+    status = 500 if code == BACKEND_FAILED else 400
+    return create_error_response(message, status_code=status, err_type=_reply_error_type(code), code=code)
 
 
 def create_error_response(

@@ -1283,7 +1283,7 @@ def _classify_generation_error(exc: GenerationError) -> tuple[int, str]:
         return 529, "overloaded_error"
     if code in {"rate_limit", "rate_limit_exceeded"}:
         return 429, "rate_limit_error"
-    if code in {"internal_error", "engine_error"}:
+    if getattr(exc, "server_fault", False) or code in {"internal_error", "engine_error"}:
         return 500, "api_error"
     return 400, "invalid_request_error"
 
