@@ -23,6 +23,7 @@ from .effort import (
     probe_effort_profile,
     probe_thinking_profile,
     quantize_effort,
+    thinking_off_kwargs,
 )
 from .inline_system import (
     has_inline_system,
@@ -268,6 +269,8 @@ class TokenizeManager:
         if not isinstance(msg.text, list):
             return msg.text
         kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
+        if kwargs.get("enable_thinking") is False:
+            kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
         raw_messages = msg.text
         # When grammar-constrained decoding is active on the sampler, do not mutate
         # messages[0] with format/tool prose directives — keeping the leading system
