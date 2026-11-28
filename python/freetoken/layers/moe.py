@@ -37,6 +37,22 @@ _ENSURE_CHUNK_IDS = 32
 _SMALL_PREFILL_GROUPED_ROUTES = int(os.getenv("FREETOKEN_MOE_GROUPED_ROUTES", "160"))
 
 
+def _select_bank_rows(
+    v: torch.Tensor, idx: torch.Tensor, pad_bytes: int
+) -> torch.Tensor:
+    """Gather rows ``idx`` from bank view ``v``, preserving ``pad_bytes`` zeroed tail bytes for MMQ."""
+    if pad_bytes <= 0 or idx.numel() == 0 or v.numel() == 0:
+        return v.index_select(0, idx)
+    n = int(idx.numel())
+    row_bytes = v[0].numel() * v.element_size()
+    data_bytes = n * row_bytes
+    buf = torch.empty(data_bytes + pad_bytes, dtype=torch.uint8, device=v.device)
+    out = buf[:data_bytes].view(v.dtype).view(n, *v.shape[1:])
+    torch.index_select(v, 0, idx, out=out)
+    buf[data_bytes:].zero_()
+    return out
+
+
 class MoELayer(BaseOP):
     """Resident routed experts.
 
@@ -439,7 +455,11 @@ class OffloadMoELayer(MoELayer):
                     uniq_slots, inv = torch.unique(flat_slots, return_inverse=True)
                     mapped = inv.to(torch.int32)
                 idx = uniq_slots.long()
-                compact_views = tuple(v.index_select(0, idx) for v in pool_views)
+                pads = cache.bank_pad_bytes(self.layer_id)
+                compact_views = tuple(
+                    _select_bank_rows(v, idx, pad)
+                    for v, pad in zip(pool_views, pads)
+                )
                 compact_alphas = (
                     None
                     if pool_alphas is None

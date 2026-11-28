@@ -81,8 +81,28 @@ def test_model_is_near_its_bf16_reference():
     assert s["failed_chunks"] == [] and s["mean_kld"] < 0.2 and s["same_top"] > 0.8, s
 
 
+def _get(url: str, timeout: float = 30.0) -> tuple[int, dict]:
+    headers = {}
+    if key := os.environ.get("FREETOKEN_API_KEY"):
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read() or b"{}")
+
+
+def _model_id() -> str:
+    status, data = _get(f"{URL}/v1/models")
+    if status == 200 and data.get("data"):
+        return str(data["data"][0]["id"])
+    return "Qwen3.8-Flash-Next"
+
+
 def test_kld_chunks_leave_the_prefix_cache_alone():
     body = {
+        "model": _model_id(),
         "prompt": "The capital of France is",
         "max_tokens": 1,
         "temperature": 0,

@@ -582,6 +582,12 @@ class OffloadMoeCache:
         assert self.banks, "set_bank_sources must register the banks first"
         return self._pool_bank_views[self.pool_of_layer[layer_id]]
 
+    def bank_pad_bytes(self, layer_id: int) -> tuple[int, ...]:
+        """Per-bank MMQ tail padding in bytes required after the last row for ``layer_id``."""
+        if not self._pad_bytes:
+            return (0,) * len(self.banks)
+        return tuple(self._pad_bytes[self.layer_layout[layer_id]])
+
     def set_bank_sources(
         self,
         sources: dict[str, list[torch.Tensor]],

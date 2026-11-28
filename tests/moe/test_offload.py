@@ -860,6 +860,23 @@ def test_slot_pools_and_staging_buffers_end_in_zero_mmq_tails(wide):
         assert_zero_tails(0, cache.stage_views(0, 0))
 
 
+def test_select_bank_rows_preserves_zero_mmq_tail():
+    from freetoken.layers.moe import _select_bank_rows
+
+    src = torch.randint(1, 255, (6, 4, 32), dtype=torch.uint8)
+    idx = torch.tensor([5, 1, 3], dtype=torch.long)
+    out = _select_bank_rows(src, idx, 288)
+    assert out.shape == (3, 4, 32)
+    assert torch.equal(out, src.index_select(0, idx))
+    end = out.storage_offset() + out.numel()
+    assert out.untyped_storage().nbytes() == end + 288
+    raw = torch.empty(0, dtype=torch.uint8).set_(out.untyped_storage())
+    assert not raw[end : end + 288].any()
+    no_pad = _select_bank_rows(src, idx, 0)
+    assert torch.equal(no_pad, src.index_select(0, idx))
+    assert no_pad.untyped_storage().nbytes() == no_pad.numel()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_offload_cache_rebuild_frees_the_old_slots_first():
     from freetoken.moe.offload_cache import OffloadMoeCache
