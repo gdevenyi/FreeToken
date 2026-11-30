@@ -45,7 +45,7 @@ effect; "400" means the server refuses the request with a clear message.
 | `tools`, `tool_choice` (`auto` / `none` / `required` / named / `allowed_tools`), `parallel_tool_calls` | honoured | honoured | honoured | honoured |
 | `reasoning_effort`, `thinking`, `chat_template_kwargs` | honoured | `chat_template_kwargs` | honoured | honoured |
 | `continue_final_message` | honoured (the last assistant message is continued, no generation prompt) | honoured | honoured | no |
-| `response_format` `text` / `json_object` / `json_schema` | accepted, prompt-guided (validates `json_schema.schema`, injects format directive, strips markdown JSON fences); no grammar-constrained decoding yet; other types 400 | honoured (xgrammar / guidance) | honoured (xgrammar / outlines / llguidance) | `grammar`, `json_schema` |
+| `response_format` `json_object` / `json_schema`, `guided_*`, `structured_outputs` | honoured via grammar-constrained decoding (`pip install 'freetoken[grammar]'`: xgrammar primary, llguidance fallback); validates strict JSON Schema (`additionalProperties: false`, all properties `required`, valid `$ref`) with HTTP 400 `invalid_json_schema`; preserves KV/GDN prefix cache; defers masking across `<think>...</think>` on reasoning models; other types 400 | honoured (xgrammar / guidance) | honoured (xgrammar / outlines / llguidance) | `grammar`, `json_schema` |
 | `seed` | honoured (signed 64-bit integer `[-2^63, 2^63-1]`; non-int / bool / out-of-range is 400 `param="seed"`); vectorized batch-invariant inverse-CDF sampling across decode and speculative verify | honoured | `sampling_seed` | honoured |
 | `user`, `metadata`, `store`, `service_tier` | accepted, ignored | accepted, ignored | accepted, ignored | accepted, ignored |
 | `request_id` | honoured: becomes the response id | honoured | `rid` | `id_slot` (different meaning) |
@@ -69,7 +69,7 @@ effect; "400" means the server refuses the request with a clear message.
 | `return_tokens_as_token_ids` | honoured: `tokens` and the `top_logprobs` keys are `token_id:N`, so ids that decode to the same text stay apart | honoured | n/a | no |
 
 Set values of the vLLM fields this server does not implement (`prompt_logprobs`,
-`guided_*`, `structured_outputs`, `bad_words`) are a 400 rather than ignored; `null` / `false` / empty pass.
+`bad_words`) are a 400 rather than ignored; `null` / `false` / empty pass.
 Empty prompts and more than 256 prompts are a 400. Ids in `allowed_token_ids`, `logprob_token_ids`, `logit_bias`,
 `stop_token_ids` and token-id prompts must be below `len(tokenizer)` (a 400 otherwise).
 
@@ -108,9 +108,23 @@ FreeToken separates two determinism guarantees:
 - **Sampler determinism (always active when `seed` is passed):** Each request derives an exact 24-bit float32 uniform per step from SplitMix64`(seed, step)` and uses a single unified inverse-CDF draw across non-speculative decode (`Sampler.sample`), MTP verification (`Sampler.sample_verify`), and DFlash2 verification (`reject_with_draft_probs`). Given identical logits, the drawn token is strictly independent of batch size, slot position, concurrent traffic, and speculative draft proposals. For `n > 1`, choice `0` keeps `seed` and choice `i >= 1` uses domain-separated `mix_choice_seed(seed, i)`.
 - **End-to-end logit determinism (opt-in via `FREETOKEN_VERIFY_INVARIANT=1`):** Parallel GPU reductions (GEMMs, MoE, attention, TP AllReduce) can still vary in the lowest floating-point bits across batch sizes or 1-row decode vs. multi-row verify. Set `FREETOKEN_VERIFY_INVARIANT=1` on supported architectures (e.g., `qwen4_exp`) and compare `system_fingerprint` across runs to detect backend configuration shifts.
 
+## Structured Outputs and Strict Tool Calling
+
+Install the optional grammar extra to enable per-step vocabulary bitmasking:
+
+```bash
+pip install 'freetoken[grammar]'
+```
+
+Supported entry points (all routed through one engine-level `StructuredOutputSpec` without mutating `messages[0]`, keeping KV and GDN prefix caches intact):
+
+- **OpenAI `/v1/chat/completions` & `/v1/completions`**: `response_format` (`text`, `json_object`, `json_schema` with optional `strict: true`), `tools[].function.strict: true`, forced `tool_choice` (`required` / named function), and vLLM/SGLang guided fields (`guided_json`, `guided_regex`, `guided_choice`, `guided_grammar`, `structured_outputs`).
+- **OpenAI `/v1/responses`**: `text.format` (`text`, `json_object`, `json_schema` with optional `strict: true`, echoed on `Response.text`) and `tools[].strict: true`.
+- **Anthropic `/v1/messages`**: `output_config.format`, beta top-level `output_format` (`json_schema` with required `schema`), `tools[].strict: true`, and forced `tool_choice` (`any` / `tool`).
+- **Strict JSON Schema subset (`strict: true`)**: root must be an object, every object must set `"additionalProperties": false`, every key in `properties` must appear in `required`, and `$ref` must resolve locally (`#/$defs/...` or `#/definitions/...`). Invalid strict schemas return HTTP 400 with `code: "invalid_json_schema"`.
+- **Reasoning & Speculative Decoding**: On forced-reasoning models (`qwen3`, `deepseekv32`, `glm`, `gemma4`, `minimax_m3` enabled), logits stay unconstrained until the closing reasoning tag (`</think>`, `</mm:think>`, `<channel|>`) commits; on optional-think models (`flint`, `ricursive`, `minimax_m3` adaptive), an optional token-bounded think tag wraps the grammar. Under overlap scheduling, constrained batches drain before preparing the next bitmask (zero overhead on unconstrained traffic). Under speculative decoding (MTP & DFlash2), verify batches build exact per-slot chain bitmasks and roll back rejected drafts cleanly, and DFlash2 filters its top-K draft candidates against the active grammar.
+
 ## Not implemented, on purpose
 
-- Constrained decoding (enforcing `response_format` json / json_schema, regex, grammar): needs
-  a grammar engine on the sampling path.
 - Prompt logprobs and `echo` with `logprobs`: need the prefill logits.
 - Embeddings, reranking, scoring, audio: not generation.
