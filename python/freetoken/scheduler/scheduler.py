@@ -434,6 +434,8 @@ class Scheduler(SchedulerIOMixin):
         if getattr(self, "_grammar_compiler", None) is not None:
             self._grammar_compiler.shutdown()
         torch.cuda.synchronize(self.device)
+        self.sync_all_ranks()
+        self.engine.shutdown()
 
     @staticmethod
     def _needs_grammar_sync(last_data: ForwardData | None) -> bool:
@@ -442,9 +444,11 @@ class Scheduler(SchedulerIOMixin):
         Reads only TP-identical fields (``ChunkedReq``, ``aborted``, ``sampling_params.structured_output``)
         so all TP ranks take the exact same barrier decision.
         """
-        if last_data is None:
+        if last_data is None or not isinstance(last_data, tuple) or not last_data:
             return False
-        batch = last_data[0].batch
+        batch = getattr(last_data[0], "batch", None)
+        if batch is None:
+            return False
         return any(
             not getattr(req, "aborted", False)
             and not isinstance(req, ChunkedReq)
@@ -532,8 +536,6 @@ class Scheduler(SchedulerIOMixin):
                 logger.warning("Grammar attachment failed for uid=%d: %s", req.uid, exc)
                 req.grammar_matcher = None
                 req.grammar_waiting_reasoning_end = False
-        self.sync_all_ranks()
-        self.engine.shutdown()
 
     def _process_last_data(self, last_data: ForwardData | None) -> None:
         if last_data is None:
@@ -731,7 +733,10 @@ class Scheduler(SchedulerIOMixin):
             # EOS and stop strings win over length.
             # Overlap can advance device_len one token ahead of this host reply.
             hit_length = req.input_ids.numel() >= req.max_device_len
-            hit_natural_eos = not params.ignore_eos and token in self.eos_token_ids
+            has_structured = getattr(params, "structured_output", None) is not None
+            hit_natural_eos = (
+                not params.ignore_eos or has_structured
+            ) and token in self.eos_token_ids
             hit_stop_tok = token in params.stop_token_ids
             hit_eos = hit_natural_eos or hit_stop_tok
             matched_stop = (
@@ -761,7 +766,16 @@ class Scheduler(SchedulerIOMixin):
                         req.grammar_waiting_reasoning_end = False
                 else:
                     matcher.accept_token(token)
-                    if matcher.is_terminated():
+                    # Only rank 0 holds grammar_matcher: on TP > 1, never finish a request
+                    # from rank-0-only matcher.is_terminated() (which would desync decode_manager
+                    # across TP ranks). Both xgrammar and llguidance force EOS on the next step,
+                    # which terminates all TP ranks symmetrically via hit_natural_eos above.
+                    tp_size = getattr(
+                        getattr(self, "config", None), "tp_info", None
+                    )
+                    if matcher.is_terminated() and (
+                        tp_size is None or getattr(tp_size, "size", 1) == 1
+                    ):
                         finished = True
                         finish_reason = "stop"
                         trim_last_token = False

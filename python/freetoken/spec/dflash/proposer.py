@@ -334,17 +334,22 @@ class DFlashProposer(Proposer):
             bitmask_allows_token,
         )
 
-        vocab_size = int(self.draft_config.vocab_size)
+        default_vocab = int(self.draft_config.vocab_size)
         masked = unary_logits.clone()
         cand_cpu = candidate_ids.to("cpu")
         logits_cpu = unary_logits.float().to("cpu")
-        bm = allocate_host_bitmask(1, vocab_size, pin_memory=False)
+        bm_cache: dict[int, torch.Tensor] = {}
         neg_inf = float("-inf")
 
         for b, req in enumerate(reqs):
             matcher = getattr(req, "grammar_matcher", None)
             if matcher is None or getattr(req, "grammar_waiting_reasoning_end", False):
                 continue
+            vocab_size = int(getattr(matcher, "vocab_size", 0) or default_vocab)
+            bm = bm_cache.get(vocab_size)
+            if bm is None:
+                bm = allocate_host_bitmask(1, vocab_size, pin_memory=False)
+                bm_cache[vocab_size] = bm
             accepted = 0
             for slot in range(self.k):
                 bm.fill_(-1)
@@ -529,11 +534,21 @@ class DFlashProposer(Proposer):
     ) -> SpecProposal:
         bs = len(reqs)
         greedy = [r.sampling_params.is_greedy for r in reqs]
-        has_active_grammar = any(
-            getattr(r, "grammar_matcher", None) is not None
-            and not getattr(r, "grammar_waiting_reasoning_end", False)
-            for r in reqs
-        )
+        tp_info = getattr(self, "_tp_info", None)
+        tp_size = getattr(tp_info, "size", 1) if tp_info is not None else 1
+        if tp_size > 1:
+            # TP-symmetric predicate: req.grammar_matcher exists only on rank 0, so every
+            # rank must agree on eager vs CUDA-graph replay from TP-identical SamplingParams.
+            has_active_grammar = any(
+                getattr(r.sampling_params, "structured_output", None) is not None
+                for r in reqs
+            )
+        else:
+            has_active_grammar = any(
+                getattr(r, "grammar_matcher", None) is not None
+                and not getattr(r, "grammar_waiting_reasoning_end", False)
+                for r in reqs
+            )
         padded = (
             None
             if has_active_grammar

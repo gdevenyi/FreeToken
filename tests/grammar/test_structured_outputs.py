@@ -7,7 +7,10 @@ import asyncio
 import json
 from types import SimpleNamespace
 
-import jsonschema
+try:
+    import jsonschema
+except ImportError:  # optional dev dependency
+    jsonschema = None  # type: ignore[assignment]
 import pytest
 import torch
 from freetoken.core import Batch, Req, SamplingParams, StructuredOutputSpec
@@ -177,7 +180,8 @@ def test_json_schema_end_to_end_sampling_always_valid_json():
                 break
         text = tok.decode(out_ids)
         parsed = json.loads(text)
-        jsonschema.validate(parsed, schema)
+        if jsonschema is not None:
+            jsonschema.validate(parsed, schema)
     compiler.shutdown()
 
 
@@ -883,3 +887,367 @@ def test_llguidance_fallback_backend_json_schema_regex_and_rollback():
     assert regex_matcher.accept_token(vocab["a"])
     assert regex_matcher.accept_token(vocab["b"])
     assert regex_matcher.is_terminated() or regex_matcher.accept_token(0)
+
+
+def test_attach_grammars_for_batch_does_not_sync_or_shutdown_and_shutdown_does():
+    """Regression for Blocker 1: _attach_grammars_for_batch must never call sync_all_ranks
+    or engine.shutdown, whereas Scheduler.shutdown must still call both."""
+    from freetoken.scheduler.scheduler import Scheduler
+
+    tok = _CharVocabTokenizer()
+    vocab = len(tok)
+    compiler = GrammarCompiler(tok, vocab_size=vocab, stop_token_ids=[0])
+    spec = StructuredOutputSpec(kind="regex", payload="ab")
+
+    events: list[str] = []
+
+    def _make_sched(is_primary: bool):
+        sched = object.__new__(Scheduler)
+        sched.config = SimpleNamespace(
+            tp_info=SimpleNamespace(is_primary=lambda: is_primary, size=2),
+            speculative_num_steps=3,
+        )
+        sched.device = torch.device("cpu")
+        sched.tokenizer = tok
+        sched.eos_token_ids = (0,)
+        sched._grammar_compiler = compiler
+        sched._grammar_futures = {}
+        sched._think_end_cache = {}
+        sched.sync_all_ranks = lambda: events.append(f"sync:{is_primary}")
+        sched.engine = SimpleNamespace(
+            sampler=SimpleNamespace(vocab_size=vocab),
+            shutdown=lambda: events.append(f"shutdown:{is_primary}"),
+        )
+        return sched
+
+    r_free = _make_req(SamplingParams(temperature=0.0), uid=1)
+    r_gram = _make_req(SamplingParams(temperature=0.0, structured_output=spec), uid=2)
+    batch = Batch([r_free, r_gram], phase="decode")
+
+    s0 = _make_sched(True)
+    s1 = _make_sched(False)
+    s0._attach_grammars_for_batch(batch)
+    assert events == []
+    assert r_free.grammar_matcher is None
+    assert r_gram.grammar_matcher is not None
+
+    r_gram_r1 = _make_req(
+        SamplingParams(temperature=0.0, structured_output=spec), uid=2
+    )
+    s1._attach_grammars_for_batch(Batch([r_free, r_gram_r1], phase="decode"))
+    assert events == []
+    assert r_gram_r1.grammar_matcher is None
+
+    orig_sync = torch.cuda.synchronize
+    try:
+        torch.cuda.synchronize = lambda *_a, **_kw: None  # type: ignore[assignment]
+        s0.shutdown()
+    finally:
+        torch.cuda.synchronize = orig_sync  # type: ignore[assignment]
+    assert events == ["sync:True", "shutdown:True"]
+
+
+def test_tp2_dflash_propose_uses_symmetric_eager_path_and_preserves_seeded_drafting():
+    """Regression for Blocker 2 + PR 102/103 merge: on TP=2, both rank 0 (with grammar_matcher)
+    and rank 1 (without grammar_matcher) must agree on eager vs CUDA-graph replay while keeping
+    PR 102's non-greedy seeded drafting uniforms."""
+    tok = _CharVocabTokenizer()
+    vocab = len(tok)
+    compiler = GrammarCompiler(tok, vocab_size=vocab, stop_token_ids=[0])
+    spec = StructuredOutputSpec(kind="regex", payload="abc")
+    compiled = compiler.compile(spec)
+    a_id, b_id, c_id, x_id = (
+        tok.convert_tokens_to_ids(ch) for ch in ("a", "b", "c", "x")
+    )
+
+    graph_replays = {"r0": 0, "r1": 0}
+    seen_calls: dict[str, dict[str, object]] = {}
+
+    class _FakeGraph:
+        def __init__(self, key: str):
+            self._key = key
+
+        def replay(self) -> None:
+            graph_replays[self._key] += 1
+
+    class _FakeSelector:
+        def __init__(self, key: str):
+            self._key = key
+
+        def sample_path(self, cids, unary, pred, pending, temp, greedy, uniforms):
+            del pred, pending
+            seen_calls[self._key] = {
+                "temp": temp.tolist(),
+                "greedy": greedy.tolist(),
+                "uniforms": uniforms.clone(),
+                "unary": unary.clone(),
+            }
+            best = unary.argmax(dim=-1, keepdim=True)
+            toks = cids.gather(-1, best).squeeze(-1)
+            probs = torch.softmax(unary, dim=-1)
+            return toks, probs
+
+    class _FakeDraft:
+        def __init__(self, key: str):
+            self.candidate_selector = _FakeSelector(key)
+
+        def forward_block(self, pending, starts, rows, ring):
+            del starts, rows, ring
+            return torch.zeros(pending.shape[0] * 4, 8)
+
+        def compute_candidates(self, pred):
+            del pred
+            cids = torch.tensor(
+                [[[x_id, a_id], [x_id, b_id], [x_id, c_id]]], dtype=torch.int64
+            )
+            unary = torch.tensor(
+                [[[50.0, 1.0], [50.0, 1.0], [50.0, 1.0]]], dtype=torch.float32
+            )
+            return cids, unary
+
+    def _make_proposer(key: str, is_primary: bool):
+        p = object.__new__(DFlashProposer)
+        p.device = torch.device("cpu")
+        p.k = 3
+        p.block = 4
+        # Deliberately pass a smaller draft_config.vocab_size to verify matcher.vocab_size guard.
+        p.draft_config = SimpleNamespace(vocab_size=vocab - 8)
+        p.dflash_ring = None
+        p._graphs = {1: _FakeGraph(key)}
+        p._in = (
+            torch.zeros(1, dtype=torch.int64),
+            torch.zeros(1, dtype=torch.int64),
+            torch.zeros(1, dtype=torch.int64),
+            torch.ones(1, dtype=torch.float32),
+            torch.ones(1, dtype=torch.bool),
+            torch.zeros(1, 3, dtype=torch.float32),
+        )
+        p._out = (
+            torch.zeros(1, 3, dtype=torch.int64),
+            torch.zeros(1, 3, 2, dtype=torch.int64),
+            torch.zeros(1, 3, 2, dtype=torch.float32),
+        )
+        p.ctx = SimpleNamespace(dummy_req=SimpleNamespace(table_idx=0))
+        p._comm = None
+        p._tp_info = SimpleNamespace(is_primary=lambda: is_primary, size=2)
+        p.draft = _FakeDraft(key)
+        return p
+
+    p0 = _make_proposer("r0", True)
+    p1 = _make_proposer("r1", False)
+
+    sp_gram_seed = SamplingParams(temperature=0.8, seed=42, structured_output=spec)
+    r0 = _make_req(sp_gram_seed, uid=10)
+    r0.grammar_matcher = compiler.create_matcher(compiled)
+    r1 = _make_req(sp_gram_seed, uid=10)  # TP rank 1 has no grammar_matcher!
+
+    prop0 = p0.propose([r0], torch.tensor([0]), torch.tensor([0]))
+    prop1 = p1.propose([r1], torch.tensor([0]), torch.tensor([0]))
+
+    # Neither TP rank may enter CUDA-graph replay when structured_output is present.
+    assert graph_replays == {"r0": 0, "r1": 0}
+    # Both ranks kept seeded non-greedy drafting (greedy=False) with identical deterministic uniforms.
+    assert seen_calls["r0"]["greedy"] == [False]
+    assert seen_calls["r1"]["greedy"] == [False]
+    assert torch.equal(seen_calls["r0"]["uniforms"], seen_calls["r1"]["uniforms"])
+    # Rank 0 masked illegal candidates and produced grammar-valid drafts + draft support probs.
+    assert prop0.draft_token_ids[0].tolist() == [a_id, b_id, c_id]
+    assert prop0.draft_support_probs is not None
+    assert prop1.draft_support_probs is not None
+
+    # Unconstrained requests still replay CUDA graphs symmetrically on BOTH TP ranks.
+    r_free0 = _make_req(SamplingParams(temperature=0.8, seed=42), uid=11)
+    r_free1 = _make_req(SamplingParams(temperature=0.8, seed=42), uid=11)
+    p0.propose([r_free0], torch.tensor([0]), torch.tensor([0]))
+    p1.propose([r_free1], torch.tensor([0]), torch.tensor([0]))
+    assert graph_replays == {"r0": 1, "r1": 1}
+    compiler.shutdown()
+
+
+def test_tp2_commit_tokens_stays_symmetric_when_matcher_terminates_before_eos():
+    """Regression for Blocker 3: on TP > 1, rank-0-only matcher.is_terminated() must not
+    finish a request early before EOS, and EOS must finish both ranks even if ignore_eos=True."""
+    from freetoken.scheduler.scheduler import Scheduler
+
+    class _EarlyStopMatcher:
+        def __init__(self) -> None:
+            self.stopped = False
+
+        def accept_token(self, token_id: int) -> bool:
+            if token_id == 7:
+                self.stopped = True
+            return True
+
+        def is_terminated(self) -> bool:
+            return self.stopped
+
+    def _make_sched(tp_size: int):
+        s = object.__new__(Scheduler)
+        s.config = SimpleNamespace(tp_info=SimpleNamespace(size=tp_size))
+        s.eos_token_ids = (0,)
+        s.toolcall_anchor_id = -1
+        s.cache_manager = SimpleNamespace(note_toolcall_opener=lambda _r: None)
+        s._match_stop_str = lambda _r: None
+        return s
+
+    spec = StructuredOutputSpec(kind="json_object")
+    sp = SamplingParams(temperature=0.0, ignore_eos=True, structured_output=spec)
+
+    # TP=2: token 7 terminates matcher on rank 0, but rank 1 has no matcher -> BOTH stay unfinished.
+    s_tp2 = _make_sched(tp_size=2)
+    r0 = _make_req(sp, uid=1)
+    r0.grammar_matcher = _EarlyStopMatcher()
+    r1 = _make_req(sp, uid=1)
+    msg0, n0 = s_tp2._commit_tokens(r0, torch.tensor([7], dtype=torch.int64))
+    msg1, n1 = s_tp2._commit_tokens(r1, torch.tensor([7], dtype=torch.int64))
+    assert (msg0.finished, n0) == (False, 1)
+    assert (msg1.finished, n1) == (False, 1)
+
+    # Next step emits EOS (0): BOTH ranks terminate symmetrically despite ignore_eos=True.
+    msg0_eos, _ = s_tp2._commit_tokens(r0, torch.tensor([0], dtype=torch.int64))
+    msg1_eos, _ = s_tp2._commit_tokens(r1, torch.tensor([0], dtype=torch.int64))
+    assert msg0_eos.finished is True and msg0_eos.finish_reason == "stop"
+    assert msg1_eos.finished is True and msg1_eos.finish_reason == "stop"
+
+    # Single-rank TP=1 keeps immediate termination when matcher.is_terminated() is True.
+    s_tp1 = _make_sched(tp_size=1)
+    r_solo = _make_req(sp, uid=2)
+    r_solo.grammar_matcher = _EarlyStopMatcher()
+    msg_solo, _ = s_tp1._commit_tokens(r_solo, torch.tensor([7], dtype=torch.int64))
+    assert msg_solo.finished is True and msg_solo.finish_reason == "stop"
+
+
+def test_combined_seeded_sampling_and_grammar_verify_matches_decode():
+    """Verify PR #102 seeded inverse-CDF sampling + PR #103 grammar bitmasking produce
+    bit-identical, schema-valid tokens across decode and DFlash verify (solo and mixed)."""
+    tok = _CharVocabTokenizer()
+    vocab = len(tok)
+    compiler = GrammarCompiler(tok, vocab_size=vocab, stop_token_ids=[0])
+    schema = {
+        "type": "object",
+        "properties": {"v": {"type": "integer", "enum": [1, 2, 3, 4, 5]}},
+        "required": ["v"],
+        "additionalProperties": False,
+    }
+    spec = StructuredOutputSpec(
+        kind="json_schema", payload=json.dumps(schema), strict=True
+    )
+    compiled = compiler.compile(spec)
+    sampler = Sampler(device=torch.device("cpu"), vocab_size=vocab)
+
+    # Fixed logits for 4 consecutive positions: non-speculative decode step-by-step.
+    gen = torch.Generator().manual_seed(999)
+    step_logits = [torch.randn(1, vocab, generator=gen) * 2.0 for _ in range(4)]
+
+    sp = SamplingParams(temperature=0.9, top_p=0.95, seed=12345, structured_output=spec)
+    r_dec = _make_req(sp, uid=1)
+    r_dec.grammar_matcher = compiler.create_matcher(compiled)
+    dec_tokens: list[int] = []
+    for step in range(4):
+        b = Batch([r_dec], phase="decode")
+        args = sampler.prepare(b)
+        t = int(sampler.sample(step_logits[step].clone(), args)[0].item())
+        dec_tokens.append(t)
+        assert r_dec.grammar_matcher.accept_token(t)
+        r_dec.append_host(torch.tensor([t], dtype=torch.int32))
+        r_dec.device_len += 1
+
+    # DFlash verify with drafts matching dec_tokens[:3] (all-seeded path AND mixed with unseeded).
+    drafts_1 = torch.tensor([dec_tokens[:3]], dtype=torch.int64)
+    support_1 = drafts_1.unsqueeze(-1)
+    q_1 = torch.ones(1, 3, 1, dtype=torch.float32)
+
+    r_ver = _make_req(sp, uid=2)
+    r_ver.grammar_matcher = compiler.create_matcher(compiled)
+    b_ver = Batch([r_ver], phase="verify", rows_per_req=4)
+    args_ver = sampler.prepare(b_ver)
+    sampler.attach_verify_grammar(b_ver, args_ver, drafts_1)
+    out_ver, em_ver = reject_with_draft_probs(
+        torch.cat(step_logits, dim=0), drafts_1, support_1, q_1, args_ver, sampler
+    )
+    assert int(em_ver[0].item()) == 3
+    assert out_ver[0].tolist() == dec_tokens
+
+    # Mixed verify batch (row 0 = unseeded unconstrained, row 1 = seeded grammar-constrained).
+    r_unseeded = _make_req(SamplingParams(temperature=0.8), uid=3)
+    r_mix = _make_req(sp, uid=4)
+    r_mix.grammar_matcher = compiler.create_matcher(compiled)
+    b_mix = Batch([r_unseeded, r_mix], phase="verify", rows_per_req=4)
+    args_mix = sampler.prepare(b_mix)
+    drafts_2 = torch.tensor([[1, 2, 3], dec_tokens[:3]], dtype=torch.int64)
+    sampler.attach_verify_grammar(b_mix, args_mix, drafts_2)
+    logits_mix = torch.cat(
+        [torch.randn(4, vocab, generator=gen), torch.cat(step_logits, dim=0)], dim=0
+    )
+    support_2 = drafts_2.unsqueeze(-1)
+    q_2 = torch.ones(2, 3, 1, dtype=torch.float32)
+    out_mix, em_mix = reject_with_draft_probs(
+        logits_mix, drafts_2, support_2, q_2, args_mix, sampler
+    )
+    assert int(em_mix[1].item()) == 3
+    assert out_mix[1].tolist() == dec_tokens
+    compiler.shutdown()
+
+
+def test_tokenize_keeps_prompt_directives_when_grammar_backend_unavailable(monkeypatch):
+    """Regression for fallback bug: if neither xgrammar nor llguidance is installed,
+    TokenizeManager must retain prompt-directive injection instead of dropping guidance."""
+    from freetoken.grammar import backend as gbackend
+    from freetoken.message import TokenizeMsg
+    from freetoken.tokenizer.tokenize import TokenizeManager
+
+    class _RecordingTokenizer:
+        chat_template = "dummy"
+
+        def __init__(self) -> None:
+            self.seen_messages: list[list[dict[str, object]]] = []
+
+        def apply_chat_template(self, messages, **_kw):
+            self.seen_messages.append(messages)
+            return "rendered"
+
+    tok = _RecordingTokenizer()
+    mgr = TokenizeManager(tok)  # type: ignore[arg-type]
+
+    spec = StructuredOutputSpec(kind="json_object")
+    msg = TokenizeMsg(
+        uid=1,
+        text=[{"role": "user", "content": "hi"}],
+        sampling_params=SamplingParams(structured_output=spec),
+        response_format={"type": "json_object"},
+    )
+
+    monkeypatch.setattr(gbackend, "is_grammar_available", lambda: True)
+    mgr.render_prompt(msg)
+    assert len(tok.seen_messages[-1]) == 1  # no directive injected when backend present
+
+    monkeypatch.setattr(gbackend, "is_grammar_available", lambda: False)
+    mgr.render_prompt(msg)
+    assert len(tok.seen_messages[-1]) == 2  # directive injected when backend absent
+    assert "JSON" in str(tok.seen_messages[-1][0]["content"])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_cuda_triton_bitmask_kernel_matches_cpu_bf16_and_fp32(dtype):
+    """Verify Triton _apply_bitmask_kernel matches CPU reference at Qwen3.8 vocab size."""
+    vocab = 248320
+    gen = torch.Generator().manual_seed(7)
+    logits_cpu = torch.randn((4, vocab), generator=gen, dtype=dtype)
+    bm_cpu = allocate_host_bitmask(2, vocab)
+    bm_cpu.zero_()
+    allowed_0 = [0, 31, 32, 1024, 151935, vocab - 1]
+    allowed_1 = [1, 33, 65536, 248046, 248069]
+    for tid in allowed_0:
+        bm_cpu[0, tid >> 5] |= 1 << (tid & 31)
+    for tid in allowed_1:
+        bm_cpu[1, tid >> 5] |= 1 << (tid & 31)
+    rows_cpu = torch.tensor([1, 3], dtype=torch.int64)
+
+    ref = logits_cpu.clone()
+    apply_token_bitmask_inplace(ref, bm_cpu, rows_cpu, vocab)
+
+    out_gpu = logits_cpu.cuda()
+    apply_token_bitmask_inplace(out_gpu, bm_cpu.cuda(), rows_cpu.cuda(), vocab)
+    torch.cuda.synchronize()
+    assert torch.equal(out_gpu.cpu(), ref)

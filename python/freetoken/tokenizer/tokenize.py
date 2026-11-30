@@ -272,8 +272,18 @@ class TokenizeManager:
         # When grammar-constrained decoding is active on the sampler, do not mutate
         # messages[0] with format/tool prose directives — keeping the leading system
         # prompt byte-identical preserves GPU/host KV and GDN prefix cache hits across
-        # requests with varying schemas or tool constraints.
-        if getattr(msg.sampling_params, "structured_output", None) is None:
+        # requests with varying schemas or tool constraints. If no grammar backend is
+        # installed, fall back to prompt directives so clients do not lose guidance.
+        has_grammar_spec = (
+            getattr(msg.sampling_params, "structured_output", None) is not None
+        )
+        if has_grammar_spec:
+            from freetoken.grammar.backend import is_grammar_available
+
+            skip_directive = is_grammar_available()
+        else:
+            skip_directive = False
+        if not skip_directive:
             directive = _render_directives(
                 getattr(msg, "tool_choice_mode", None),
                 getattr(msg, "response_format", None),

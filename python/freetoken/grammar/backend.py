@@ -403,8 +403,9 @@ def _build_xgrammar_format(
 
 
 class _XGrammarMatcher(GrammarMatcher):
-    def __init__(self, inner: Any) -> None:
+    def __init__(self, inner: Any, vocab_size: int | None = None) -> None:
         self._inner = inner
+        self.vocab_size = vocab_size
 
     def fill_next_token_bitmask(self, bitmask: torch.Tensor, row_idx: int) -> None:
         self._inner.fill_next_token_bitmask(bitmask, row_idx)
@@ -499,8 +500,9 @@ class XGrammarBackend(GrammarBackend):
         self, compiled: Any, *, max_rollback_tokens: int = 32
     ) -> GrammarMatcher:
         del max_rollback_tokens
-        inner = self._xg.GrammarMatcher(compiled)
-        return _XGrammarMatcher(inner)
+        # Explicit -1 (unlimited rollback) avoids version-dependent defaults on speculative verify.
+        inner = self._xg.GrammarMatcher(compiled, max_rollback_tokens=-1)
+        return _XGrammarMatcher(inner, vocab_size=self._vocab_size)
 
 
 # --------------------------------------------------------------------------- #
@@ -509,11 +511,12 @@ class XGrammarBackend(GrammarBackend):
 
 
 class _LLGuidanceMatcher(GrammarMatcher):
-    def __init__(self, inner: Any) -> None:
+    def __init__(self, inner: Any, vocab_size: int | None = None) -> None:
         import llguidance.torch as llt
 
         self._inner = inner
         self._llt = llt
+        self.vocab_size = vocab_size
 
     def fill_next_token_bitmask(self, bitmask: torch.Tensor, row_idx: int) -> None:
         self._llt.fill_next_token_bitmask(self._inner, bitmask, index=row_idx)
@@ -573,7 +576,7 @@ class LLGuidanceBackend(GrammarBackend):
         matcher = self._llg.LLMatcher(self._ll_tok, compiled)
         if matcher.is_error():
             raise ValueError(f"llguidance grammar error: {matcher.get_error()}")
-        return _LLGuidanceMatcher(matcher)
+        return _LLGuidanceMatcher(matcher, vocab_size=self._vocab_size)
 
 
 # --------------------------------------------------------------------------- #
