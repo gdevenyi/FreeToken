@@ -1251,3 +1251,64 @@ def test_cuda_triton_bitmask_kernel_matches_cpu_bf16_and_fp32(dtype):
     apply_token_bitmask_inplace(out_gpu, bm_cpu.cuda(), rows_cpu.cuda(), vocab)
     torch.cuda.synchronize()
     assert torch.equal(out_gpu.cpu(), ref)
+
+
+def test_speculative_mid_block_eos_does_not_crash_xgrammar_and_rolls_back():
+    """Regression for live DFlash2 crash: when EOS is accepted mid-block (slot < k-1),
+    neither DFlashProposer._mask_candidates_with_grammar nor Sampler.attach_verify_grammar
+    may call fill_next_token_bitmask on a stop-terminated xgrammar matcher, and both must
+    roll back cleanly to the pre-block state."""
+    tok = _CharVocabTokenizer()
+    vocab = len(tok)
+    compiler = GrammarCompiler(tok, vocab_size=vocab, stop_token_ids=[0])
+    schema = {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "required": ["a"],
+        "additionalProperties": False,
+    }
+    spec = StructuredOutputSpec(
+        kind="json_schema", payload=json.dumps(schema), strict=True
+    )
+    compiled = compiler.compile(spec)
+    matcher = compiler.create_matcher(compiled)
+    for ch in '{"a":1':
+        assert matcher.accept_token(tok.convert_tokens_to_ids(ch))
+
+    close_id = tok.convert_tokens_to_ids("}")
+    eos_id = 0
+    x_id = tok.convert_tokens_to_ids("x")
+
+    # 1. DFlashProposer._mask_candidates_with_grammar with k=3: slot 0 = '}', slot 1 = EOS, slot 2 = 'x'.
+    p = object.__new__(DFlashProposer)
+    p.device = torch.device("cpu")
+    p.k = 3
+    p.block = 4
+    p.draft_config = SimpleNamespace(vocab_size=vocab)
+    req = _make_req(SamplingParams(temperature=0.0, structured_output=spec), uid=50)
+    req.grammar_matcher = matcher
+    cids = torch.tensor(
+        [[[x_id, close_id], [x_id, eos_id], [x_id, eos_id]]], dtype=torch.int64
+    )
+    unary = torch.tensor([[[50.0, 1.0], [50.0, 1.0], [50.0, 1.0]]], dtype=torch.float32)
+    masked = p._mask_candidates_with_grammar([req], cids, unary)
+    assert torch.isinf(masked[0, 0, 0]) and torch.isfinite(masked[0, 0, 1])
+    assert torch.isinf(masked[0, 1, 0]) and torch.isfinite(masked[0, 1, 1])
+    assert not matcher.is_terminated()  # rolled back cleanly!
+
+    # 2. Sampler.attach_verify_grammar with drafts [close_id, eos_id, x_id] (EOS at slot 1 of 3).
+    sampler = Sampler(device=torch.device("cpu"), vocab_size=vocab)
+    batch = Batch([req], phase="verify", rows_per_req=4)
+    args = sampler.prepare(batch)
+    drafts = torch.tensor([[close_id, eos_id, x_id]], dtype=torch.int64)
+    sampler.attach_verify_grammar(batch, args, drafts)
+    assert not matcher.is_terminated()  # rolled back cleanly!
+    logits = torch.zeros(4, vocab)
+    logits[:, x_id] = 50.0
+    logits[0, close_id] = 10.0
+    logits[1, eos_id] = 10.0
+    out, emitted = reject(logits, drafts, args, sampler)
+    assert out[0, 0].item() == close_id
+    assert out[0, 1].item() == eos_id
+    assert int(emitted[0].item()) >= 2
+    compiler.shutdown()

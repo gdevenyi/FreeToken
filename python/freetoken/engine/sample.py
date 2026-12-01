@@ -620,7 +620,7 @@ class Sampler:
             for slot in range(width):
                 row_slot = g_idx * width + slot
                 local_slot_rows.append(local_base + slot)
-                if not waiting:
+                if not waiting and not getattr(matcher, "stop_token_accepted", False):
                     matcher.fill_next_token_bitmask(host_bm, row_slot)
                 if slot < k and drafts_cpu is not None:
                     d_tok = int(drafts_cpu[req_idx, slot].item())
@@ -631,6 +631,12 @@ class Sampler:
                     else:
                         if matcher.accept_token(d_tok):
                             spec_accepted += 1
+                            if getattr(matcher, "stop_token_accepted", False):
+                                # Stop token already accepted at `slot`; remaining slots are
+                                # unreachable after EOS, so leave them unconstrained and stop.
+                                for rem in range(slot + 1, width):
+                                    local_slot_rows.append(local_base + rem)
+                                break
                         else:
                             # Slot `slot` already masks out d_tok (p(d_tok) == 0), so chain
                             # rejection stops here; fill remaining local_slot_rows as unconstrained

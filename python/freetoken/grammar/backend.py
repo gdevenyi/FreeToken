@@ -407,10 +407,19 @@ class _XGrammarMatcher(GrammarMatcher):
         self._inner = inner
         self.vocab_size = vocab_size
 
+    @property
+    def stop_token_accepted(self) -> bool:
+        return bool(self._inner.is_terminated())
+
     def fill_next_token_bitmask(self, bitmask: torch.Tensor, row_idx: int) -> None:
+        # xgrammar raises C++ Check failed (!IsStopTokenAccepted()) if masked after stop token.
+        if self._inner.is_terminated():
+            return
         self._inner.fill_next_token_bitmask(bitmask, row_idx)
 
     def accept_token(self, token_id: int) -> bool:
+        if self._inner.is_terminated():
+            return False
         return bool(self._inner.accept_token(int(token_id)))
 
     def rollback(self, num_tokens: int) -> None:

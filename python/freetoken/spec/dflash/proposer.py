@@ -352,6 +352,8 @@ class DFlashProposer(Proposer):
                 bm_cache[vocab_size] = bm
             accepted = 0
             for slot in range(self.k):
+                if getattr(matcher, "stop_token_accepted", False):
+                    break
                 bm.fill_(-1)
                 matcher.fill_next_token_bitmask(bm, 0)
                 cids = cand_cpu[b, slot].tolist()
@@ -372,6 +374,8 @@ class DFlashProposer(Proposer):
                 )
                 if matcher.accept_token(int(cids[best_j])):
                     accepted += 1
+                    if getattr(matcher, "stop_token_accepted", False):
+                        break
                 else:
                     break
             if accepted > 0:
