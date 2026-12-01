@@ -412,9 +412,7 @@ def _ends_with_ids(seq: list[int], suffix: tuple[int, ...]) -> bool:
 class Sampler:
     device: torch.device
     vocab_size: int
-    _grammar_host_buf: torch.Tensor | None = field(
-        default=None, init=False, repr=False
-    )
+    _grammar_host_buf: torch.Tensor | None = field(default=None, init=False, repr=False)
 
     def _get_grammar_host_buf(self, num_rows: int) -> torch.Tensor:
         from freetoken.grammar.bitmask import allocate_host_bitmask, bitmask_word_count
@@ -441,6 +439,7 @@ class Sampler:
             if (
                 p.needs_logits_processing
                 or (not is_verify and _has_active_grammar(batch.reqs[i]))
+                or getattr(batch.reqs[i], "grammar_force_eos_id", None) is not None
             )
             and getattr(batch.reqs[i], "can_decode", True)
         ]
@@ -472,6 +471,8 @@ class Sampler:
         min_ids: list[list[int]] = []
         min_left: list[int] = []
         for local, (req, p) in enumerate(picked):
+            if getattr(req, "grammar_force_eos_id", None) is not None:
+                continue
             if p.min_tokens > 0 and p.min_tokens_stop_ids:
                 # device_len, not the host ids: under overlap scheduling the previous token
                 # reaches req.input_ids only after this batch is prepared
@@ -488,8 +489,15 @@ class Sampler:
             plan.min_left = make_device_tensor(min_left, torch.int64, self.device)
             plan.min_left_host = min_left
 
-        allow = [(local, self._allowed(p)) for local, (_, p) in enumerate(picked)]
-        allow = [(local, ids) for local, ids in allow if ids]
+        allow: list[tuple[int, list[int]]] = []
+        for local, (req, p) in enumerate(picked):
+            force_eos = getattr(req, "grammar_force_eos_id", None)
+            if force_eos is not None and 0 <= int(force_eos) < self.vocab_size:
+                allow.append((local, [int(force_eos)]))
+            else:
+                ids = self._allowed(p)
+                if ids:
+                    allow.append((local, ids))
         if allow:
             plan.allow_rows = make_device_tensor(
                 [local for local, _ in allow], torch.int64, self.device
@@ -1173,9 +1181,9 @@ class Sampler:
             for j in range(width)
         ]
         uniforms = make_device_tensor(u_vals, torch.float32, dev)
-        toks = sample_impl(
-            sub_logits, sub_temps, sub_tk, sub_tp, uniforms=uniforms
-        ).to(torch.int64)
+        toks = sample_impl(sub_logits, sub_temps, sub_tk, sub_tp, uniforms=uniforms).to(
+            torch.int64
+        )
         return row_idx, toks.view(len(req_rows), width)
 
     def _probs_from_prepared(

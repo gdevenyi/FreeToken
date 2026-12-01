@@ -334,9 +334,7 @@ _VALID_THINKING_TYPES = frozenset(
 _ANTHROPIC_EFFORTS = frozenset({*_ACCEPTED_EFFORTS, "max"})
 
 
-def _parse_anthropic_output_format(
-    fmt: Any, field_name: str
-) -> dict[str, Any] | None:
+def _parse_anthropic_output_format(fmt: Any, field_name: str) -> dict[str, Any] | None:
     if fmt is None:
         return None
     if not isinstance(fmt, dict):
@@ -344,9 +342,7 @@ def _parse_anthropic_output_format(
     ftype = fmt.get("type")
     if ftype == "json_schema":
         nested = (
-            fmt.get("json_schema")
-            if isinstance(fmt.get("json_schema"), dict)
-            else fmt
+            fmt.get("json_schema") if isinstance(fmt.get("json_schema"), dict) else fmt
         )
         schema_val = nested.get("schema")
         if not isinstance(schema_val, dict):
@@ -791,6 +787,7 @@ def convert_anthropic_to_genspec(
     try:
         sp.structured_output = build_structured_output_spec(
             response_format=response_format,
+            response_format_param="output_config.format",
             tools=template_tools,
             tool_choice_mode=tool_choice_mode,
             tool_call_parser=tool_call_parser,

@@ -1312,3 +1312,596 @@ def test_speculative_mid_block_eos_does_not_crash_xgrammar_and_rolls_back():
     assert out[0, 1].item() == eos_id
     assert int(emitted[0].item()) >= 2
     compiler.shutdown()
+
+
+def _matcher_accepts_text(
+    compiler: GrammarCompiler,
+    spec: StructuredOutputSpec,
+    text: str,
+    tok: _CharVocabTokenizer,
+) -> bool:
+    compiled = compiler.compile(spec)
+    matcher = compiler.create_matcher(compiled)
+    for tid in tok.encode(text):
+        if not matcher.accept_token(tid):
+            return False
+    return matcher.accept_token(tok.eos_token_id)
+
+
+def test_schema_canonicalization_preserves_caller_property_order_and_cache_isolation():
+    """Regression for Issue #104: canonical_schema_json and _build_tool_spec must preserve
+    caller insertion order inside properties (flat, nested, $defs, discriminated anyOf,
+    const/enum objects, and strict tool parameters) while keeping cache keys distinct."""
+    from freetoken.grammar import canonical_schema_json
+
+    tok = _CharVocabTokenizer()
+    compiler = GrammarCompiler(tok, vocab_size=len(tok), stop_token_ids=[0])
+
+    # 1. Flat chain-of-thought-before-decision schema (evidence -> reason -> decision).
+    verdict_schema = {
+        "type": "object",
+        "properties": {
+            "evidence": {"type": "string"},
+            "reason": {"type": "string"},
+            "decision": {"type": "string", "enum": ["OUI", "NON", "INDETERMINE"]},
+        },
+        "required": ["evidence", "reason", "decision"],
+        "additionalProperties": False,
+    }
+    spec_v = build_structured_output_spec(
+        response_format={
+            "type": "json_schema",
+            "json_schema": {
+                "name": "verdict",
+                "strict": True,
+                "schema": verdict_schema,
+            },
+        }
+    )
+    assert spec_v is not None
+    assert _matcher_accepts_text(
+        compiler, spec_v, '{"evidence":"e","reason":"r","decision":"OUI"}', tok
+    )
+    assert not _matcher_accepts_text(
+        compiler, spec_v, '{"decision":"OUI","evidence":"e","reason":"r"}', tok
+    )
+
+    # 2. Discriminated anyOf where tag sorts alphabetically after another property.
+    disc_schema = {
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "in_codebook": {"const": True},
+                    "derivation": {"type": "string", "minLength": 1},
+                    "evidence": {"type": "string", "minLength": 5},
+                },
+                "required": ["in_codebook", "derivation", "evidence"],
+                "additionalProperties": False,
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "in_codebook": {"const": False},
+                    "derivation": {"const": ""},
+                    "evidence": {"const": ""},
+                },
+                "required": ["in_codebook", "derivation", "evidence"],
+                "additionalProperties": False,
+            },
+        ]
+    }
+    spec_d = build_structured_output_spec(
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "col", "strict": True, "schema": disc_schema},
+        }
+    )
+    assert spec_d is not None
+    assert _matcher_accepts_text(
+        compiler, spec_d, '{"in_codebook":false,"derivation":"","evidence":""}', tok
+    )
+    assert _matcher_accepts_text(
+        compiler,
+        spec_d,
+        '{"in_codebook":true,"derivation":"x","evidence":"12345"}',
+        tok,
+    )
+
+    # 3. Nested objects, $defs, property literally named "properties", and const object literal.
+    nested_schema = {
+        "$defs": {
+            "Inner": {
+                "type": "object",
+                "properties": {
+                    "zebra": {"type": "string"},
+                    "alpha": {"type": "integer"},
+                },
+                "required": ["zebra", "alpha"],
+                "additionalProperties": False,
+            }
+        },
+        "type": "object",
+        "properties": {
+            "properties": {
+                "type": "object",
+                "properties": {
+                    "second": {"$ref": "#/$defs/Inner"},
+                    "first": {"type": "string"},
+                },
+                "required": ["second", "first"],
+                "additionalProperties": False,
+            },
+            "meta": {"const": {"z_key": 1, "a_key": 2}},
+        },
+        "required": ["properties", "meta"],
+        "additionalProperties": False,
+    }
+    nested_json = canonical_schema_json(nested_schema)
+    assert nested_json.index('"zebra"') < nested_json.index('"alpha"')
+    assert nested_json.index('"second"') < nested_json.index('"first"')
+    assert nested_json.index('"z_key"') < nested_json.index('"a_key"')
+
+    # 4. Cache stability: reordered metadata keywords share key; reordered properties do not.
+    same_order_reordered_meta = {
+        "additionalProperties": False,
+        "required": ["evidence", "reason", "decision"],
+        "properties": verdict_schema["properties"],
+        "type": "object",
+    }
+    diff_prop_order = {
+        "type": "object",
+        "properties": {
+            "decision": {"type": "string", "enum": ["OUI", "NON", "INDETERMINE"]},
+            "evidence": {"type": "string"},
+            "reason": {"type": "string"},
+        },
+        "required": ["evidence", "reason", "decision"],
+        "additionalProperties": False,
+    }
+    assert canonical_schema_json(verdict_schema) == canonical_schema_json(
+        same_order_reordered_meta
+    )
+    assert canonical_schema_json(verdict_schema) != canonical_schema_json(
+        diff_prop_order
+    )
+
+    # 5. Strict tool calls preserve caller parameter property order for both JSON and qwen_xml.
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "judge",
+                "strict": True,
+                "parameters": verdict_schema,
+            },
+        }
+    ]
+    spec_json_tool = build_structured_output_spec(
+        tools=tools, tool_choice_mode="required", tool_call_parser="qwen25"
+    )
+    assert spec_json_tool is not None
+    assert _matcher_accepts_text(
+        compiler,
+        spec_json_tool,
+        '<tool_call>{"name":"judge","arguments":{"evidence":"e","reason":"r","decision":"OUI"}}</tool_call>',
+        tok,
+    )
+    assert not _matcher_accepts_text(
+        compiler,
+        spec_json_tool,
+        '<tool_call>{"name":"judge","arguments":{"decision":"OUI","evidence":"e","reason":"r"}}</tool_call>',
+        tok,
+    )
+
+    spec_xml_tool = build_structured_output_spec(
+        tools=tools, tool_choice_mode="required", tool_call_parser="qwen3_coder"
+    )
+    assert spec_xml_tool is not None
+    assert _matcher_accepts_text(
+        compiler,
+        spec_xml_tool,
+        "<tool_call><function=judge>\n"
+        "<parameter=evidence>e</parameter>\n"
+        "<parameter=reason>r</parameter>\n"
+        "<parameter=decision>OUI</parameter>\n"
+        "</function></tool_call>",
+        tok,
+    )
+    compiler.shutdown()
+
+
+def test_invalid_grammar_rejected_with_http_400_across_all_apis():
+    """Regression for Issue #105: invalid regexes, EBNF, JSON Schema patterns (including
+    xgrammar-unsupported lookaheads), and invalid strict tool schemas must return HTTP 400
+    at the API boundary rather than silently falling through to HTTP 200 unconstrained output."""
+
+    class _StubState:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(
+                max_output_tokens=64,
+                reasoning_parser=None,
+                tool_call_parser="qwen3_coder",
+                enable_cache_report=False,
+                enable_timings_report=False,
+                thinking=None,
+                anthropic_inline_system="auto",
+                max_completion_prompts=256,
+            )
+
+        def new_user(self) -> int:
+            raise AssertionError("invalid grammar must fail before scheduling")
+
+    state = _StubState()
+    bad_pattern = {
+        "type": "object",
+        "properties": {"code": {"type": "string", "pattern": "[unclosed("}},
+        "required": ["code"],
+        "additionalProperties": False,
+    }
+    bad_backref = {
+        "type": "object",
+        "properties": {"code": {"type": "string", "pattern": r"(a)\1"}},
+        "required": ["code"],
+        "additionalProperties": False,
+    }
+
+    # 1. OpenAI Chat Completions
+    chat_cases = [
+        (
+            {
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "s", "strict": True, "schema": bad_pattern},
+                },
+            },
+            "response_format",
+            "invalid_json_schema",
+        ),
+        (
+            {
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "s",
+                        "strict": True,
+                        "schema": bad_backref,
+                    },
+                },
+            },
+            "response_format",
+            "invalid_json_schema",
+        ),
+        (
+            {
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "guided_regex": "[unclosed(",
+            },
+            "guided_regex",
+            None,
+        ),
+        (
+            {
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "guided_regex": "(?=foo)bar",
+            },
+            "guided_regex",
+            None,
+        ),
+        (
+            {
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "guided_grammar": "not valid ebnf ::: (((",
+            },
+            "guided_grammar",
+            None,
+        ),
+        (
+            {
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "guided_json": bad_pattern,
+            },
+            "guided_json",
+            "invalid_json_schema",
+        ),
+        (
+            {
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "structured_outputs": {"regex": "[unclosed("},
+            },
+            "structured_outputs",
+            None,
+        ),
+        (
+            {
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": "required",
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "bad_fn",
+                            "strict": True,
+                            "parameters": bad_pattern,
+                        },
+                    }
+                ],
+            },
+            "tools",
+            "invalid_json_schema",
+        ),
+    ]
+    for payload, exp_param, exp_code in chat_cases:
+        req = ChatCompletionRequest.model_validate(payload)
+        resp = asyncio.run(OA.handle_chat_completion(req, None, state, {}))
+        assert resp.status_code == 400
+        err = json.loads(resp.body)["error"]
+        assert err["param"] == exp_param
+        assert err["code"] == exp_code
+
+    # 2. OpenAI Completions
+    for payload in (
+        {"model": "m", "prompt": "hi", "guided_regex": "[unclosed("},
+        {"model": "m", "prompt": "hi", "guided_grammar": "not valid ebnf ::: ((("},
+        {
+            "model": "m",
+            "prompt": "hi",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "s", "strict": True, "schema": bad_pattern},
+            },
+        },
+    ):
+        cmpl_req = CompletionRequest.model_validate(payload)
+        cmpl_resp = asyncio.run(OA.handle_completion(cmpl_req, None, state, {}))
+        assert cmpl_resp.status_code == 400
+
+    # 3. OpenAI Responses API
+    resp_req = RP.ResponsesRequest.model_validate(
+        {
+            "model": "m",
+            "input": "hi",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "s",
+                    "strict": True,
+                    "schema": bad_pattern,
+                }
+            },
+        }
+    )
+    resp_out = asyncio.run(RP.handle_responses(resp_req, None, state, {}))
+    assert resp_out.status_code == 400
+    assert json.loads(resp_out.body)["error"]["code"] == "invalid_json_schema"
+    assert json.loads(resp_out.body)["error"]["param"] == "text.format"
+
+    # 4. Anthropic Messages API
+    anth_req = AnthropicMessagesRequest.model_validate(
+        {
+            "model": "claude",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"format": {"type": "json_schema", "schema": bad_pattern}},
+        }
+    )
+    anth_out = asyncio.run(A.handle_anthropic_messages(anth_req, None, state, {}))
+    assert anth_out.status_code == 400
+    anth_tool_req = AnthropicMessagesRequest.model_validate(
+        {
+            "model": "claude",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "bad_fn", "input_schema": bad_pattern, "strict": True}],
+            "tool_choice": {"type": "tool", "name": "bad_fn"},
+        }
+    )
+    anth_tool_out = asyncio.run(
+        A.handle_anthropic_messages(anth_tool_req, None, state, {})
+    )
+    assert anth_tool_out.status_code == 400
+
+
+def test_llguidance_frontend_validation_and_ebnf_compile(monkeypatch):
+    """Verify llguidance fallback frontend validation and EBNF compilation via submodule."""
+    from freetoken.grammar import (
+        LLGuidanceBackend,
+        SchemaValidationError,
+        is_llguidance_installed,
+        validate_structured_output_spec,
+    )
+    from freetoken.grammar import backend as backend_mod
+
+    if not is_llguidance_installed():
+        pytest.skip("llguidance not installed")
+
+    monkeypatch.setattr(backend_mod, "is_xgrammar_installed", lambda: False)
+    backend_mod._validate_spec_with_backend.cache_clear()
+
+    # Valid GBNF compiles and validates cleanly (regression for gbnf_to_lark module import).
+    valid_ebnf = StructuredOutputSpec(
+        kind="ebnf", payload='root ::= "yes" | "no"', strict=True
+    )
+    validate_structured_output_spec(valid_ebnf)
+
+    # LLGuidanceBackend.compile handles kind="ebnf" without TypeError.
+    import llguidance
+
+    llg_stub = object.__new__(LLGuidanceBackend)
+    llg_stub._llg = llguidance
+    compiled_lark = llg_stub.compile(valid_ebnf)
+    assert isinstance(compiled_lark, str) and len(compiled_lark) > 0
+
+    # Invalid regex, invalid EBNF, and unsupported structural_tag raise SchemaValidationError.
+    with pytest.raises(SchemaValidationError):
+        build_structured_output_spec(guided_regex="[unclosed(")
+    with pytest.raises(SchemaValidationError):
+        build_structured_output_spec(guided_grammar="not valid ::: (((")
+    with pytest.raises(SchemaValidationError):
+        build_structured_output_spec(
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "strict": True,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"a": {"type": "string"}},
+                            "required": ["a"],
+                            "additionalProperties": False,
+                        },
+                    },
+                }
+            ],
+            tool_choice_mode="required",
+        )
+
+
+def test_scheduler_grammar_failure_no_retry_and_tp_symmetric_error_reply():
+    """Regression for Issue #105:
+    1. A compile failure in _attach_grammars_for_batch() must set sticky grammar_failed so
+       subsequent decode steps never re-compile synchronously.
+    2. Sampler._plan() forces eos_token_id so all TP ranks terminate symmetrically on step 0,
+       and _process_last_data() sends ErrorReplyMsg instead of DetokenizeMsg.
+    3. GrammarUnavailableError sets sticky grammar_failed without erroring the request so
+       prompt-directive fallback remains intact when freetoken[grammar] is not installed.
+    """
+    from freetoken.grammar import GrammarUnavailableError
+    from freetoken.message import DetokenizeMsg, ErrorReplyMsg
+
+    # Part 1 + 2: Unexpected runtime compile failure -> sticky guard + forced EOS + ErrorReplyMsg.
+    compile_calls = 0
+
+    class _FailingCompiler:
+        def compile(self, spec: StructuredOutputSpec):
+            nonlocal compile_calls
+            compile_calls += 1
+            raise RuntimeError("simulated runtime grammar compile failure")
+
+        def create_matcher(self, compiled, *, max_rollback_tokens: int = 32):
+            raise AssertionError("unreachable")
+
+    eos_id = 0
+    sched = object.__new__(Scheduler)
+    sched.config = SimpleNamespace(
+        tp_info=SimpleNamespace(is_primary=lambda: True, size=2),
+        speculative_num_steps=0,
+        page_size=16,
+    )
+    sched.eos_token_ids = frozenset({eos_id})
+    sched.toolcall_anchor_id = None
+    sched._grammar_compiler = _FailingCompiler()
+    sched._grammar_futures = {}
+    sched.finished_reqs = set()
+
+    bad_spec = StructuredOutputSpec(kind="ebnf", payload="bad :::", strict=True)
+    req = _make_req(
+        SamplingParams(
+            temperature=0.8,
+            min_tokens=10,
+            min_tokens_stop_ids=[eos_id],
+            structured_output=bad_spec,
+        ),
+        uid=78,
+    )
+    batch = Batch([req], phase="decode")
+    for _ in range(4):
+        sched._attach_grammars_for_batch(batch)
+
+    assert compile_calls == 1
+    assert req.grammar_failed is True
+    assert req.grammar_matcher is None
+    assert req.grammar_error is not None and "simulated runtime" in req.grammar_error
+    assert req.grammar_force_eos_id == eos_id
+
+    # Sampler._plan() overrides min_tokens and forces eos_id deterministically.
+    sampler = Sampler(device=torch.device("cpu"), vocab_size=32)
+    args = sampler.prepare(batch)
+    logits = torch.full((1, 32), 5.0)
+    logits[
+        0, eos_id
+    ] = -10.0  # model strongly prefers non-EOS, forced EOS must still win
+    sampled = sampler.sample(logits, args)
+    assert int(sampled[0].item()) == eos_id
+
+    # _process_last_data() frees req symmetrically on EOS and emits ErrorReplyMsg (no DetokenizeMsg).
+    sent_batches: list = []
+    removed: list[Req] = []
+    freed: list[Req] = []
+
+    class _NoopCtx:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *exc):
+            return False
+
+    sched.cache_manager = SimpleNamespace(
+        lazy_free_region=lambda: _NoopCtx(),
+        cache_req=lambda *a, **k: None,
+    )
+    sched.decode_manager = SimpleNamespace(
+        running_reqs=[req],
+        remove_req=lambda r: removed.append(r),
+    )
+    sched.prefill_manager = SimpleNamespace(pending_list=[])
+    sched._free_req_resources = lambda r: freed.append(r)
+    sched._kv_usage_pages = lambda: (0, 1)
+    sched._mamba_slot_usage = lambda: None
+    sched._swa_token_usage = lambda: None
+    sched._gpu_mem_bytes = lambda: 0
+    sched.status_reporter = SimpleNamespace(report_batch=lambda *a, **k: None)
+    sched.send_result = lambda msgs: sent_batches.append(list(msgs))
+
+    done_evt = SimpleNamespace(synchronize=lambda: None)
+    fwd_in = SimpleNamespace(batch=batch)
+    fwd_out = (sampled, sampled, done_evt)
+    sched._process_last_data((fwd_in, fwd_out))
+
+    assert removed == [req]
+    assert freed == [req]
+    assert len(sent_batches) == 1 and len(sent_batches[0]) == 1
+    err_msg = sent_batches[0][0]
+    assert isinstance(err_msg, ErrorReplyMsg)
+    assert not isinstance(err_msg, DetokenizeMsg)
+    assert err_msg.uid == 78
+    assert err_msg.code == "invalid_json_schema"
+    assert "simulated runtime" in err_msg.error
+
+    # Part 3: GrammarUnavailableError sets sticky grammar_failed without erroring or forcing EOS.
+    unavail_calls = 0
+
+    def _raise_unavailable():
+        nonlocal unavail_calls
+        unavail_calls += 1
+        raise GrammarUnavailableError("no grammar backend installed")
+
+    sched_unavail = object.__new__(Scheduler)
+    sched_unavail.config = SimpleNamespace(
+        tp_info=SimpleNamespace(is_primary=lambda: True, size=1),
+        speculative_num_steps=0,
+    )
+    sched_unavail.eos_token_ids = frozenset({eos_id})
+    sched_unavail._get_grammar_compiler = _raise_unavailable
+    sched_unavail._grammar_futures = {}
+
+    req_fb = _make_req(SamplingParams(structured_output=bad_spec), uid=79)
+    fb_batch = Batch([req_fb], phase="decode")
+    for _ in range(4):
+        sched_unavail._attach_grammars_for_batch(fb_batch)
+
+    assert unavail_calls == 1
+    assert req_fb.grammar_failed is True
+    assert req_fb.grammar_error is None
+    assert req_fb.grammar_force_eos_id is None

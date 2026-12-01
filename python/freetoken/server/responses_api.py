@@ -582,6 +582,7 @@ def convert_responses_to_genspec(
     try:
         sp.structured_output = build_structured_output_spec(
             response_format=response_format,
+            response_format_param="text.format",
             tools=template_tools,
             tool_choice_mode=tool_choice_mode,
             tool_call_parser=tool_call_parser,

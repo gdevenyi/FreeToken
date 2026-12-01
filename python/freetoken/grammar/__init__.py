@@ -10,6 +10,7 @@ from .backend import (
     is_grammar_available,
     is_llguidance_installed,
     is_xgrammar_installed,
+    validate_structured_output_spec,
 )
 from .bitmask import (
     allocate_host_bitmask,
@@ -46,4 +47,5 @@ __all__ = [
     "resolve_force_reasoning",
     "resolve_reasoning_grammar_mode",
     "validate_json_schema",
+    "validate_structured_output_spec",
 ]

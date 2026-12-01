@@ -12,22 +12,85 @@ from freetoken.tokenizer.tokenize import resolve_thinking_mode
 
 
 class SchemaValidationError(ValueError):
-    """Raised when a client supplies an invalid JSON Schema (mapped to HTTP 400 invalid_json_schema)."""
+    """Raised when a client supplies an invalid JSON Schema or grammar (mapped to HTTP 400)."""
 
-    def __init__(self, message: str, param: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        param: str | None = None,
+        code: str | None = "invalid_json_schema",
+    ) -> None:
         super().__init__(message)
-        self.code = "invalid_json_schema"
+        self.code = code
         self.param = param
 
 
 _VALID_JSON_TYPES = frozenset(
     {"object", "array", "string", "number", "integer", "boolean", "null"}
 )
+_ORDER_SENSITIVE_SCHEMA_MAPS = frozenset({"properties", "patternProperties"})
+_SORTED_SCHEMA_MAPS = frozenset(
+    {"$defs", "definitions", "dependentSchemas", "dependencies"}
+)
+_SUBSCHEMA_VALUE_KEYS = frozenset(
+    {"items", "additionalProperties", "contains", "not", "if", "then", "else"}
+)
+_SUBSCHEMA_LIST_KEYS = frozenset({"anyOf", "oneOf", "allOf", "prefixItems"})
+_LITERAL_SCHEMA_KEYS = frozenset({"const", "enum", "default", "examples"})
+
+
+def _canonicalize_schema_node(node: Any) -> Any:
+    """Sort JSON Schema metadata keywords for cache stability while preserving caller
+    insertion order inside ``properties``, ``patternProperties``, and literal JSON values
+    (``const``, ``enum``, ``default``, ``examples``)."""
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for key in sorted(node.keys()):
+        val = node[key]
+        if key in _ORDER_SENSITIVE_SCHEMA_MAPS and isinstance(val, dict):
+            # xgrammar and llguidance emit object fields in the exact order they appear
+            # in "properties"; never sort property names.
+            out[key] = {
+                prop_name: _canonicalize_schema_node(prop_schema)
+                for prop_name, prop_schema in val.items()
+            }
+        elif key in _SORTED_SCHEMA_MAPS and isinstance(val, dict):
+            out[key] = {
+                def_name: _canonicalize_schema_node(val[def_name])
+                for def_name in sorted(val.keys())
+            }
+        elif key in _SUBSCHEMA_VALUE_KEYS:
+            if isinstance(val, dict):
+                out[key] = _canonicalize_schema_node(val)
+            elif isinstance(val, list):
+                out[key] = [_canonicalize_schema_node(item) for item in val]
+            else:
+                out[key] = val
+        elif key in _SUBSCHEMA_LIST_KEYS and isinstance(val, list):
+            out[key] = [_canonicalize_schema_node(item) for item in val]
+        elif key in _LITERAL_SCHEMA_KEYS:
+            out[key] = val
+        elif isinstance(val, dict):
+            out[key] = _canonicalize_schema_node(val)
+        else:
+            out[key] = val
+    return out
 
 
 def canonical_schema_json(schema: dict[str, Any]) -> str:
-    """Canonical compact JSON string used as a stable grammar cache key."""
-    return json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    """Canonical compact JSON string used as a stable grammar cache key.
+
+    Preserves caller key order inside ``properties`` and ``patternProperties`` so
+    xgrammar/llguidance honor the caller's field order and distinct property orders
+    never collide in the compiled-grammar cache.
+    """
+    return json.dumps(
+        _canonicalize_schema_node(schema),
+        sort_keys=False,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
 
 
 def _resolve_local_ref(root: dict[str, Any], ref: str) -> dict[str, Any]:
@@ -357,12 +420,18 @@ def _extract_guided_spec(
     guided_choice: Any = None,
     guided_grammar: Any = None,
     structured_outputs: Any = None,
-) -> StructuredOutputSpec | None:
+) -> tuple[StructuredOutputSpec | None, str | None, str | None]:
+    from_so = False
     if isinstance(structured_outputs, dict) and structured_outputs:
+        from_so = True
         if structured_outputs.get("json") is not None:
             guided_json = structured_outputs["json"]
         elif structured_outputs.get("json_object"):
-            return StructuredOutputSpec(kind="json_object", payload="", strict=False)
+            return (
+                StructuredOutputSpec(kind="json_object", payload="", strict=False),
+                "structured_outputs",
+                None,
+            )
         elif structured_outputs.get("regex") is not None:
             guided_regex = structured_outputs["regex"]
         elif structured_outputs.get("choice") is not None:
@@ -390,7 +459,7 @@ def _extract_guided_spec(
         and val != {}
     ]
     if not specified:
-        return None
+        return None, None, None
     if len(specified) > 1:
         raise SchemaValidationError(
             f"Specify at most one guided decoding constraint, got: {', '.join(specified)}",
@@ -398,44 +467,64 @@ def _extract_guided_spec(
         )
 
     if guided_json is not None and guided_json is not False and guided_json != "":
+        param = "structured_outputs" if from_so else "guided_json"
         if isinstance(guided_json, str):
             try:
                 parsed = json.loads(guided_json)
             except json.JSONDecodeError as exc:
                 raise SchemaValidationError(
-                    f"guided_json string must be valid JSON: {exc}", param="guided_json"
+                    f"guided_json string must be valid JSON: {exc}", param=param
                 ) from exc
         else:
             parsed = guided_json
-        validate_json_schema(parsed, strict=False, param="guided_json")
-        return StructuredOutputSpec(
-            kind="json_schema", payload=canonical_schema_json(parsed), strict=False
+        validate_json_schema(parsed, strict=False, param=param)
+        return (
+            StructuredOutputSpec(
+                kind="json_schema", payload=canonical_schema_json(parsed), strict=False
+            ),
+            param,
+            "invalid_json_schema",
         )
     if guided_regex is not None and guided_regex is not False and guided_regex != "":
+        param = "structured_outputs" if from_so else "guided_regex"
         if not isinstance(guided_regex, str):
             raise SchemaValidationError(
-                "guided_regex must be a string", param="guided_regex"
+                "guided_regex must be a string", param=param, code=None
             )
-        return StructuredOutputSpec(kind="regex", payload=guided_regex, strict=True)
+        return (
+            StructuredOutputSpec(kind="regex", payload=guided_regex, strict=True),
+            param,
+            None,
+        )
     if guided_choice is not None and guided_choice is not False and guided_choice != []:
+        param = "structured_outputs" if from_so else "guided_choice"
         if not isinstance(guided_choice, list):
             raise SchemaValidationError(
-                "guided_choice must be a list of strings", param="guided_choice"
+                "guided_choice must be a list of strings", param=param, code=None
             )
-        return StructuredOutputSpec(
-            kind="regex", payload=_choice_to_regex(guided_choice), strict=True
+        return (
+            StructuredOutputSpec(
+                kind="regex", payload=_choice_to_regex(guided_choice), strict=True
+            ),
+            param,
+            None,
         )
     if (
         guided_grammar is not None
         and guided_grammar is not False
         and guided_grammar != ""
     ):
+        param = "structured_outputs" if from_so else "guided_grammar"
         if not isinstance(guided_grammar, str):
             raise SchemaValidationError(
-                "guided_grammar must be an EBNF string", param="guided_grammar"
+                "guided_grammar must be an EBNF string", param=param, code=None
             )
-        return StructuredOutputSpec(kind="ebnf", payload=guided_grammar, strict=True)
-    return None
+        return (
+            StructuredOutputSpec(kind="ebnf", payload=guided_grammar, strict=True),
+            param,
+            None,
+        )
+    return None, None, None
 
 
 def _build_tool_spec(
@@ -478,25 +567,27 @@ def _build_tool_spec(
         entries.append(
             {
                 "name": name,
-                "parameters": params,
+                "parameters": _canonicalize_schema_node(params),
                 "strict": strict_flag,
             }
         )
     if not entries:
         return None
 
+    # Envelope keys are pre-sorted for cache stability; sort_keys=False preserves
+    # caller property order inside each tool's parameters schema.
     payload = {
+        "at_least_one": forced,
         "mode": "tool_call",
         "parser": (tool_call_parser or "qwen25").lower(),
-        "tool_choice_mode": tool_choice_mode or "auto",
-        "at_least_one": forced,
         "stop_after_first": bool(disable_parallel_tool_use),
+        "tool_choice_mode": tool_choice_mode or "auto",
         "tools": entries,
     }
     return StructuredOutputSpec(
         kind="structural_tag",
         payload=json.dumps(
-            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            payload, sort_keys=False, separators=(",", ":"), ensure_ascii=False
         ),
         strict=has_strict,
     )
@@ -505,6 +596,7 @@ def _build_tool_spec(
 def build_structured_output_spec(
     *,
     response_format: dict[str, Any] | None = None,
+    response_format_param: str = "response_format",
     guided_json: Any = None,
     guided_regex: Any = None,
     guided_choice: Any = None,
@@ -523,7 +615,7 @@ def build_structured_output_spec(
         reasoning_parser, chat_template_kwargs, tools
     )
 
-    spec = _extract_guided_spec(
+    spec, origin_param, origin_code = _extract_guided_spec(
         guided_json=guided_json,
         guided_regex=guided_regex,
         guided_choice=guided_choice,
@@ -535,28 +627,46 @@ def build_structured_output_spec(
         rtype = response_format.get("type")
         if rtype == "json_object":
             spec = StructuredOutputSpec(kind="json_object", payload="", strict=False)
+            origin_param = response_format_param
+            origin_code = None
         elif rtype == "json_schema":
             js = response_format.get("json_schema")
             container = js if isinstance(js, dict) else response_format
             schema = container.get("schema")
             strict = bool(container.get("strict", False))
-            validate_json_schema(schema, strict=strict, param="response_format")
+            validate_json_schema(schema, strict=strict, param=response_format_param)
             spec = StructuredOutputSpec(
                 kind="json_schema",
                 payload=canonical_schema_json(schema),
                 strict=strict,
             )
+            origin_param = response_format_param
+            origin_code = "invalid_json_schema"
 
     if spec is None:
         spec = _build_tool_spec(
             tools, tool_choice_mode, tool_call_parser, disable_parallel_tool_use
         )
+        if spec is not None:
+            origin_param = "tools"
+            origin_code = "invalid_json_schema"
 
     if spec is None:
         return None
 
     if opt_think is not None:
-        return _wrap_optional_think(spec, opt_think)
-    if defer_tag is not None:
+        spec = _wrap_optional_think(spec, opt_think)
+    elif defer_tag is not None:
         spec.defer_until_tag = defer_tag
+
+    from freetoken.grammar.backend import validate_structured_output_spec
+
+    try:
+        validate_structured_output_spec(spec)
+    except Exception as exc:
+        raise SchemaValidationError(
+            f"Invalid structured output grammar: {exc}",
+            param=origin_param,
+            code=origin_code,
+        ) from exc
     return spec

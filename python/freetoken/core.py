@@ -243,6 +243,10 @@ class Req:
     grammar_matcher: Any = field(default=None, init=False, repr=False)
     grammar_waiting_reasoning_end: bool = field(default=False, init=False, repr=False)
     grammar_think_end_ids: tuple[int, ...] = field(default=(), init=False, repr=False)
+    grammar_failed: bool = field(default=False, init=False, repr=False)
+    grammar_error: str | None = field(default=None, init=False, repr=False)
+    grammar_error_sent: bool = field(default=False, init=False, repr=False)
+    grammar_force_eos_id: int | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         assert self.input_ids.is_cpu

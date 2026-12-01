@@ -499,28 +499,44 @@ class Scheduler(SchedulerIOMixin):
     def _submit_grammar_compile(self, uid: int, spec: Any) -> None:
         if not self.config.tp_info.is_primary():
             return
+        from freetoken.grammar.backend import is_grammar_available
+
+        if not is_grammar_available():
+            return
         try:
             compiler = self._get_grammar_compiler()
             fut = compiler.compile_async(spec)
             self._grammar_futures[uid] = (spec, fut)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed to submit grammar compilation for uid=%d: %s", uid, exc)
+            logger.warning(
+                "Failed to submit grammar compilation for uid=%d: %s", uid, exc
+            )
 
     def _attach_grammars_for_batch(self, batch: Batch) -> None:
         if not self.config.tp_info.is_primary():
             return
-        max_rollback = max(32, int(getattr(self.config, "speculative_num_steps", 0) or 0) + 4)
+        from freetoken.grammar.backend import GrammarUnavailableError
+
+        max_rollback = max(
+            32, int(getattr(self.config, "speculative_num_steps", 0) or 0) + 4
+        )
         futures = getattr(self, "_grammar_futures", None)
         for req in batch.reqs:
             if not getattr(req, "can_decode", True):
                 continue
             spec = getattr(req.sampling_params, "structured_output", None)
-            if spec is None or getattr(req, "grammar_matcher", None) is not None:
+            if (
+                spec is None
+                or getattr(req, "grammar_matcher", None) is not None
+                or getattr(req, "grammar_failed", False)
+            ):
                 continue
             try:
                 compiler = self._get_grammar_compiler()
                 entry = futures.pop(req.uid, None) if futures is not None else None
-                compiled = entry[1].result() if entry is not None else compiler.compile(spec)
+                compiled = (
+                    entry[1].result() if entry is not None else compiler.compile(spec)
+                )
                 req.grammar_matcher = compiler.create_matcher(
                     compiled, max_rollback_tokens=max_rollback
                 )
@@ -532,10 +548,24 @@ class Scheduler(SchedulerIOMixin):
                     if end_ids:
                         req.grammar_think_end_ids = end_ids
                         req.grammar_waiting_reasoning_end = True
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Grammar attachment failed for uid=%d: %s", req.uid, exc)
+            except GrammarUnavailableError as exc:
+                logger.warning(
+                    "Grammar backend unavailable for uid=%d (using prompt fallback): %s",
+                    req.uid,
+                    exc,
+                )
+                req.grammar_failed = True
                 req.grammar_matcher = None
                 req.grammar_waiting_reasoning_end = False
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Grammar attachment failed for uid=%d: %s", req.uid, exc)
+                req.grammar_failed = True
+                req.grammar_error = f"Grammar compilation failed: {exc}"
+                req.grammar_matcher = None
+                req.grammar_waiting_reasoning_end = False
+                eos_ids = getattr(self, "eos_token_ids", None) or ()
+                if eos_ids:
+                    req.grammar_force_eos_id = min(int(t) for t in eos_ids)
 
     def _process_last_data(self, last_data: ForwardData | None) -> None:
         if last_data is None:
@@ -546,7 +576,7 @@ class Scheduler(SchedulerIOMixin):
         copy_done.synchronize()
         # tokens are on the host from here: the per-request timings' token stamps
         now = time.perf_counter()
-        reply: list[DetokenizeMsg] = []
+        reply: list[DetokenizeMsg | ErrorReplyMsg] = []
         new_finished_reqs: set[Req] = set()
         generated = None
         with self.cache_manager.lazy_free_region():
@@ -596,12 +626,28 @@ class Scheduler(SchedulerIOMixin):
                             req.sampling_params.logprob_token_ids,
                         )
                     req.stats.stamp_token(now)
-                    reply.append(msg)
-                    # a timings_per_token request gets the snapshot on every reply, growing
-                    if msg.finished or req.sampling_params.timings_per_token:
-                        msg.timings = req.stats.finish(
-                            req.input_ids.numel() - req.prompt_len
+                    if getattr(req, "grammar_error", None):
+                        tp_info = getattr(
+                            getattr(self, "config", None), "tp_info", None
                         )
+                        if tp_info is None or getattr(tp_info, "size", 1) == 1:
+                            msg.finished = True
+                        if not getattr(req, "grammar_error_sent", False):
+                            req.grammar_error_sent = True
+                            reply.append(
+                                ErrorReplyMsg(
+                                    uid=req.uid,
+                                    error=req.grammar_error,
+                                    code="invalid_json_schema",
+                                )
+                            )
+                    elif not getattr(req, "grammar_error_sent", False):
+                        reply.append(msg)
+                        # a timings_per_token request gets the snapshot on every reply, growing
+                        if msg.finished or req.sampling_params.timings_per_token:
+                            msg.timings = req.stats.finish(
+                                req.input_ids.numel() - req.prompt_len
+                            )
                     finished = msg.finished
 
                     # NOTE: overlap scheduling may make the request freed twice, skip second free
@@ -631,6 +677,8 @@ class Scheduler(SchedulerIOMixin):
             mamba_used, mamba_total = mamba_slots or (0, 0)
             swa_used, swa_total = swa_tokens or (0, 0)
             for m in reply:
+                if not isinstance(m, DetokenizeMsg):
+                    continue
                 m.kv_used_pages = used
                 m.kv_total_pages = total
                 m.mamba_used_slots = mamba_used
@@ -655,7 +703,7 @@ class Scheduler(SchedulerIOMixin):
         self,
         batch: Batch,
         output,
-        reply: list[DetokenizeMsg],
+        reply: list[DetokenizeMsg | ErrorReplyMsg],
         new_finished_reqs: set[Req],
     ) -> int:
         """Commit each request's accepted tokens, return the slots its rejected rows took, then the target state; returns the tokens committed."""
@@ -687,10 +735,26 @@ class Scheduler(SchedulerIOMixin):
             req.stats.draft_n += k
             req.stats.draft_n_accepted += min(n, emitted)
             self.cache_manager.stats.note_accept(cached, n)
-            reply.append(msg)
-            # a timings_per_token request gets the snapshot on every reply, growing
-            if msg.finished or req.sampling_params.timings_per_token:
-                msg.timings = req.stats.finish(req.input_ids.numel() - req.prompt_len)
+            if getattr(req, "grammar_error", None):
+                tp_info = getattr(getattr(self, "config", None), "tp_info", None)
+                if tp_info is None or getattr(tp_info, "size", 1) == 1:
+                    msg.finished = True
+                if not getattr(req, "grammar_error_sent", False):
+                    req.grammar_error_sent = True
+                    reply.append(
+                        ErrorReplyMsg(
+                            uid=req.uid,
+                            error=req.grammar_error,
+                            code="invalid_json_schema",
+                        )
+                    )
+            elif not getattr(req, "grammar_error_sent", False):
+                reply.append(msg)
+                # a timings_per_token request gets the snapshot on every reply, growing
+                if msg.finished or req.sampling_params.timings_per_token:
+                    msg.timings = req.stats.finish(
+                        req.input_ids.numel() - req.prompt_len
+                    )
             req.commit_pending(n)
             self.cache_manager.rollback_tail(req, req.cached_len, cached + k + 1)
             counts.append(n)
@@ -770,9 +834,7 @@ class Scheduler(SchedulerIOMixin):
                     # from rank-0-only matcher.is_terminated() (which would desync decode_manager
                     # across TP ranks). Both xgrammar and llguidance force EOS on the next step,
                     # which terminates all TP ranks symmetrically via hit_natural_eos above.
-                    tp_size = getattr(
-                        getattr(self, "config", None), "tp_info", None
-                    )
+                    tp_size = getattr(getattr(self, "config", None), "tp_info", None)
                     if matcher.is_terminated() and (
                         tp_size is None or getattr(tp_size, "size", 1) == 1
                     ):
@@ -1120,6 +1182,8 @@ class Scheduler(SchedulerIOMixin):
             req.grammar_matcher = None
         if getattr(req, "grammar_waiting_reasoning_end", False):
             req.grammar_waiting_reasoning_end = False
+        if getattr(req, "grammar_force_eos_id", None) is not None:
+            req.grammar_force_eos_id = None
         if (g_futs := getattr(self, "_grammar_futures", None)) is not None:
             g_futs.pop(req.uid, None)
         if self.spec is not None:

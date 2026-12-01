@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import json
 import threading
@@ -571,9 +572,9 @@ class LLGuidanceBackend(GrammarBackend):
         if spec.kind == "regex":
             return self._llg.LLMatcher.grammar_from_regex(spec.payload)
         if spec.kind == "ebnf":
-            return self._llg.LLMatcher.grammar_from_lark(
-                self._llg.gbnf_to_lark(spec.payload)
-            )
+            from llguidance.gbnf_to_lark import gbnf_to_lark
+
+            return self._llg.LLMatcher.grammar_from_lark(gbnf_to_lark(spec.payload))
         raise ValueError(
             f"llguidance backend does not support kind={spec.kind!r}; install xgrammar via `pip install 'freetoken[grammar]'`"
         )
@@ -663,3 +664,72 @@ class GrammarCompiler:
 
     def shutdown(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)
+
+
+@functools.lru_cache(maxsize=512)
+def _validate_spec_with_backend(
+    backend_name: str, kind: str, payload: str, strict: bool
+) -> None:
+    """Tokenizer-free frontend parse/compile check cached for valid specs."""
+    if kind == "json_object":
+        return
+    if backend_name == "xgrammar":
+        import xgrammar
+        from xgrammar import structural_tag as st
+
+        if kind == "json_schema":
+            xgrammar.Grammar.from_json_schema(
+                payload, any_whitespace=True, strict_mode=strict
+            )
+            return
+        if kind == "regex":
+            xgrammar.Grammar.from_regex(payload)
+            return
+        if kind == "ebnf":
+            xgrammar.Grammar.from_ebnf(payload)
+            return
+        if kind == "structural_tag":
+            payload_obj = json.loads(payload)
+            fmt = _build_xgrammar_format(payload_obj, None, st, None)
+            xgrammar.Grammar.from_structural_tag(st.StructuralTag(format=fmt))
+            return
+        raise ValueError(f"Unsupported StructuredOutputSpec.kind: {kind!r}")
+
+    if backend_name == "llguidance":
+        import llguidance
+
+        if kind == "json_schema":
+            grammar = llguidance.LLMatcher.grammar_from_json_schema(payload)
+        elif kind == "regex":
+            grammar = llguidance.LLMatcher.grammar_from_regex(payload)
+        elif kind == "ebnf":
+            from llguidance.gbnf_to_lark import gbnf_to_lark
+
+            grammar = llguidance.LLMatcher.grammar_from_lark(gbnf_to_lark(payload))
+        else:
+            raise ValueError(
+                f"llguidance backend does not support kind={kind!r}; "
+                "install xgrammar via `pip install 'freetoken[grammar]'`"
+            )
+        err = llguidance.LLMatcher.validate_grammar(grammar)
+        if err:
+            raise ValueError(err)
+        return
+
+
+def validate_structured_output_spec(spec: StructuredOutputSpec) -> None:
+    """Validate ``spec`` against the active grammar backend without needing a tokenizer.
+
+    No-op when neither ``xgrammar`` nor ``llguidance`` is installed so prompt-directive
+    fallback remains intact. Raises ``ValueError`` (or backend parse errors) when the
+    grammar cannot be parsed or compiled.
+    """
+    if is_xgrammar_installed():
+        backend_name = "xgrammar"
+    elif is_llguidance_installed():
+        backend_name = "llguidance"
+    else:
+        return
+    _validate_spec_with_backend(
+        backend_name, spec.kind, spec.payload, bool(spec.strict)
+    )
