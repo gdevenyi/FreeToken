@@ -1905,3 +1905,108 @@ def test_scheduler_grammar_failure_no_retry_and_tp_symmetric_error_reply():
     assert req_fb.grammar_failed is True
     assert req_fb.grammar_error is None
     assert req_fb.grammar_force_eos_id is None
+
+
+def test_tp2_dflash_propose_replays_cuda_graph_for_grammar_batches():
+    """Verify DFlashProposer replays captured CUDA graphs for grammar-constrained batches
+    on both TP ranks and applies rank-0 candidate grammar filtering post-graph."""
+    tok = _CharVocabTokenizer()
+    vocab = len(tok)
+    compiler = GrammarCompiler(tok, vocab_size=vocab, stop_token_ids=[0])
+    spec = StructuredOutputSpec(kind="regex", payload="abc")
+    compiled = compiler.compile(spec)
+    a_id, b_id, c_id, x_id = (
+        tok.convert_tokens_to_ids(ch) for ch in ("a", "b", "c", "x")
+    )
+
+    graph_replays = {"r0": 0, "r1": 0}
+    seen_uniforms: dict[str, torch.Tensor] = {}
+
+    class _FakeSelector:
+        def __init__(self, key: str):
+            self._key = key
+
+        def sample_path(self, cids, unary, pred, pending, temp, greedy, uniforms):
+            del pred, pending, temp, greedy
+            seen_uniforms[self._key] = uniforms.clone()
+            best = unary.argmax(dim=-1, keepdim=True)
+            toks = cids.gather(-1, best).squeeze(-1)
+            probs = torch.softmax(unary, dim=-1)
+            return toks, probs
+
+    class _NoEagerDraft:
+        def __init__(self, key: str):
+            self.candidate_selector = _FakeSelector(key)
+
+        def forward_block(self, *args, **kwargs):
+            raise AssertionError(
+                "must replay captured CUDA graph instead of eager forward"
+            )
+
+        def compute_candidates(self, *args, **kwargs):
+            raise AssertionError(
+                "must replay captured CUDA graph instead of eager candidates"
+            )
+
+    def _make_proposer(key: str, is_primary: bool):
+        p = object.__new__(DFlashProposer)
+        p.device = torch.device("cpu")
+        p.k = 3
+        p.block = 4
+        p.hidden = 8
+        p.dtype = torch.float32
+        p.draft_config = SimpleNamespace(vocab_size=vocab)
+        p.dflash_ring = None
+        p._in = (
+            torch.zeros(2, dtype=torch.int64),
+            torch.zeros(2, dtype=torch.int64),
+            torch.zeros(2, dtype=torch.int64),
+            torch.ones(2, dtype=torch.float32),
+            torch.ones(2, dtype=torch.bool),
+            torch.zeros(2, 3, dtype=torch.float32),
+        )
+        p._out = (
+            torch.zeros(2, 3, dtype=torch.int64),
+            torch.zeros(2, 3, 2, dtype=torch.int64),
+            torch.zeros(2, 3, 2, dtype=torch.float32),
+        )
+        p._graph_grammar_bufs = (
+            torch.zeros(2, 3, 8, dtype=torch.float32),
+            torch.zeros(2, 3, 2, dtype=torch.float32),
+        )
+
+        class _FakeGraph:
+            def replay(self) -> None:
+                graph_replays[key] += 1
+                # Populate captured graph outputs as if DFlash forward + LM head ran.
+                p._out[1][0].copy_(
+                    torch.tensor([[x_id, a_id], [x_id, b_id], [x_id, c_id]])
+                )
+                p._graph_grammar_bufs[1][0].copy_(
+                    torch.tensor([[50.0, 1.0], [50.0, 1.0], [50.0, 1.0]])
+                )
+
+        p._graphs = {2: _FakeGraph()}
+        p.ctx = SimpleNamespace(dummy_req=SimpleNamespace(table_idx=0))
+        p._comm = None
+        p._tp_info = SimpleNamespace(is_primary=lambda: is_primary, size=2)
+        p.draft = _NoEagerDraft(key)
+        return p
+
+    p0 = _make_proposer("r0", True)
+    p1 = _make_proposer("r1", False)
+
+    sp = SamplingParams(temperature=0.8, seed=42, structured_output=spec)
+    r0 = _make_req(sp, uid=20)
+    r0.grammar_matcher = compiler.create_matcher(compiled)
+    r1 = _make_req(sp, uid=20)  # TP rank 1 has no grammar_matcher
+
+    prop0 = p0.propose([r0], torch.tensor([0]), torch.tensor([0]))
+    prop1 = p1.propose([r1], torch.tensor([0]), torch.tensor([0]))
+
+    assert graph_replays == {"r0": 1, "r1": 1}
+    assert prop0.draft_token_ids[0].tolist() == [a_id, b_id, c_id]
+    assert prop0.draft_support_probs is not None
+    assert prop1.draft_support_probs is not None
+    assert torch.equal(seen_uniforms["r0"], seen_uniforms["r1"])
+    compiler.shutdown()

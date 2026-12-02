@@ -282,6 +282,7 @@ class DFlashProposer(Proposer):
         self.dflash_ring = self.window = self.aux_buf = None
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._inject_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._graph_grammar_bufs: tuple[torch.Tensor, torch.Tensor] | None = None
         state = self.draft.state_dict()
         size = sum(t.nbytes for t in state.values()) / 2**20
         logger.info_rank0(
@@ -312,6 +313,7 @@ class DFlashProposer(Proposer):
     def detach(self, *, keep_kv: bool) -> None:
         # the ring is keyed by table row and position, not by KV slot, and a rebuild finds no request running
         self._graphs, self._inject_graphs = {}, {}
+        self._graph_grammar_bufs = None
         self.dflash_ring = self.window = self.aux_buf = None
         self._seen.clear()
         super().detach(keep_kv=keep_kv)
@@ -382,24 +384,19 @@ class DFlashProposer(Proposer):
                 matcher.rollback(accepted)
         return masked
 
-    def _draft(
+    def _select_and_sync(
         self,
-        pending,
-        starts,
-        rows,
-        temperature,
-        greedy,
+        candidate_ids: torch.Tensor,
+        unary_logits: torch.Tensor,
+        pred: torch.Tensor,
+        pending: torch.Tensor,
+        temperature: torch.Tensor,
+        greedy: torch.Tensor,
         uniforms: torch.Tensor | None = None,
         *,
         reqs: list[Req] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        hidden = self.draft.forward_block(pending, starts, rows, self.dflash_ring)
-        # row 0 of each block is the pending token; rows 1..k predict the drafts
-        pred = hidden.view(pending.shape[0], self.block, -1)[:, 1:]
-        candidate_ids, unary_logits = self.draft.compute_candidates(pred)
-        if reqs is not None and (
-            self._tp_info is None or self._tp_info.is_primary()
-        ):
+        if reqs is not None and (self._tp_info is None or self._tp_info.is_primary()):
             unary_logits = self._mask_candidates_with_grammar(
                 reqs, candidate_ids, unary_logits
             )
@@ -416,6 +413,49 @@ class DFlashProposer(Proposer):
                 else torch.zeros(tokens.shape, dtype=torch.int32, device=tokens.device)
             )
             tokens = self._comm.all_reduce(tokens_i32).to(tokens.dtype)
+        return tokens, candidate_ids, q
+
+    def _draft_with_candidates(
+        self,
+        pending,
+        starts,
+        rows,
+        temperature,
+        greedy,
+        uniforms: torch.Tensor | None = None,
+        *,
+        reqs: list[Req] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        hidden = self.draft.forward_block(pending, starts, rows, self.dflash_ring)
+        # row 0 of each block is the pending token; rows 1..k predict the drafts
+        pred = hidden.view(pending.shape[0], self.block, -1)[:, 1:]
+        candidate_ids, unary_logits = self.draft.compute_candidates(pred)
+        tokens, candidate_ids, q = self._select_and_sync(
+            candidate_ids,
+            unary_logits,
+            pred,
+            pending,
+            temperature,
+            greedy,
+            uniforms,
+            reqs=reqs,
+        )
+        return tokens, candidate_ids, q, pred, unary_logits
+
+    def _draft(
+        self,
+        pending,
+        starts,
+        rows,
+        temperature,
+        greedy,
+        uniforms: torch.Tensor | None = None,
+        *,
+        reqs: list[Req] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        tokens, candidate_ids, q, _, _ = self._draft_with_candidates(
+            pending, starts, rows, temperature, greedy, uniforms, reqs=reqs
+        )
         return tokens, candidate_ids, q
 
     def _inject(
@@ -455,6 +495,12 @@ class DFlashProposer(Proposer):
             torch.zeros(max_bs, k, top_k, dtype=torch.int64, device=dev),
             torch.zeros(max_bs, k, top_k, dtype=torch.float32, device=dev),
         )
+        # Static post-graph buffers for grammar-constrained candidate filtering so constrained
+        # and mixed batches still replay the captured DFlash transformer + LM-head graph.
+        self._graph_grammar_bufs = (
+            torch.zeros(max_bs, k, self.hidden, dtype=self.dtype, device=dev),
+            torch.zeros(max_bs, k, top_k, dtype=torch.float32, device=dev),
+        )
         n = max_bs * self.block
         self._inject_in = (
             torch.zeros(n, dtype=torch.int32, device=dev),  # positions
@@ -463,8 +509,13 @@ class DFlashProposer(Proposer):
         )
 
         def draft(bs: int) -> None:
-            for out, got in zip(self._out, self._draft(*(t[:bs] for t in self._in))):
+            tokens, cand, q, pred, unary = self._draft_with_candidates(
+                *(t[:bs] for t in self._in)
+            )
+            for out, got in zip(self._out, (tokens, cand, q)):
                 out[:bs].copy_(got)
+            self._graph_grammar_bufs[0][:bs].copy_(pred)
+            self._graph_grammar_bufs[1][:bs].copy_(unary)
 
         def inject(bs: int) -> None:
             n = bs * self.block
@@ -495,7 +546,9 @@ class DFlashProposer(Proposer):
         keeping exact target-deterministic verify invariance in ``reject_with_draft_probs``.
         """
         if all(greedy):
-            return torch.zeros(total_rows, self.k, dtype=torch.float32, device=self.device)
+            return torch.zeros(
+                total_rows, self.k, dtype=torch.float32, device=self.device
+            )
         seeded_idx: list[int] = []
         seeded_vals: list[list[float]] = []
         has_unseeded = False
@@ -553,10 +606,11 @@ class DFlashProposer(Proposer):
                 and not getattr(r, "grammar_waiting_reasoning_end", False)
                 for r in reqs
             )
+        has_graph_grammar_bufs = getattr(self, "_graph_grammar_bufs", None) is not None
         padded = (
-            None
-            if has_active_grammar
-            else next((b for b in sorted(self._graphs) if b >= bs), None)
+            next((b for b in sorted(self._graphs) if b >= bs), None)
+            if (not has_active_grammar or has_graph_grammar_bufs)
+            else None
         )
         total = padded or bs
         pad = total - bs
@@ -600,6 +654,18 @@ class DFlashProposer(Proposer):
             g_uniforms[:padded].copy_(uniforms)
             self._graphs[padded].replay()
             tokens, cand, q = (t[:bs] for t in self._out)
+            if has_active_grammar and self._graph_grammar_bufs is not None:
+                pred_buf, unary_buf = self._graph_grammar_bufs
+                tokens, cand, q = self._select_and_sync(
+                    cand,
+                    unary_buf[:bs],
+                    pred_buf[:bs],
+                    bonus[:bs],
+                    g_temps[:bs],
+                    g_flags[:bs],
+                    g_uniforms[:bs],
+                    reqs=reqs,
+                )
         return SpecProposal(tokens) if all(greedy) else SpecProposal(tokens, cand, q)
 
     # ------------------------------------------------------------------ target features
