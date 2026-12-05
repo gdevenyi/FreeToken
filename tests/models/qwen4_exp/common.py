@@ -12,7 +12,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from freetoken.distributed import set_tp_info, try_get_tp_info
 
 EOS = 7
@@ -95,8 +94,16 @@ def hf_config(
 def toy_hf_config(num_layers: int = 4, **text_overrides) -> SimpleNamespace:
     """The small-geometry config the PLE/skeleton tests share (hidden 128, head_dim 64)."""
     return hf_config(
-        num_layers=num_layers, head_dim=64, num_kv=1, index_head_dim=64, index_heads=2,
-        budget=16, hidden=128, max_position=4096, rope_theta=10000.0, **text_overrides,
+        num_layers=num_layers,
+        head_dim=64,
+        num_kv=1,
+        index_head_dim=64,
+        index_heads=2,
+        budget=16,
+        hidden=128,
+        max_position=4096,
+        rope_theta=10000.0,
+        **text_overrides,
     )
 
 
@@ -123,7 +130,7 @@ def parsed_config(**kwargs):
 
 
 def fresh_ctx(page_size: int = 64, **fields):
-    import freetoken.core as core
+    from freetoken import core
     from freetoken.core import Context, set_global_ctx
 
     core._GLOBAL_CTX = None  # test-only: each scenario builds its own ctx
@@ -174,7 +181,9 @@ class Fixture:
             num_speculative_tokens=num_speculative_tokens,
         )
         self.page_table = torch.zeros(
-            (self.num_req_slots, num_pages * page_size), dtype=torch.int32, device=self.device
+            (self.num_req_slots, num_pages * page_size),
+            dtype=torch.int32,
+            device=self.device,
         )
         self.page_table[max_running_req].fill_(num_pages * page_size)  # dummy page
         self.ctx = fresh_ctx(
@@ -194,7 +203,9 @@ class Fixture:
         return attn
 
     def allocate(self, table_idx: int, cached_len: int, device_len: int) -> None:
-        for page in range(-(-cached_len // self.page_size), -(-device_len // self.page_size)):
+        for page in range(
+            -(-cached_len // self.page_size), -(-device_len // self.page_size)
+        ):
             base = self._free.pop(0) * self.page_size
             columns = slice(page * self.page_size, (page + 1) * self.page_size)
             self.page_table[table_idx, columns] = torch.arange(
@@ -212,12 +223,18 @@ class Fixture:
 
     def step(self, req: SimpleNamespace, rows: int = 1) -> None:
         self.allocate(req.table_idx, req.device_len, req.device_len + rows)
-        req.cached_len, req.device_len, req.extend_len = req.device_len, req.device_len + rows, rows
+        req.cached_len, req.device_len, req.extend_len = (
+            req.device_len,
+            req.device_len + rows,
+            rows,
+        )
 
     def batch(self, reqs, phase: str) -> SimpleNamespace:
         positions = torch.cat(
             [
-                torch.arange(r.cached_len, r.device_len, dtype=torch.int32, device=self.device)
+                torch.arange(
+                    r.cached_len, r.device_len, dtype=torch.int32, device=self.device
+                )
                 for r in reqs
             ]
         )
@@ -254,7 +271,7 @@ def selection_spy(monkeypatch, backend) -> dict:
 
     def spy(self, index, md, slot):
         indices = original(self, index, md, slot)
-        seen["indices"] = indices.clone()
+        seen["indices"] = indices[:, : self.select_width].clone()
         return indices
 
     monkeypatch.setattr(QSASparseAttnBackend, "_select", spy)
@@ -291,11 +308,24 @@ NVIDIA_NVFP4 = {
     "quant_algo": "MIXED_PRECISION",
     "quant_method": "modelopt",
     "quantized_layers": {
-        **{f"model.language_model.layers.{i}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16} for i in range(48)},
-        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding": {"quant_algo": "FP8"},
+        **{
+            f"model.language_model.layers.{i}.mlp.experts": {
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+            }
+            for i in range(48)
+        },
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding": {
+            "quant_algo": "FP8"
+        },
         "mtp.layers.0.mlp.experts": {"quant_algo": "FP8_PB_WO", "group_size": 128},
     },
-    "ignore": ["lm_head", "model.language_model.embed_tokens", "model.language_model.layers.0.mlp.shared_expert*", "model.visual*"],
+    "ignore": [
+        "lm_head",
+        "model.language_model.embed_tokens",
+        "model.language_model.layers.0.mlp.shared_expert*",
+        "model.visual*",
+    ],
 }
 
 # Qwen/Qwen3.8-Flash-Next-FP8: 128x128 block-fp8 experts, everything else listed in modules_to_not_convert
@@ -324,22 +354,51 @@ def mixed_precision_quant(gdn_layers, attn_layers, moe_layers) -> dict:
         "quant_method": "modelopt",
         "quant_algo": "MIXED_PRECISION",
         "quantized_layers": {
-            **{f"{LM}.layers.{i}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16} for i in moe_layers},
-            **{f"{LM}.layers.{i}.linear_attn.{p}": {"quant_algo": "FP8_PB_WO", "group_size": 128}
-               for i in gdn_layers for p in ("in_proj_qkv", "in_proj_z", "out_proj")},
-            **{f"{LM}.layers.{i}.self_attn.{p}_proj": {"quant_algo": "FP8_PB_WO", "group_size": 128}
-               for i in attn_layers for p in "qkvo"},
+            **{
+                f"{LM}.layers.{i}.mlp.experts": {
+                    "quant_algo": "NVFP4",
+                    "group_size": 16,
+                }
+                for i in moe_layers
+            },
+            **{
+                f"{LM}.layers.{i}.linear_attn.{p}": {
+                    "quant_algo": "FP8_PB_WO",
+                    "group_size": 128,
+                }
+                for i in gdn_layers
+                for p in ("in_proj_qkv", "in_proj_z", "out_proj")
+            },
+            **{
+                f"{LM}.layers.{i}.self_attn.{p}_proj": {
+                    "quant_algo": "FP8_PB_WO",
+                    "group_size": 128,
+                }
+                for i in attn_layers
+                for p in "qkvo"
+            },
         },
         "ignore": [
-            "model.embed_tokens", "mtp.*", "model.mtp.*", "*.mlp.gate*", "*.mlp.shared_expert.*",
-            "*.mlp.shared_expert_gate*", "*hyper_connection*", "*.ple.*", "model.visual.*",
-            "model.language_model.embed_tokens", "lm_head", "*.self_attn.indexer*",
+            "model.embed_tokens",
+            "mtp.*",
+            "model.mtp.*",
+            "*.mlp.gate*",
+            "*.mlp.shared_expert.*",
+            "*.mlp.shared_expert_gate*",
+            "*hyper_connection*",
+            "*.ple.*",
+            "model.visual.*",
+            "model.language_model.embed_tokens",
+            "lm_head",
+            "*.self_attn.indexer*",
         ],
     }
 
 
 # lovedheart/Qwen3.8-Flash-Next-NVFP4-FP8, trimmed to layers 0 (GDN) and 3 (attention)
-LOVEDHEART_NVFP4_FP8 = mixed_precision_quant(gdn_layers=(0,), attn_layers=(3,), moe_layers=(0, 3))
+LOVEDHEART_NVFP4_FP8 = mixed_precision_quant(
+    gdn_layers=(0,), attn_layers=(3,), moe_layers=(0, 3)
+)
 
 
 def install_quant_config(model_path: str) -> None:
@@ -349,7 +408,9 @@ def install_quant_config(model_path: str) -> None:
     from freetoken.utils import cached_load_hf_config
 
     hf = cached_load_hf_config(model_path)
-    set_quant_config(checkpoint_quant_config(model_path, hf, get_model_spec(hf.architectures[0])))
+    set_quant_config(
+        checkpoint_quant_config(model_path, hf, get_model_spec(hf.architectures[0]))
+    )
 
 
 def meta_state_dict(model_path: str) -> dict[str, torch.Tensor]:
@@ -363,8 +424,13 @@ def meta_state_dict(model_path: str) -> dict[str, torch.Tensor]:
 
     if try_get_tp_info() is None:
         set_tp_info(rank=0, size=1)
-    config = EngineConfig(model_path=model_path, tp_info=try_get_tp_info(), dtype=torch.bfloat16, moe_strategy="offload",
-                          mm=MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)))
+    config = EngineConfig(
+        model_path=model_path,
+        tp_info=try_get_tp_info(),
+        dtype=torch.bfloat16,
+        moe_strategy="offload",
+        mm=MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)),
+    )
     object.__setattr__(config.model_config, "moe_strategy", "offload")
     object.__setattr__(config.model_config, "decode_target", _decode_target(config))
     saved = rotary._ROPE_DEVICE

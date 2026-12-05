@@ -149,6 +149,7 @@ def _qsa_mqa_paged_rows_kernel(
     stride_cache_dim,
     stride_table_req,
     stride_table_page,
+    stride_tile_map,
     stride_logits_row,
     num_tiles,
     num_columns,
@@ -175,7 +176,7 @@ def _qsa_mqa_paged_rows_kernel(
     """
     tile = tl.program_id(0)
     row0 = tl.load(tile_map_ptr + tile)
-    nrows = tl.load(tile_map_ptr + num_tiles + tile)
+    nrows = tl.load(tile_map_ptr + stride_tile_map + tile)
     dims = tl.arange(0, BLOCK_D)
     lanes = tl.arange(0, ROWS)
     row_live = lanes < nrows
@@ -321,8 +322,15 @@ def qsa_mqa_paged_rows(
         raise ValueError(
             f"QSA scoring supports bf16, fp16, or packed fp8 (uint8), got query={q.dtype} keys={k_cache.dtype}"
         )
-    if tile_map.ndim != 2 or tile_map.shape[0] != 2 or tile_map.dtype != torch.int32:
-        raise ValueError("QSA tile map must be [2, tiles] int32")
+    if (
+        tile_map.ndim != 2
+        or tile_map.shape[0] != 2
+        or tile_map.dtype != torch.int32
+        or tile_map.stride(1) != 1
+    ):
+        raise ValueError(
+            "QSA tile map must be [2, tiles] int32 with unit column stride"
+        )
     if rows_per_tile < 16 or rows_per_tile & (rows_per_tile - 1):
         raise ValueError("rows_per_tile must be a power of two >= 16 (the dot's N)")
     score_divisor = math.sqrt(q.shape[2]) if score_scale is None else score_scale
@@ -332,7 +340,9 @@ def qsa_mqa_paged_rows(
         return logits, visible_blocks
     BLOCK_N = 64
     BLOCK_D = max(16, triton.next_power_of_2(q.shape[2]))
-    tiles_per_program = 8
+    # Small tile counts (verify batches bs=1..8 or short prefills) need finer column
+    # parallelism to saturate all SMs, matching qsa_mqa_paged's rows<=32 heuristic.
+    tiles_per_program = 1 if tiles <= 16 else 8
     _qsa_mqa_paged_rows_kernel[
         (tiles, triton.cdiv(columns, BLOCK_N * tiles_per_program))
     ](
@@ -353,6 +363,7 @@ def qsa_mqa_paged_rows(
         k_cache.stride(3),
         page_table.stride(0),
         page_table.stride(1),
+        tile_map.stride(0),
         logits.stride(0),
         tiles,
         columns,

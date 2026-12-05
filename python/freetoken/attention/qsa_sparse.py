@@ -56,8 +56,46 @@ _SCORE_ROWS = 16  # prefill query rows per score program (qsa_mqa_paged_rows)
 
 
 TORCH_TOPK_ENV = "FREETOKEN_QSA_TORCH_TOPK"
+FI_ATTEND_ENV = "FREETOKEN_QSA_FI_ATTEND"
 # KVSTATS selection statistics: a selected token more than this far behind its query row counts as old
 QSA_SELECTION_AGES = (16384, 65536, 262144)
+
+
+def _resolve_fi_qsa_attend(
+    device: torch.device,
+    dtype: torch.dtype,
+    kv_format_name: str,
+    head_dim: int,
+    group_size: int,
+) -> Callable | None:
+    """FlashInfer native SM80-SM90 CUDA QSA sparse paged attention (nvfp4/bf16 + fused output_gate)."""
+    if os.getenv(FI_ATTEND_ENV, "1").strip().lower() in ("0", "false", "no", "off"):
+        logger.info(f"qsa_sparse attend: triton ({FI_ATTEND_ENV}=0)")
+        return None
+    if (
+        device.type != "cuda"
+        or torch.version.hip is not None
+        or dtype != torch.bfloat16
+        or kv_format_name not in ("nvfp4", "none")
+        or head_dim != 256
+        or not (1 <= group_size <= 16)
+    ):
+        return None
+    try:
+        cap = torch.cuda.get_device_capability(device)
+    except (RuntimeError, AssertionError):
+        return None
+    if not ((8, 0) <= cap <= (9, 0)):
+        return None
+    try:
+        from flashinfer.sparse import qsa_sparse_paged_attention as fi_qsa_attend
+    except (ImportError, RuntimeError) as exc:
+        logger.info(f"qsa_sparse attend: triton (flashinfer unavailable: {exc})")
+        return None
+    logger.info(
+        f"qsa_sparse attend: flashinfer CUDA ({kv_format_name}, sm_{cap[0]}{cap[1]}, fused output_gate)"
+    )
+    return fi_qsa_attend
 
 
 def _resolve_block_topk() -> Callable | None:
@@ -99,8 +137,8 @@ class QSASparseMetadata(BaseAttnMetadata):
     k_rope_cache:     torch.Tensor | None = None  # [T, rotary_dim] float32
     # Prefill scoring: row-tile maps per (start, end) row chunk, built by the first QSA layer.
     score_tiles:      dict | None = None
-    # Row tiles only for prefill: a verify graph captured with a tile map would keep the address of a map freed with the
-    # capture batch (the warmup and the capture share this metadata object), and its replay would read freed memory.
+    # Static graph-staged verify row-tile map ([2, bs] int32) for speculative verify (rows_per_req > 1).
+    verify_tile_map:  torch.Tensor | None = None
     is_prefill:       bool = False
     # fmt: on
 
@@ -156,6 +194,23 @@ class QSASparseAttnBackend(BaseAttnBackend):
             ).to(self.device)
 
         self._block_topk_kernel = _resolve_block_topk()
+        from freetoken.distributed import get_tp_info
+        from freetoken.utils import div_even
+
+        tp = get_tp_info()
+        local_q = div_even(config.num_qo_heads, tp.size)
+        local_kv = div_even(config.num_kv_heads, tp.size, allow_replicate=True)
+        self._fi_attend = _resolve_fi_qsa_attend(
+            self.device,
+            self.dtype,
+            self.kvcache.kv_format.name,
+            self.head_dim,
+            local_q // local_kv,
+        )
+        self.supports_fused_output_gate = self._fi_attend is not None
+        self._indices_width = (
+            self.select_width + 1 if self._fi_attend is not None else self.select_width
+        )
         # decode staging (static buffers under CUDA graphs; eager decode snapshots per step)
         self._graph: dict[str, torch.Tensor] = {}
         self.capture_bs: list[int] = []
@@ -247,11 +302,12 @@ class QSASparseAttnBackend(BaseAttnBackend):
         return get_global_ctx().page_table[:, :: self.page_size]
 
     def _scores_in_row_tiles(self, md: QSASparseMetadata) -> bool:
-        """Prefill scores several query rows of a request per program; decode and verify keep the one-row kernel.
-
-        Only prefill: a captured graph (decode or a speculative verify) would bake in the address of the host-built
-        tile map, which lives on the capture batch's metadata and is freed with it."""
-        return md.is_prefill and self.index_heads == 4
+        """Score several query rows of one request per program for prefill and graph-staged
+        speculative verify (whose static ``verify_tile_map`` keeps a fixed address across
+        warmup, capture, and every replay)."""
+        return self.index_heads == 4 and (
+            md.is_prefill or md.verify_tile_map is not None
+        )
 
     def _block_table(self, table_idx: torch.Tensor) -> torch.Tensor:
         return (
@@ -275,6 +331,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
         md.ring_slots = self._graph["table_idx"][:bs]
         md.token_to_req = self._graph["token_to_req"][: bs * self._capture_rows_per_req]
         md.cu_seqlens = self._graph["cu_seqlens"][: bs + 1]
+        vtm = self._graph.get("verify_tile_map")
+        md.verify_tile_map = vtm[:, :bs] if vtm is not None else None
 
     def _snapshot_decode(self, md: QSASparseMetadata, batch: Batch) -> None:
         """Eager decode (not graph-staged): this step's rows, once per forward. The live
@@ -312,6 +370,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
         index,  # models.qwen4_exp.attention.QSAIndexerInputs
         layer_id: int,
         batch: Batch,
+        *,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
 
@@ -329,11 +389,61 @@ class QSASparseAttnBackend(BaseAttnBackend):
 
         self._update_index_cache(index, md, slot)
         indices = self._select(index, md, slot)
+        k_cache = self.kvcache.k_cache(layer_id)
+        v_cache = self.kvcache.v_cache(layer_id)
+        if self._fi_attend is not None and output_gate is not None:
+            out = torch.empty_like(q)
+            if self.kvcache.kv_format.name == "nvfp4":
+                pages, page_size, kv_heads, _ = k_cache.shape
+                sf_shape = (pages, page_size, kv_heads, self.head_dim // 16)
+                k_sf = (
+                    self.kvcache.k_scale(layer_id)
+                    .view(sf_shape)
+                    .view(torch.float8_e4m3fn)
+                )
+                v_sf = (
+                    self.kvcache.v_scale(layer_id)
+                    .view(sf_shape)
+                    .view(torch.float8_e4m3fn)
+                )
+                return self._fi_attend(
+                    q,
+                    k_cache,
+                    v_cache,
+                    indices,
+                    md.block_table,
+                    md.token_to_req,
+                    md.is_prefill,
+                    out=out,
+                    k_scale=1.0,
+                    v_scale=1.0,
+                    output_gate=output_gate,
+                    k_sf=k_sf,
+                    v_sf=v_sf,
+                    backend="default",
+                )
+            return self._fi_attend(
+                q,
+                k_cache,
+                v_cache,
+                indices,
+                md.block_table,
+                md.token_to_req,
+                md.is_prefill,
+                out=out,
+                output_gate=output_gate,
+                backend="default",
+            )
+        triton_indices = (
+            indices[:, : self.select_width]
+            if indices.shape[1] != self.select_width
+            else indices
+        )
         return qsa_sparse_paged_attention(
             q,
-            self.kvcache.k_cache(layer_id),
-            self.kvcache.v_cache(layer_id),
-            indices,
+            k_cache,
+            v_cache,
+            triton_indices,
             md.block_table,
             md.token_to_req,
             torch.empty_like(q),
@@ -459,7 +569,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
         )
         cmp_pages = self._cmp_pages(slot)
         columns = md.block_table.shape[1] * self.cmp_page_size
-        indices = self._scratch("indices", rows, self.select_width, dtype=torch.int32)
+        indices = self._scratch("indices", rows, self._indices_width, dtype=torch.int32)
         rows_per_chunk = max(1, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1))
         row_tiles = self._scores_in_row_tiles(md)
         for start in range(0, rows, rows_per_chunk):
@@ -467,17 +577,20 @@ class QSASparseAttnBackend(BaseAttnBackend):
             chunk = slice(start, end)
             logits = self._scratch("logits", end - start, columns, dtype=torch.float32)
             visible = self._scratch("visible", end - start, dtype=torch.int32)
+            tile_map: torch.Tensor | None = None
             if row_tiles:
-                # Prefill: several query rows of one request per program (decode, which a
-                # graph may capture, keeps the one-row kernel). Same scores bit for bit.
-                if md.score_tiles is None:
-                    md.score_tiles = {}
-                tile_map = md.score_tiles.get((start, end))
-                if tile_map is None:
-                    tile_map = qsa_score_tile_map(
-                        md.qo_indptr_cpu, start, end, _SCORE_ROWS, self.device
-                    )
-                    md.score_tiles[(start, end)] = tile_map
+                if md.verify_tile_map is not None and start == 0 and end == rows:
+                    tile_map = md.verify_tile_map
+                elif md.is_prefill:
+                    if md.score_tiles is None:
+                        md.score_tiles = {}
+                    tile_map = md.score_tiles.get((start, end))
+                    if tile_map is None:
+                        tile_map = qsa_score_tile_map(
+                            md.qo_indptr_cpu, start, end, _SCORE_ROWS, self.device
+                        )
+                        md.score_tiles[(start, end)] = tile_map
+            if tile_map is not None:
                 qsa_mqa_paged_rows(
                     q_index[chunk],
                     cmp_pages,
@@ -604,13 +717,24 @@ class QSASparseAttnBackend(BaseAttnBackend):
             "logits": empty(chunk, columns, dtype=torch.float32),
             "visible": empty(rows, dtype=torch.int32),
             "blocks": empty(rows, self.block_topk, dtype=torch.int32),
-            "indices": empty(rows, self.select_width, dtype=torch.int32),
+            "indices": empty(rows, self._indices_width, dtype=torch.int32),
             "pooled": empty(rows, self.index_head_dim, dtype=self.dtype),
             "first_pos": empty(rows, dtype=torch.int32),
             "q_index": empty(
                 rows, self.index_heads, self.index_head_dim, dtype=self.index_dtype
             ),
         }
+        if rows_per_req > 1 and rows_per_req <= _SCORE_ROWS and self.index_heads == 4:
+            self._graph["verify_tile_map"] = torch.stack(
+                [
+                    torch.arange(max_bs, dtype=torch.int32, device=self.device)
+                    * rows_per_req,
+                    torch.full(
+                        (max_bs,), rows_per_req, dtype=torch.int32, device=self.device
+                    ),
+                ],
+                dim=0,
+            )
         if topk_scratch:
             self._graph["topk_scratch"] = empty(chunk, topk_scratch, dtype=torch.int32)
 
@@ -642,7 +766,11 @@ class QSASparseAttnBackend(BaseAttnBackend):
         """The last QSA layer's selected token indices of a decode or verify step, rows ``[0, rows)``; None
         without the static decode buffers (graphs off), where each step's selection is a transient."""
         buffer = self._graph.get("indices")
-        return buffer[:rows] if buffer is not None and rows <= buffer.shape[0] else None
+        return (
+            buffer[:rows, : self.select_width]
+            if buffer is not None and rows <= buffer.shape[0]
+            else None
+        )
 
 
 def qsa_selection_stats(

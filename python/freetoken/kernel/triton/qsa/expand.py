@@ -28,6 +28,7 @@ def _expand_qsa_indices_kernel(
     TOKEN_TOPK: tl.constexpr,
     OUTPUT_WIDTH: tl.constexpr,
     COLUMN_BLOCK: tl.constexpr,
+    WRITE_COUNT: tl.constexpr = False,
 ) -> None:
     # row * stride can overflow int32 for large row counts.
     row = tl.program_id(0).to(tl.int64)
@@ -80,6 +81,24 @@ def _expand_qsa_indices_kernel(
         tl.where(valid, token, -1),
         mask=(row < rows) & (columns < OUTPUT_WIDTH),
     )
+    if WRITE_COUNT:
+        if (tl.program_id(1) == 0) and (row < rows):
+            req_ok = (request >= 0) & (request < num_requests)
+            valid_tail = tl.minimum(
+                tl.maximum(sequence_length - tail_start, 0),
+                tl.minimum(tail_count, COMPRESS_RATIO - 1),
+            )
+            count = tl.where(
+                req_ok & (sequence_length > 0),
+                tl.minimum(expanded_count + valid_tail, OUTPUT_WIDTH),
+                0,
+            )
+            tl.store(
+                output_ptr
+                + row * stride_output_row
+                + OUTPUT_WIDTH * stride_output_column,
+                count.to(tl.int32),
+            )
 
 
 def expand_qsa_block_indices(
@@ -99,7 +118,11 @@ def expand_qsa_block_indices(
     output_width = token_topk + compress_ratio - 1
     if block_indices.shape != (query_positions.numel(), block_topk):
         raise ValueError("QSA compressed top-k has an invalid shape")
-    if out.shape != (block_indices.shape[0], output_width):
+    if out.shape == (block_indices.shape[0], output_width):
+        write_count = False
+    elif out.shape == (block_indices.shape[0], output_width + 1):
+        write_count = True
+    else:
         raise ValueError("QSA expansion output has an invalid shape")
     if not block_indices.shape[0]:
         return out
@@ -123,6 +146,7 @@ def expand_qsa_block_indices(
         TOKEN_TOPK=token_topk,
         OUTPUT_WIDTH=output_width,
         COLUMN_BLOCK=column_block,
+        WRITE_COUNT=write_count,
         num_warps=4,
     )
     return out

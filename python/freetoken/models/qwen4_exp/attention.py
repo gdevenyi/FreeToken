@@ -215,7 +215,6 @@ class Qwen4ExpAttention(BaseOP):
         qg, k, v = self.qkv_proj.forward(x).split(self._qkv_split, dim=-1)
         qg = qg.view(-1, self._local_num_q, self.head_dim * 2)
         q = qg[..., : self.head_dim].contiguous()
-        gate = qg[..., self.head_dim :].reshape(-1, self._local_qo_dim)
         k = k.contiguous().view(-1, self._local_num_kv, self.head_dim)
         v = v.contiguous()
         self.q_norm.forward_inplace(q)
@@ -226,15 +225,29 @@ class Qwen4ExpAttention(BaseOP):
             k.view(-1, self._local_kv_dim),
         )
         index = self.indexer.forward(x)
-        o = get_global_ctx().attn_backend.qsa_forward(
-            q.view(-1, self._local_num_q, self.head_dim),
-            k,
-            v,
-            index,
-            self.layer_id,
-            batch,
-        )
-        gated = o.reshape(-1, self._local_qo_dim) * torch.sigmoid(gate)
+        backend = get_global_ctx().attn_backend
+        if getattr(backend, "supports_fused_output_gate", False):
+            gate = qg[..., self.head_dim :].contiguous()
+            gated = backend.qsa_forward(
+                q.view(-1, self._local_num_q, self.head_dim),
+                k,
+                v,
+                index,
+                self.layer_id,
+                batch,
+                output_gate=gate,
+            ).reshape(-1, self._local_qo_dim)
+        else:
+            gate = qg[..., self.head_dim :].reshape(-1, self._local_qo_dim)
+            o = backend.qsa_forward(
+                q.view(-1, self._local_num_q, self.head_dim),
+                k,
+                v,
+                index,
+                self.layer_id,
+                batch,
+            )
+            gated = o.reshape(-1, self._local_qo_dim) * torch.sigmoid(gate)
         return self.o_proj.forward(gated)
 
 

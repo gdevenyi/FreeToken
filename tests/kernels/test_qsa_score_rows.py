@@ -182,3 +182,46 @@ def test_rows_kernel_fp8_is_bitwise_the_one_row_kernel(rows_per_tile):
     fp8_case = (q_fp8, cache_fp8, table, t2r, pos, seq, qo, columns)
     old, new = _run_both(fp8_case, 0, q_fp8.shape[0], rows_per_tile)
     _assert_same(old, new)
+
+
+@requires_cuda
+@pytest.mark.parametrize("use_fp8", [False, True])
+def test_rows_kernel_strided_verify_tile_map_slice(use_fp8):
+    """Static graph-staged verify_tile_map[:, :bs] (stride(0) > bs) matches one-row scoring bit for bit."""
+    from freetoken.kernel.triton.qsa import qsa_mqa_paged, qsa_mqa_paged_rows
+
+    bs, max_bs, rows_per_req = 3, 8, 5
+    q, cache, table, t2r, pos, seq, _qo, columns = _case(
+        [15000, 4096, 8192],
+        [rows_per_req] * bs,
+        seed=199 + int(use_fp8),
+        with_invalid=True,
+    )
+    if use_fp8:
+        q = q.to(torch.float8_e4m3fn).view(torch.uint8)
+        cache = cache.to(torch.float8_e4m3fn).view(torch.uint8)
+    full_map = torch.stack(
+        [
+            torch.arange(max_bs, dtype=torch.int32, device=q.device) * rows_per_req,
+            torch.full((max_bs,), rows_per_req, dtype=torch.int32, device=q.device),
+        ],
+        dim=0,
+    )
+    sliced_map = full_map[:, :bs]
+    assert sliced_map.stride(0) == max_bs and sliced_map.shape == (2, bs)
+
+    rows = bs * rows_per_req
+    lo = torch.full((rows, columns), float("nan"), dtype=torch.float32, device=q.device)
+    vo = torch.full((rows,), -7, dtype=torch.int32, device=q.device)
+    qsa_mqa_paged(q, cache, table, t2r, pos, seq, RATIO, lo, vo)
+
+    ln = torch.full((rows, columns), float("nan"), dtype=torch.float32, device=q.device)
+    vn = torch.full((rows,), -7, dtype=torch.int32, device=q.device)
+    qsa_mqa_paged_rows(
+        q, cache, table, sliced_map, t2r, pos, seq, RATIO, ln, vn, rows_per_tile=16
+    )
+
+    assert torch.equal(vo, vn)
+    col = torch.arange(columns, device=q.device)
+    live = col[None, :] < vo[:, None].to(torch.int64)
+    assert torch.equal(lo[live].view(torch.int32), ln[live].view(torch.int32))
