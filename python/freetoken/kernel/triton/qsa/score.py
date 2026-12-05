@@ -10,6 +10,15 @@ import math
 import torch
 import triton
 import triton.language as tl
+from freetoken.kernel.triton.e4m3_compat import e4m3_native_cx, e4m3_u8_to_f32
+
+
+@triton.jit
+def _e4m3_to_bf16(codes):
+    if e4m3_native_cx():
+        return codes.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
+    else:
+        return e4m3_u8_to_f32(codes).to(tl.bfloat16)
 
 
 @triton.jit
@@ -46,6 +55,7 @@ def _qsa_mqa_paged_kernel(
     STAGES: tl.constexpr,
     MAX_N: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
+    FP8: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     dims = tl.arange(0, BLOCK_D)
@@ -78,8 +88,11 @@ def _qsa_mqa_paged_kernel(
         + heads[None, :] * stride_q_head
         + dims[:, None] * stride_q_dim,
         mask=(heads[None, :] < NUM_HEADS) & (dims[:, None] < HEAD_DIM),
-        other=0.0,
+        other=0,
     )
+    if FP8:
+        # e4m3 products are exact in fp32, so the bf16 dot gives the fp8 x fp8 scores on every GPU
+        query = _e4m3_to_bf16(query)
     column_offsets = tl.arange(0, BLOCK_N)
     for tile in tl.range(tile_start, tile_end, num_stages=STAGES):
         columns = tile * BLOCK_N + column_offsets
@@ -102,9 +115,11 @@ def _qsa_mqa_paged_kernel(
             + page_offset[:, None] * stride_cache_token
             + dims[None, :] * stride_cache_dim,
             mask=page_valid[:, None] & (dims[None, :] < HEAD_DIM),
-            other=0.0,
+            other=0,
             eviction_policy="evict_first",
         )
+        if FP8:
+            keys = _e4m3_to_bf16(keys)
         scores = tl.dot(keys, query, out_dtype=tl.float32)
         scores = tl.where(heads[None, :] < NUM_HEADS, tl.maximum(scores, 0.0), 0.0)
         score = tl.sum(scores, axis=1) / score_divisor
@@ -149,6 +164,7 @@ def _qsa_mqa_paged_rows_kernel(
     TILES_PER_PROG: tl.constexpr,
     STAGES: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
+    FP8: tl.constexpr,
 ) -> None:
     """Prefill scoring, ROWS query rows x 4 heads per program.
 
@@ -187,12 +203,19 @@ def _qsa_mqa_paged_rows_kernel(
     tile_end = tl.minimum(tile_start + TILES_PER_PROG, tl.cdiv(visible_max, BLOCK_N))
     tile_end = tl.minimum(tile_end, tl.cdiv(num_columns, BLOCK_N))
 
-    q_rows = q_ptr + rows[None, :].to(tl.int64) * stride_q_row + dims[:, None] * stride_q_dim
+    q_rows = (
+        q_ptr + rows[None, :].to(tl.int64) * stride_q_row + dims[:, None] * stride_q_dim
+    )
     q_mask = row_live[None, :] & (dims[:, None] < HEAD_DIM)
-    query0 = tl.load(q_rows + 0 * stride_q_head, mask=q_mask, other=0.0)
-    query1 = tl.load(q_rows + 1 * stride_q_head, mask=q_mask, other=0.0)
-    query2 = tl.load(q_rows + 2 * stride_q_head, mask=q_mask, other=0.0)
-    query3 = tl.load(q_rows + 3 * stride_q_head, mask=q_mask, other=0.0)
+    query0 = tl.load(q_rows + 0 * stride_q_head, mask=q_mask, other=0)
+    query1 = tl.load(q_rows + 1 * stride_q_head, mask=q_mask, other=0)
+    query2 = tl.load(q_rows + 2 * stride_q_head, mask=q_mask, other=0)
+    query3 = tl.load(q_rows + 3 * stride_q_head, mask=q_mask, other=0)
+    if FP8:
+        query0 = _e4m3_to_bf16(query0)
+        query1 = _e4m3_to_bf16(query1)
+        query2 = _e4m3_to_bf16(query2)
+        query3 = _e4m3_to_bf16(query3)
     column_offsets = tl.arange(0, BLOCK_N)
     out_rows = logits_ptr + rows[None, :].to(tl.int64) * stride_logits_row
     for col_tile in tl.range(tile_start, tile_end, num_stages=STAGES):
@@ -216,9 +239,11 @@ def _qsa_mqa_paged_rows_kernel(
             + page_offset[:, None] * stride_cache_token
             + dims[None, :] * stride_cache_dim,
             mask=page_valid[:, None] & (dims[None, :] < HEAD_DIM),
-            other=0.0,
+            other=0,
             eviction_policy="evict_first",
         )
+        if FP8:
+            keys = _e4m3_to_bf16(keys)
         s0 = tl.maximum(tl.dot(keys, query0, out_dtype=tl.float32), 0.0)
         s1 = tl.maximum(tl.dot(keys, query1, out_dtype=tl.float32), 0.0)
         s2 = tl.maximum(tl.dot(keys, query2, out_dtype=tl.float32), 0.0)
@@ -227,12 +252,17 @@ def _qsa_mqa_paged_rows_kernel(
         tl.store(
             out_rows + columns[:, None],
             tl.where(page_valid[:, None], score, -float("inf")),
-            mask=(columns[:, None] < visible[None, :]) & (columns[:, None] < num_columns),
+            mask=(columns[:, None] < visible[None, :])
+            & (columns[:, None] < num_columns),
         )
 
 
 def qsa_score_tile_map(
-    qo_indptr: torch.Tensor, start: int, end: int, rows_per_tile: int, device: torch.device
+    qo_indptr: torch.Tensor,
+    start: int,
+    end: int,
+    rows_per_tile: int,
+    device: torch.device,
 ) -> torch.Tensor:
     """``[2, tiles]`` int32 (first row, row count) of rows ``[start, end)``, relative to
     ``start``, in tiles of at most ``rows_per_tile`` rows that never cross a request boundary
@@ -277,14 +307,19 @@ def qsa_mqa_paged_rows(
     if q.ndim != 3 or q.shape[1] != 4 or q.shape[2] <= 0:
         raise ValueError("QSA row-tiled scoring needs a [rows, 4, head_dim] query")
     if k_cache.ndim != 4 or k_cache.shape[2] != 1 or k_cache.shape[3] != q.shape[2]:
-        raise ValueError("QSA cache must be [pages, page_size, 1, head_dim] matching the query")
+        raise ValueError(
+            "QSA cache must be [pages, page_size, 1, head_dim] matching the query"
+        )
     if token_to_req.shape != (q.shape[0],) or query_positions.shape != (q.shape[0],):
         raise ValueError("QSA request mapping and positions must match query rows")
     if sequence_lengths.shape != (page_table.shape[0],):
         raise ValueError("QSA sequence lengths must match page-table requests")
-    if q.dtype not in (torch.bfloat16, torch.float16) or k_cache.dtype is not q.dtype:
+    if (
+        q.dtype not in (torch.bfloat16, torch.float16, torch.uint8)
+        or k_cache.dtype != q.dtype
+    ):
         raise ValueError(
-            f"QSA scoring is 16-bit only, got query={q.dtype} keys={k_cache.dtype}"
+            f"QSA scoring supports bf16, fp16, or packed fp8 (uint8), got query={q.dtype} keys={k_cache.dtype}"
         )
     if tile_map.ndim != 2 or tile_map.shape[0] != 2 or tile_map.dtype != torch.int32:
         raise ValueError("QSA tile map must be [2, tiles] int32")
@@ -298,7 +333,9 @@ def qsa_mqa_paged_rows(
     BLOCK_N = 64
     BLOCK_D = max(16, triton.next_power_of_2(q.shape[2]))
     tiles_per_program = 8
-    _qsa_mqa_paged_rows_kernel[(tiles, triton.cdiv(columns, BLOCK_N * tiles_per_program))](
+    _qsa_mqa_paged_rows_kernel[
+        (tiles, triton.cdiv(columns, BLOCK_N * tiles_per_program))
+    ](
         q,
         k_cache,
         page_table,
@@ -331,6 +368,7 @@ def qsa_mqa_paged_rows(
         TILES_PER_PROG=tiles_per_program,
         STAGES=2,
         COMPRESS_RATIO=compress_ratio,
+        FP8=k_cache.dtype == torch.uint8,
         num_warps=4,
     )
     return logits, visible_blocks
@@ -354,7 +392,7 @@ def qsa_mqa_paged(
         raise ValueError("QSA query must be [rows, heads, head_dim]")
     if k_cache.ndim != 4 or k_cache.shape[2] != 1:
         raise ValueError("QSA cache must be [pages, page_size, 1, head_dim]")
-    if k_cache.shape[3] != q.shape[2]:
+    if k_cache.shape[3] != q.shape[2] or k_cache.dtype != q.dtype:
         raise ValueError("QSA query and cache dimensions must match")
     if token_to_req.shape != (q.shape[0],) or query_positions.shape != (q.shape[0],):
         raise ValueError("QSA request mapping and positions must match query rows")
@@ -404,6 +442,7 @@ def qsa_mqa_paged(
         STAGES=2,
         MAX_N=MAX_N,
         COMPRESS_RATIO=compress_ratio,
+        FP8=k_cache.dtype == torch.uint8,
         num_warps=2,
     )
     return logits, visible_blocks

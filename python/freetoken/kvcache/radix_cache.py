@@ -42,12 +42,13 @@ class RadixTreeNode:
         self.host_tick: int = 0
 
         # SWA second currency (SWARadixCache). Unlike the GDN snapshot above, SWA stores NO
-        # separate slot: ``value`` (full-pool page indices) is canonical and the swa KV is
-        # reached via the pool's full->swa mapping. ``swa_tombstone`` marks that the swa KV for
-        # these tokens was freed (slid out of window) while the full KV survives; ``swa_ref_count``
-        # is the trailing-window lock; ``swa_uuid`` is the window-boundary handle (lock release).
-        # All default off -> the plain KV radix and the GDN hybrid radix are unaffected.
-        self.swa_tombstone: bool = False
+        # separate slot: ``value`` (full-pool page indices) is canonical and each window tier's
+        # rows are reached via the pool's full->row mapping. ``swa_level`` counts the tiers still
+        # live for these tokens, longest window first (0 = a tombstone: only the full KV
+        # survives); ``swa_ref_count`` is the trailing-window lock; ``swa_uuid`` is the
+        # window-boundary handle (lock release). The plain KV radix and the GDN hybrid radix
+        # never read them; their nodes read as live.
+        self.swa_level: int = 1
         self.swa_ref_count: int = 0
         self.swa_uuid: int | None = None
 
@@ -94,6 +95,10 @@ class RadixTreeNode:
     def on_host(self) -> bool:
         return self._host_value is not None
 
+    @property
+    def swa_tombstone(self) -> bool:
+        return self.swa_level == 0
+
     def set_parent(self, parent: RadixTreeNode) -> None:
         self._parent = parent
         parent.children[self.key_fn(self._key)] = self
@@ -138,11 +143,11 @@ class RadixTreeNode:
             new_node._host_value = self._host_value[:pos]
             self._host_value = self._host_value[pos:]
         new_node.host_ref_count = self.host_ref_count
-        # SWA: a tombstone covers all the node's tokens, so both halves inherit it; both halves
+        # SWA: a level covers all the node's tokens, so both halves inherit it; both halves
         # stay within a locked window, so the swa lock copies; the window-boundary uuid migrates
         # to the root-side (prefix) node and is cleared on the suffix (matches sglang _split_node).
         new_node.swa_ref_count = self.swa_ref_count
-        new_node.swa_tombstone = self.swa_tombstone
+        new_node.swa_level = self.swa_level
         new_node.swa_uuid = self.swa_uuid
         self.swa_uuid = None
 

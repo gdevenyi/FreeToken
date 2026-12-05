@@ -271,9 +271,11 @@ def parse_args(
             or "museglimmer" in marker
         ):
             return "muse_glimmer"
+        if "inkling2" in marker:
+            return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
-        if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
+        if "qwen4" in marker or "qwen3.8-flash" in marker:
             return "qwen3_coder"
         if (
             "qwen3_5" in marker
@@ -322,7 +324,7 @@ def parse_args(
             tag in marker for tag in ("v4", "deepseek_v4", "v3.2", "v32")
         ):
             return "deepseekv32"
-        if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
+        if "qwen4" in marker or "qwen3.8-flash" in marker:
             return "qwen3"
         if "qwen3" in marker or "qwen3.5" in marker or "qwen3_5" in marker:
             return "qwen3"
@@ -340,6 +342,8 @@ def parse_args(
             or "museglimmer" in marker
         ):
             return "muse_glimmer"
+        if "inkling2" in marker:
+            return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
         return None
@@ -715,7 +719,15 @@ def parse_args(
         "plus one scale per token and local head (two per MLA latent row); the triton, qsa_sparse, m3_sparse and dsa "
         "attention backends read them. They need --dtype bfloat16. An mtp draft stores its KV in the same format. "
         "DeepSeek-V4 stores only fp8_ds_mla and DeepSeek-V4.1 only nvfp4_ds_mla (their own packed fp8 / fp4 layouts, "
-        "named as in vLLM); 'auto' picks them there.",
+        "named as in vLLM); 'auto' picks them there. nvfp4 stores e2m1 values plus one e4m3 scale per 16 channels.",
+    )
+
+    parser.add_argument(
+        "--indexer-kv-dtype",
+        type=str,
+        default=ServerArgs.indexer_kv_dtype,
+        choices=["auto", "bf16", "fp8"],
+        help="Storage dtype of the sparse-attention indexer key cache; 'auto' keeps the compute dtype.",
     )
 
     parser.add_argument(
@@ -885,6 +897,7 @@ def parse_args(
             "minimax",
             "minimax_m3",
             "muse_glimmer",
+            "inkling2",
             "gpt_oss",
             "gpt-oss",
         ],
@@ -908,12 +921,13 @@ def parse_args(
             "gemma4",
             "flint",
             "ricursive",
+            "inkling2",
         ],
         help=(
             "Reasoning parser that splits chain-of-thought into reasoning_content "
             "for OpenAI responses. 'auto' selects per model family (gpt-oss Harmony, "
             "<think> for qwen3/glm/minimax, <mm:think> for minimax-m3, ATEM to=self "
-            "channels for muse-glimmer, gemma thought, dsv4); 'off' disables it."
+            "channels for muse-glimmer, gemma thought, dsv4, inkling2 message segments); 'off' disables it."
         ),
     )
 
@@ -1139,7 +1153,7 @@ def parse_args(
             "cannot serve lock head+tail layers from a size estimate instead. Under hybrid, locked layers still decode from GPU slots "
             "(--moe-locked-fetch). Any value, 'auto' included, commits to CPU "
             "decode before the model is built, so the expert format must have a CPU executor "
-            "path (bf16, fp8_block, nvfp4, mxfp4); do not pass it on Linux. Unset = every layer on the "
+            "path (bf16, fp8_block, mxfp8, nvfp4, mxfp4); do not pass it on Linux. Unset = every layer on the "
             "GPU; a boot whose banks exceed a known pin budget stops and asks for this flag."
         ),
     )
@@ -1251,7 +1265,7 @@ def parse_args(
         default=ServerArgs.speculative_algorithm,
         help=(
             "Speculative decoding with this draft method (mtp: the checkpoint's own MTP layers; dflash: a DFlash 2 draft "
-            "checkpoint from --speculative-draft-model-path). Off by default."
+            "checkpoint from --speculative-draft-model-path; dspark: the checkpoint's own DSpark draft). Off by default."
         ),
     )
 

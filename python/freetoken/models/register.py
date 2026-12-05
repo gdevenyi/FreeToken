@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import importlib
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .config import ModelConfig
@@ -38,6 +39,8 @@ class ModelSpec:
     spec_drafts: tuple[tuple[str, str], ...] = ()
     # GGUF family: module attribute ``() -> tuple[str, ...]`` naming the checkpoint globs that load as floats, not packed ggml
     gguf_float_modules: str | None = None
+    # checkpoint subfolder with a tokenizer that loads without trust_remote_code; None: the checkpoint root
+    tokenizer_subfolder: str | None = None
 
 
 # Multimodal wrappers store the text tower under model.language_model.
@@ -47,33 +50,50 @@ _QWEN_VL_PROCESSOR = "freetoken.mm.processors.qwen_vl:QwenVLMMProcessor"
 # TODO: video once the processor samples frames; the tower already takes grid_thw with t > 1
 _QWEN_VL_ENCODERS = (EncoderSpec("vision", "vision_config", ("image",)),)
 _DFLASH2 = ("dflash", "freetoken.models.dflash:DFlash2DraftModel")
-_QWEN3_5_DRAFTS = (("mtp", "freetoken.models.qwen3_5_moe.mtp:Qwen3_5MTPDraft"), _DFLASH2)
-_QWEN4_EXP_DRAFTS = (("mtp", "freetoken.models.qwen4_exp.mtp:Qwen4ExpMTPDraft"), _DFLASH2)
+_QWEN3_5_DRAFTS = (
+    ("mtp", "freetoken.models.qwen3_5_moe.mtp:Qwen3_5MTPDraft"),
+    _DFLASH2,
+)
+_QWEN4_EXP_DRAFTS = (
+    ("mtp", "freetoken.models.qwen4_exp.mtp:Qwen4ExpMTPDraft"),
+    _DFLASH2,
+)
 # Fused projections split back into their HF leaves so the quantization_config lookup sees the stored names.
 _DENSE_PACKED = (
     ("qkv_proj", ("q_proj", "k_proj", "v_proj")),
     ("gate_up_proj", ("gate_proj", "up_proj")),
 )
 # per-expert checkpoints: probe the first expert's projections for the experts container
-_EXPERTS_PACKED = (("experts", ("experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj")),)
+_EXPERTS_PACKED = (
+    ("experts", ("experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj")),
+)
 _EXPERTS_W123_PACKED = (("experts", ("experts.0.w1", "experts.0.w2", "experts.0.w3")),)
 # the GGUF scheme reads expert types in (gate, up, down) order
 _EXPERTS_W132_PACKED = (("experts", ("experts.0.w1", "experts.0.w3", "experts.0.w2")),)
 # pre-stacked expert checkpoints (Qwen3-VL-MoE): the container's own two tensors are the probe
 _STACKED_EXPERTS_PACKED = (("experts", ("experts.gate_up_proj", "experts.down_proj")),)
-_QWEN3_5_PACKED = _DENSE_PACKED + (
-    ("in_proj_qkvz", ("in_proj_qkv", "in_proj_z")),
-    ("in_proj_ba", ("in_proj_b", "in_proj_a")),
-    ("in_proj", ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")),
-) + _EXPERTS_PACKED
+_QWEN3_5_PACKED = (
+    _DENSE_PACKED
+    + (
+        ("in_proj_qkvz", ("in_proj_qkv", "in_proj_z")),
+        ("in_proj_ba", ("in_proj_b", "in_proj_a")),
+        ("in_proj", ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")),
+    )
+    + _EXPERTS_PACKED
+)
 # routers the family builds without a quant config (qwen3_5_moe/moe.py), so a checkpoint that quantized them is dequantized at load
 _QWEN3_5_UNQUANTIZED = ("*.mlp.gate", "*.mlp.shared_expert_gate")
 # Qwen3.8's per-layer hyper-connections fuse the down projection with the block-inject rows.
 _QWEN4_EXP_PACKED = _QWEN3_5_PACKED + (
-    ("input_mix_weight_down_block_inject", ("input_mix_weight_down", "block_inject_weight")),
+    (
+        "input_mix_weight_down_block_inject",
+        ("input_mix_weight_down", "block_inject_weight"),
+    ),
 )
 # the llama.cpp converter splits the indexer projection into q and k
-_QWEN4_EXP_GGUF_PACKED = _QWEN4_EXP_PACKED + (("index_qk_proj", ("index_q_proj", "index_k_proj")),)
+_QWEN4_EXP_GGUF_PACKED = _QWEN4_EXP_PACKED + (
+    ("index_qk_proj", ("index_q_proj", "index_k_proj")),
+)
 # GLM-5.3-Flash's KDA fuses its six input projections.
 _GLM5_NEXT_PACKED = _EXPERTS_PACKED + (
     ("in_proj", ("q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj")),
@@ -93,20 +113,37 @@ _GEMMA4_DRAFTS = (("shared_kv_mtp", "freetoken.models.gemma4.mtp:Gemma4MTPDraft"
 
 
 def _gemma4_vision_unserved(section: Any) -> str | None:
-    return "the tower does not apply clipped linears" if getattr(section, "use_clipped_linears", False) else None
+    return (
+        "the tower does not apply clipped linears"
+        if getattr(section, "use_clipped_linears", False)
+        else None
+    )
 
 
-_GEMMA4_ENCODERS = (EncoderSpec("vision", "vision_config", ("image",), unserved=_gemma4_vision_unserved),)
+_GEMMA4_ENCODERS = (
+    EncoderSpec(
+        "vision", "vision_config", ("image",), unserved=_gemma4_vision_unserved
+    ),
+)
 _MUSE_GLIMMER_PROCESSOR = "freetoken.mm.processors.muse_glimmer:MuseGlimmerMMProcessor"
 _MUSE_GLIMMER_ENCODERS = (EncoderSpec("vision", "vision_config", ("image",)),)
-_MINIMAX_M3_PACKED = _DENSE_PACKED + (
-    ("index_qk_proj", ("index_q_proj", "index_k_proj")),
-) + _EXPERTS_W123_PACKED
-_MINIMAX_M3_GGUF_PACKED = _DENSE_PACKED + (("index_qk_proj", ("index_q_proj", "index_k_proj")),) + _EXPERTS_W132_PACKED
+_MINIMAX_M3_PACKED = (
+    _DENSE_PACKED
+    + (("index_qk_proj", ("index_q_proj", "index_k_proj")),)
+    + _EXPERTS_W123_PACKED
+)
+_MINIMAX_M3_GGUF_PACKED = (
+    _DENSE_PACKED
+    + (("index_qk_proj", ("index_q_proj", "index_k_proj")),)
+    + _EXPERTS_W132_PACKED
+)
 _MINIMAX_M3_PROCESSOR = "freetoken.mm.processors.minimax_m3:MiniMaxM3MMProcessor"
 _MINIMAX_M3_ENCODERS = (EncoderSpec("vision", "vision_config", ("image",)),)
 # Ripple's V reads the value residual blend, so it cannot fuse with q and k; the gate stays its own linear as in Muse-Glimmer.
-_RICURSIVE_PACKED = (("qk_proj", ("q_proj", "k_proj")), ("gate_up_proj", ("gate_proj", "up_proj")))
+_RICURSIVE_PACKED = (
+    ("qk_proj", ("q_proj", "k_proj")),
+    ("gate_up_proj", ("gate_proj", "up_proj")),
+)
 # DeepSeek-V4's vision dims sit at the top level of the checkpoint config, next to the
 # language model's rather than under a section of their own.
 _DSV4_PROCESSOR = "freetoken.mm.processors.deepseek_v4:DSV4MMProcessor"
@@ -114,23 +151,29 @@ _DSV4_ENCODERS = (EncoderSpec("vision", "vision_n_layers", ("image",)),)
 
 _MODEL_REGISTRY: dict[str, ModelSpec] = {
     "FlintGGUFForCausalLM": ModelSpec(
-        "freetoken.models.flint", "FlintForCausalLM",
-        parse_config="parse_gguf_config", iter_weights="iter_gguf_weights",
+        "freetoken.models.flint",
+        "FlintForCausalLM",
+        parse_config="parse_gguf_config",
+        iter_weights="iter_gguf_weights",
         packed_modules_mapping=_DENSE_PACKED + _EXPERTS_PACKED,
         unquantized_modules=("*.mlp.gate",),
     ),
     "FlintForCausalLM": ModelSpec(
-        "freetoken.models.flint", "FlintForCausalLM",
+        "freetoken.models.flint",
+        "FlintForCausalLM",
         packed_modules_mapping=_DENSE_PACKED + _EXPERTS_PACKED,
         unquantized_modules=("*.mlp.gate",),
     ),
     "RicursiveForCausalLM": ModelSpec(
-        "freetoken.models.ricursive", "RicursiveForCausalLM",
+        "freetoken.models.ricursive",
+        "RicursiveForCausalLM",
         packed_modules_mapping=_RICURSIVE_PACKED,
     ),
     "RicursiveGGUFForCausalLM": ModelSpec(
-        "freetoken.models.ricursive", "RicursiveForCausalLM",
-        parse_config="parse_gguf_config", iter_weights="iter_gguf_weights",
+        "freetoken.models.ricursive",
+        "RicursiveForCausalLM",
+        parse_config="parse_gguf_config",
+        iter_weights="iter_gguf_weights",
         packed_modules_mapping=_RICURSIVE_PACKED,
     ),
     "LlamaForCausalLM": ModelSpec(
@@ -241,7 +284,10 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
     "MiniMaxM3SparseForConditionalGeneration": ModelSpec(
         "freetoken.models.minimax_m3",
         "MiniMaxM3ForConditionalGeneration",
-        checkpoint_roots=(("model", "language_model.model"), ("lm_head", "language_model.lm_head")),
+        checkpoint_roots=(
+            ("model", "language_model.model"),
+            ("lm_head", "language_model.lm_head"),
+        ),
         packed_modules_mapping=_MINIMAX_M3_PACKED,
         mm_processor=_MINIMAX_M3_PROCESSOR,
         encoders=_MINIMAX_M3_ENCODERS,
@@ -266,13 +312,23 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.deepseek_v4",
         "DeepseekV4ForCausalLM",
         # the checkpoint has no ``model.`` root
-        checkpoint_roots=(("model.layers", "layers"), ("model.embed", "embed"), ("model.head", "head")),
+        checkpoint_roots=(
+            ("model.layers", "layers"),
+            ("model.embed", "embed"),
+            ("model.head", "head"),
+        ),
         packed_modules_mapping=_EXPERTS_W123_PACKED,
         # the embed, the head, the KV compressors, the indexer's scorer and the vision tower +
         # aligner ship bf16; the fp8 config has no modules_to_not_convert (patterns match
         # checkpoint names, like V4.1)
         unquantized_modules=(
-            "embed", "head", "*.compressor.wkv", "*.compressor.wgate", "*.indexer.weights_proj", "vision.*", "aligner.*",
+            "embed",
+            "head",
+            "*.compressor.wkv",
+            "*.compressor.wgate",
+            "*.indexer.weights_proj",
+            "vision.*",
+            "aligner.*",
         ),
         mm_processor=_DSV4_PROCESSOR,
         encoders=_DSV4_ENCODERS,
@@ -301,10 +357,21 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "DeepseekV41ForCausalLM",
         mm_processor="freetoken.mm.processors.deepseek_v41:DeepseekV41MMProcessor",
         encoders=(EncoderSpec("vision", "vision_config", ("image",)),),
-        checkpoint_roots=(("model.layers", "layers"), ("model.embed", "embed"), ("model.norm", "norm")),
+        checkpoint_roots=(
+            ("model.layers", "layers"),
+            ("model.embed", "embed"),
+            ("model.norm", "norm"),
+        ),
         packed_modules_mapping=_EXPERTS_W123_PACKED,
         unquantized_modules=(
-            "embed", "head", "*.compressor.wkv", "*.compressor.wgate", "*.indexer.wk", "*.indexer.weights_proj", "vision.*", "aligner.*",
+            "embed",
+            "head",
+            "*.compressor.wkv",
+            "*.compressor.wgate",
+            "*.indexer.wk",
+            "*.indexer.weights_proj",
+            "vision.*",
+            "aligner.*",
         ),
     ),
     # llama.cpp deepseek41 GGUF (text; unsloth DeepSeek-V4.1-Flash-1017-GGUF): the same model classes with every tensor in its packed ggml type
@@ -379,6 +446,17 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         encoders=_QWEN_VL_ENCODERS,
         packed_modules_mapping=_QWEN4_EXP_PACKED,
         spec_drafts=_QWEN4_EXP_DRAFTS,
+    ),
+    # Qwen4-35B-A3B (model_type qwen4_moe): the Qwen3.8-Flash-Next architecture at other sizes, with the same tensor names
+    "Qwen4MoeForConditionalGeneration": ModelSpec(
+        "freetoken.models.qwen4_exp",
+        "Qwen4ExpForConditionalGeneration",
+        checkpoint_roots=_QWEN_VL_ROOTS,
+        mm_processor=_QWEN_VL_PROCESSOR,
+        encoders=_QWEN_VL_ENCODERS,
+        packed_modules_mapping=_QWEN4_EXP_PACKED,
+        spec_drafts=_QWEN4_EXP_DRAFTS,
+        tokenizer_subfolder="tokenizer-compat",
     ),
     # llama.cpp qwen4exp GGUF: the same model classes with every tensor in its packed ggml type; the vision tower comes from an mmproj file and runs in bf16
     "Qwen4ExpGGUFForCausalLM": ModelSpec(
@@ -552,6 +630,16 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "Glm5NextForCausalLM",
         packed_modules_mapping=_GLM5_NEXT_PACKED,
     ),
+    "Inkling2LoopForConditionalGeneration": ModelSpec(
+        "freetoken.models.inkling2",
+        "Inkling2LoopForConditionalGeneration",
+        checkpoint_roots=(("model", "model.llm"),),
+        mm_processor="freetoken.mm.processors.inkling2:Inkling2MMProcessor",
+        encoders=(EncoderSpec("vision", "vision_config", ("image",)),),
+        spec_drafts=(
+            ("dspark", "freetoken.models.inkling2.dspark:Inkling2DSparkDraft"),
+        ),
+    ),
     # llama.cpp glm5-next GGUF (unsloth GLM-5.3-Flash-GGUF): the same model classes
     # with every tensor in its packed ggml type; a glm5v mmproj adds the vision tower
     "Glm5NextGGUFForCausalLM": ModelSpec(
@@ -574,7 +662,9 @@ def get_model_spec(model_architecture: str) -> ModelSpec:
     try:
         return _MODEL_REGISTRY[model_architecture]
     except KeyError as exc:
-        raise ValueError(f"Model architecture {model_architecture} not supported") from exc
+        raise ValueError(
+            f"Model architecture {model_architecture} not supported"
+        ) from exc
 
 
 def _load_attr(module_path: str, attr_name: str) -> Any:
@@ -583,25 +673,44 @@ def _load_attr(module_path: str, attr_name: str) -> Any:
 
 
 def checkpoint_quant_config(
-    model_path: str, hf_config: Any, spec: ModelSpec, *, online: str | None = None, online_modules: tuple[str, ...] = ()
+    model_path: str,
+    hf_config: Any,
+    spec: ModelSpec,
+    *,
+    online: str | None = None,
+    online_modules: tuple[str, ...] = (),
 ):
     """The checkpoint's QuantConfig under the family's naming, serving its bf16 layers (those ``online_modules`` names, when given) as the ``online`` kind.
 
     A GGUF family gets the GGUF dialect over the file's tensor table, named through the ``to_gguf`` its module exports."""
-    from freetoken.layers.quantization import GGUFConfig, NameMap, QuantConfig, QuantKind
+    from freetoken.layers.quantization import (
+        GGUFConfig,
+        NameMap,
+        QuantConfig,
+        QuantKind,
+    )
 
-    name_map = NameMap(roots=spec.checkpoint_roots, segments=spec.checkpoint_segments, packed=spec.packed_modules_mapping)
+    name_map = NameMap(
+        roots=spec.checkpoint_roots,
+        segments=spec.checkpoint_segments,
+        packed=spec.packed_modules_mapping,
+    )
     if spec.parse_config == "parse_gguf_config":
         to_gguf = _load_attr(spec.module, "to_gguf")
         from freetoken.models.gguf.reader import gguf_tensor_index
 
-        types = {name: info.ggml_type for name, info in gguf_tensor_index(hf_config.model_path).items()}
+        types = {
+            name: info.ggml_type
+            for name, info in gguf_tensor_index(hf_config.model_path).items()
+        }
         unquantized = spec.unquantized_modules
         if spec.gguf_float_modules is not None:
             unquantized += _load_attr(spec.module, spec.gguf_float_modules)()
         quant = GGUFConfig(types, to_gguf, name_map=name_map, unquantized=unquantized)
     else:
-        quant = QuantConfig.from_hf(hf_config, name_map=name_map, unquantized=spec.unquantized_modules)
+        quant = QuantConfig.from_hf(
+            hf_config, name_map=name_map, unquantized=spec.unquantized_modules
+        )
     return quant.with_online(QuantKind(online), online_modules) if online else quant
 
 
@@ -611,4 +720,4 @@ def get_model_class(model_architecture: str, model_config: ModelConfig):
     return model_cls(model_config)
 
 
-__all__ = ["ModelSpec", "checkpoint_quant_config", "get_model_spec", "get_model_class"]
+__all__ = ["ModelSpec", "checkpoint_quant_config", "get_model_class", "get_model_spec"]

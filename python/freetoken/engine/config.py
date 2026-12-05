@@ -39,6 +39,8 @@ class EngineConfig:
     attention_backend: str = "auto"
     # --kv-cache-dtype: "auto" stores K and V in the compute dtype
     kv_cache_dtype: str = "auto"
+    # --indexer-kv-dtype: "auto" keeps the indexer key cache in the compute dtype
+    indexer_kv_dtype: str = "auto"
     moe_strategy: str = "auto"
     # old name of moe_strategy; __post_init__ folds it in
     moe_backend: str | None = field(default=None, repr=False)
@@ -134,8 +136,8 @@ class EngineConfig:
     # window tier: the DEFAULT window-pool size = max(working-set floor, ratio x full-pool tokens).
     # < 1.0 trades retained window-prefix capacity for memory savings; must be in (0, 1]. It is the
     # DSV4 window/full ratio directly. Used only when swa_num_pages_override is None (a runtime
-    # rebuild can pin an absolute window instead).
-    swa_full_tokens_ratio: float = 0.2
+    # rebuild can pin an absolute window instead). None: the model's own default, else 0.2.
+    swa_full_tokens_ratio: float | None = None
     # Force one decode step after this many consecutive prefill steps, so a long chunked
     # prefill cannot starve in-flight decodes. None/0 keeps the historical prefill-first
     # order (the scheduler's own TODO names this: "support other policies: e.g. DECODE

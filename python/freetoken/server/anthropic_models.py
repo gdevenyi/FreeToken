@@ -9,7 +9,7 @@ so the conversion logic in :mod:`freetoken.server.anthropic_api` mirrors vLLM's
 from __future__ import annotations
 
 import time
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
@@ -81,7 +81,7 @@ class AnthropicTool(BaseModel):
     strict: bool | None = None
 
     @model_validator(mode="after")
-    def validate_tool_schema(self) -> "AnthropicTool":
+    def validate_tool_schema(self) -> AnthropicTool:
         if self.type not in (None, "custom"):
             # Built-in server tools (web_search_*, bash_*, text_editor_*) omit input_schema;
             # let them reach the handler so it returns a specific unsupported-server-tool 400.
@@ -215,7 +215,7 @@ class AnthropicStreamEvent(BaseModel):
         "ping",
         "error",
     ]
-    message: Optional[AnthropicMessagesResponse] = None
+    message: AnthropicMessagesResponse | None = None
     delta: AnthropicDelta | None = None
     content_block: AnthropicContentBlock | None = None
     index: int | None = None

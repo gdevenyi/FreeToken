@@ -8,8 +8,8 @@ Draft row c reads the target's residual streams before the final mix, ``R_c [hc_
     logits = lm_head(mixer(R_out))
 
 ``R_out`` relays to the next draft step. The weights come from the checkpoint's ``mtp.*`` tensors, from a Strata MTP pack
-(a GGUF with the same names, stacked ggml experts, TP=1), or from a llama.cpp nextn sidecar (Unsloth ``mtp-*.gguf``, any TP:
-dense float or load-time FP8, routed experts packed and sliced per rank like the trunk's).
+(a GGUF with the same names, stacked ggml experts, TP=1), or from a llama.cpp nextn block (in a GGUF trunk or an
+Unsloth ``mtp-*.gguf`` sidecar, any TP: dense float or load-time FP8 when TP > 1 or sidecar, or packed ggml at TP=1).
 """
 
 from __future__ import annotations
@@ -138,6 +138,15 @@ def _pack_expert_banks(model_path: str, device: torch.device):
         for role in ("gate_up", "down")
     }
     return ExpertBanks("gguf", sources, kind=QuantKind.GGUF, kernel="ggml", layout=None)
+
+
+def _is_pack(model_path: str) -> bool:
+    """A Strata MTP pack: a GGUF with the checkpoint's own ``mtp.*`` names; a llama.cpp file names its MTP layer ``blk.N``."""
+    from freetoken.models.gguf.reader import gguf_tensor_index, is_gguf_path
+
+    return is_gguf_path(model_path) and any(
+        name.startswith("mtp.") for name in gguf_tensor_index(model_path)
+    )
 
 
 def _pack_quant(model_path: str):
@@ -290,7 +299,7 @@ class Qwen4ExpMTPDraft(BaseOP):
         elif is_gguf_path(target_path):
             # a draft read from a folder takes the target's quant config, which for a GGUF target describes GGUF tensors
             raise ValueError(
-                f"a GGUF target needs a GGUF draft (an mtp-*.gguf sidecar or a Strata MTP pack), not {path}"
+                f"a GGUF target drafts from its own nextn block, an mtp-*.gguf sidecar or a Strata MTP pack, not {path}"
             )
         elif os.path.isdir(path) and not any(
             name.startswith("mtp.") for name in safetensors_weight_map(path)
@@ -299,7 +308,7 @@ class Qwen4ExpMTPDraft(BaseOP):
 
     def __init__(self, config: ModelConfig, target_model, quant=None) -> None:
         draft = draft_config(config)
-        # a Strata pack carries its own ggml types
+        # a Strata pack or a llama.cpp nextn file carries its own ggml types
         self.config = draft = (
             draft
             if quant is None
@@ -344,16 +353,40 @@ class Qwen4ExpMTPDraft(BaseOP):
         from freetoken.models.gguf.reader import is_gguf_path
         from freetoken.moe.expert_banks import attach_resident_banks, build_expert_banks
 
-        from .gguf import sidecar_block, sidecar_quant
+        from .gguf import (
+            gguf_float_dense,
+            iter_nextn_weights,
+            nextn_expert_banks,
+            nextn_quant,
+            sidecar_block,
+            sidecar_quant,
+        )
 
         tp = get_tp_info()
-        sidecar = is_gguf_path(model_path) and sidecar_block(model_path) is not None
-        pack = is_gguf_path(model_path) and not sidecar
+        pack = _is_pack(model_path)
+        has_nextn = (
+            is_gguf_path(model_path)
+            and not pack
+            and sidecar_block(model_path) is not None
+        )
+        # TP > 1 or float_dense uses the float-dense sidecar emitter (supports TP sharding + load-time FP8);
+        # TP=1 without float_dense uses packed ggml via nextn_* when the file carries nextn_predict_layers metadata,
+        # falling back to sidecar_* for standalone sidecars without it.
+        use_packed_nextn = (
+            has_nextn
+            and tp.size == 1
+            and not gguf_float_dense()
+            and config.expert_quant == "gguf"
+        )
+        sidecar = has_nextn and not use_packed_nextn
+        nextn = has_nextn and use_packed_nextn
         if pack and tp.size > 1:
             raise ValueError("Strata GGUF MTP packs require --tp 1")
         quant = (
             sidecar_quant(model_path)
             if sidecar
+            else nextn_quant(model_path)
+            if nextn
             else _pack_quant(model_path)
             if pack
             else None
@@ -364,12 +397,12 @@ class Qwen4ExpMTPDraft(BaseOP):
         loaded = {}
         if sidecar:
             weights = _iter_sidecar_emitted(model_path, draft.config, tp.rank, tp.size)
+        elif nextn:
+            weights = iter_nextn_weights(model_path, draft.config)
+        elif pack:
+            weights = _iter_pack_emitted(model_path, draft.config)
         else:
-            weights = (
-                _iter_pack_emitted(model_path, draft.config)
-                if pack
-                else iter_mtp_weights(model_path, device)
-            )
+            weights = iter_mtp_weights(model_path, device)
         for name, tensor in weights:
             if name not in expected:
                 raise ValueError(f"{model_path}: unexpected MTP tensor {name!r}")
@@ -388,6 +421,8 @@ class Qwen4ExpMTPDraft(BaseOP):
             )
         elif pack:
             banks = _pack_expert_banks(model_path, device)
+        elif nextn:
+            banks = nextn_expert_banks(model_path, device)
         else:
             pieces = iter_mtp_expert_pieces(model_path)
             banks = build_expert_banks(

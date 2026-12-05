@@ -123,6 +123,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
         )
         self.device = self.kvcache.device
         self.dtype = self.kvcache.dtype
+        self.index_dtype = torch.uint8 if self.kvcache.index_fp8 else self.dtype
         self.index_head_dim = self.kvcache.index_head_dim
         self.ratio = self.kvcache.index_ratio
         self.ring_capacity = self.kvcache.ring_capacity
@@ -437,7 +438,11 @@ class QSASparseAttnBackend(BaseAttnBackend):
         rows = index.q.shape[0]
         positions = md.positions
         q_index = self._scratch(
-            "q_index", rows, self.index_heads, self.index_head_dim, dtype=self.dtype
+            "q_index",
+            rows,
+            self.index_heads,
+            self.index_head_dim,
+            dtype=self.index_dtype,
         )
         if md.q_rope_cache is None:
             rope_positions, rope_cache = positions, self._index_rope_cache()
@@ -603,7 +608,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
             "pooled": empty(rows, self.index_head_dim, dtype=self.dtype),
             "first_pos": empty(rows, dtype=torch.int32),
             "q_index": empty(
-                rows, self.index_heads, self.index_head_dim, dtype=self.dtype
+                rows, self.index_heads, self.index_head_dim, dtype=self.index_dtype
             ),
         }
         if topk_scratch:

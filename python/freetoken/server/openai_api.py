@@ -1515,7 +1515,21 @@ def _reply_error_type(code: str | None) -> str:
 def _reply_error_response(message: str, code: str | None) -> JSONResponse:
     """A failed generation reply: a dead backend is a server fault (500), anything else a bad request."""
     status = 500 if code == BACKEND_FAILED else 400
-    return create_error_response(message, status_code=status, err_type=_reply_error_type(code), code=code)
+    return create_error_response(
+        message, status_code=status, err_type=_reply_error_type(code), code=code
+    )
+
+
+def _reply_error_type(code: str | None) -> str:
+    return "server_error" if code == BACKEND_FAILED else "invalid_request_error"
+
+
+def _reply_error_response(message: str, code: str | None) -> JSONResponse:
+    """A failed generation reply: a dead backend is a server fault (500), anything else a bad request."""
+    status = 500 if code == BACKEND_FAILED else 400
+    return create_error_response(
+        message, status_code=status, err_type=_reply_error_type(code), code=code
+    )
 
 
 def create_error_response(

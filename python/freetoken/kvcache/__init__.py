@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Protocol
 
 from freetoken.utils import Registry
 
 if TYPE_CHECKING:
     import torch
+
     from freetoken.models import ModelConfig
 
 from .base import (
@@ -93,8 +95,12 @@ def create_kv_pool(
     secondary tier -- window pool, index slab, state rings -- are derived here or inside
     the pool). Single factory entry for all pool families, DSV4 included."""
     from .dsv4.v4_cost_model import _dsv4_pool_sizes
-    from .hybrid_swa_pool import _naive_swa_num_tokens, _swa_paged_num_tokens
     from .dsv4.v4_pool import DSV4PagedKVCache
+    from .hybrid_swa_pool import (
+        _naive_swa_num_tokens,
+        _swa_paged_num_tokens,
+        state_num_rows,
+    )
 
     model_config = config.model_config
     if resolve_pool_class(model_config) is DSV4PagedKVCache:
@@ -128,6 +134,7 @@ def create_kv_pool(
         return pool
 
     num_swa_tokens = None
+    num_state_rows: tuple[int, ...] = ()
     # Both the naive and radix SWA paths share the global-paged swa pool; radix sizes it by
     # ratio (cross-request reuse), naive by concurrency x window.
     if model_config.has_swa_attention:
@@ -136,6 +143,7 @@ def create_kv_pool(
             if config.cache_type == "swa_radix"
             else _naive_swa_num_tokens(config)
         )
+        num_state_rows = state_num_rows(config, num_swa_tokens)
     pool_pages = kv_buffer.shape[2] if kv_buffer is not None else (num_pages + 1)
     return create_kvcache_pool(
         model_config=model_config,
@@ -148,6 +156,8 @@ def create_kv_pool(
         num_speculative_tokens=getattr(config, "decode_rows_per_req", 1) - 1,
         kv_format=getattr(config, "kv_format", NONE),
         kv_buffer=kv_buffer,
+        num_state_rows=num_state_rows,
+        qsa_index_fp8=getattr(config, "indexer_kv_dtype", "auto") == "fp8",
     )
 
 
@@ -162,19 +172,23 @@ def create_kvcache_pool(
     num_speculative_tokens: int = 0,
     kv_format: KVFormat = NONE,
     kv_buffer: torch.Tensor | None = None,
+    num_state_rows: Sequence[int] = (),
+    qsa_index_fp8: bool = False,
 ) -> BaseKVCachePool:
     if model_config.has_swa_attention:
-        from .hybrid_swa_pool import HybridSWAKVCache
+        from .hybrid_swa_pool import HybridSWAKVCache, ordered_window_states
 
         return HybridSWAKVCache(
             groups=model_config.kv_cache_group_specs(),
-            num_layers=model_config.num_layers,
+            num_layers=model_config.kv_layer_count,
             num_full_pages=num_pages,
             page_size=page_size,
             num_swa_tokens=num_swa_tokens,
             device=device,
             dtype=dtype,
             kv_format=kv_format,
+            window_states=ordered_window_states(model_config),
+            num_state_rows=num_state_rows,
         )
 
     from .mha_pool import MHAKVCache
@@ -188,7 +202,9 @@ def create_kvcache_pool(
     layer_ids: tuple[int, ...] | None = None
     kv_specs = [s for s in model_config.kv_cache_group_specs() if s.num_layers > 0]
     if any(s.shared_layers for s in kv_specs):
-        raise NotImplementedError("KV-shared layers are only mapped by the hybrid full/SWA pool")
+        raise NotImplementedError(
+            "KV-shared layers are only mapped by the hybrid full/SWA pool"
+        )
     if model_config.has_linear_attention:
         assert len(kv_specs) == 1, (
             f"hybrid-linear models support one paged-KV group, got "
@@ -241,11 +257,14 @@ def create_kvcache_pool(
             num_index_layers=spec.num_index_layers,
             index_ratio=spec.index_ratio,
             num_req_slots=num_req_slots,
-            ring_capacity=QSAKVCache.ring_capacity_for(spec.index_ratio, num_speculative_tokens),
+            ring_capacity=QSAKVCache.ring_capacity_for(
+                spec.index_ratio, num_speculative_tokens
+            ),
             layer_ids=spec.layer_ids,
             mrope=model_config.model_is_mrope,
             kv_format=kv_format,
             kv_buffer=kv_buffer,
+            index_fp8=qsa_index_fp8,
         )
 
     if len(kv_specs) == 1 and kv_specs[0].mla:
@@ -271,7 +290,9 @@ def create_kvcache_pool(
             if spec.index_ratio > 1:
                 # kpool tail rings are keyed by Req.table_idx; + 1 covers the dummy request row.
                 if num_req_slots is None:
-                    raise ValueError("kpool pools need num_req_slots (max_running_req + 1)")
+                    raise ValueError(
+                        "kpool pools need num_req_slots (max_running_req + 1)"
+                    )
                 return KpoolDSAKVCache(
                     **common,
                     index_ratio=spec.index_ratio,
@@ -291,10 +312,12 @@ def create_kvcache_pool(
 
     spec = kv_specs[0] if len(kv_specs) == 1 else None
     return MHAKVCache(
-        num_kv_heads=spec.num_kv_heads if spec is not None else model_config.num_kv_heads,
+        num_kv_heads=spec.num_kv_heads
+        if spec is not None
+        else model_config.num_kv_heads,
         num_pages=num_pages,
         page_size=page_size,
-        num_layers=model_config.num_layers,
+        num_layers=model_config.kv_layer_count,
         head_dim=spec.head_dim if spec is not None else model_config.head_dim,
         device=device,
         dtype=dtype,
@@ -330,14 +353,14 @@ def create_prefix_cache(
 
 
 __all__ = [
+    "SUPPORTED_CACHE_MANAGER",
+    "BaseCacheHandle",
+    "BaseKVCachePool",
+    "BasePrefixCache",
+    "MatchResult",
+    "SizeInfo",
     "create_kv_pool",
     "create_kvcache_pool",
     "create_prefix_cache",
     "resolve_pool_class",
-    "BaseKVCachePool",
-    "BaseCacheHandle",
-    "BasePrefixCache",
-    "SizeInfo",
-    "MatchResult",
-    "SUPPORTED_CACHE_MANAGER",
 ]

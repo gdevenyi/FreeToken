@@ -14,7 +14,16 @@ if TYPE_CHECKING:
     import torch
 
 
-def layer_slot_bytes(sources: dict[str, "list[torch.Tensor]"]) -> list[int]:
+def layer_bank_bytes(sources: dict[str, list[torch.Tensor]]) -> list[list[int]]:
+    """One expert's bytes in each bank of each layer, read off the loaded (TP-sharded) banks."""
+    num_layers = len(next(iter(sources.values())))
+    return [
+        [t[l][0].numel() * t[l].element_size() for t in sources.values()]
+        for l in range(num_layers)
+    ]
+
+
+def layer_slot_bytes(sources: dict[str, list[torch.Tensor]]) -> list[int]:
     """Bytes one expert slot of each layer occupies on GPU: its row bytes summed over all banks.
 
     Each bank source is per-layer ``[num_experts, *row_shape]`` tensors and is
@@ -25,11 +34,10 @@ def layer_slot_bytes(sources: dict[str, "list[torch.Tensor]"]) -> list[int]:
     # with cache_size), so they are intentionally excluded from the per-slot growth term.
     # tensor[0].numel() is the per-row element count (one expert slot); see the matching
     # slot-byte idiom in kvcache/linear_state_pool.py and kvcache/dsv4/v4_pool.py.
-    num_layers = len(next(iter(sources.values())))
-    return [sum(t[l][0].numel() * t[l].element_size() for t in sources.values()) for l in range(num_layers)]
+    return [sum(rows) for rows in layer_bank_bytes(sources)]
 
 
-def expert_bytes_per_slot(sources: dict[str, "list[torch.Tensor]"]) -> int:
+def expert_bytes_per_slot(sources: dict[str, list[torch.Tensor]]) -> int:
     """Bytes one expert slot occupies on GPU, rounded up to the mean over layers when their bank layouts differ."""
     per_layer = layer_slot_bytes(sources)
     return -(-sum(per_layer) // len(per_layer))
@@ -62,6 +70,7 @@ def plan_cache_budget(
     kv_reserve_pages: int,
     max_slots: int,
     page_size: int = 1,
+    min_slots: int = 0,
 ) -> tuple[int, int, bool]:
     """Split ``budget_bytes`` MoE-first into (moe_cache_size, num_pages, prefill_overlap).
 
@@ -69,23 +78,30 @@ def plan_cache_budget(
     weights + fixed_cache_size; the (1-memory_ratio) remainder is the graph headroom).
     Experts greedily fill the budget after reserving ``kv_reserve_pages`` for KV, clamped
     to ``[floor, min(total_experts, max_slots)]`` (floor is ``2*num_experts`` when prefill
-    overlap is feasible, in slots and in bytes, else ``num_experts``); KV pages take whatever
-    remains. ``page_size`` (tokens per page) only feeds the error message.
+    overlap is feasible, in slots and in bytes, else ``num_experts``, and at least ``min_slots``);
+    KV pages take whatever remains. ``page_size`` (tokens per page) only feeds the error message.
     """
     assert per_expert_bytes > 0, "per_expert_bytes must be positive"
-    assert cache_per_page > 0, "cache_per_page must be positive (owned-KV models unsupported here)"
+    assert cache_per_page > 0, (
+        "cache_per_page must be positive (owned-KV models unsupported here)"
+    )
 
     hi = min(total_experts, max_slots)
     # Prefill overlap borrows two full expert-layer buffers, so it needs >= 2*num_experts
     # slots; disable it (and lower the floor) if the cap cannot fit that.
     overlap = prefill_overlap and hi >= 2 * num_experts
-    lo = 2 * num_experts if overlap else num_experts
+    lo = max(2 * num_experts if overlap else num_experts, min(min_slots, hi))
     assert hi >= lo, f"slot cap {hi} below the minimum {lo} slots"
 
     kv_reserve_bytes = kv_reserve_pages * cache_per_page
     # Overlap is a prefill speedup, not a requirement: when its 2*num_experts floor leaves no
     # room for the KV reserve (and the 2 pages asserted below), plan without it.
-    if overlap and 2 * num_experts * per_expert_bytes + max(kv_reserve_pages, 2) * cache_per_page > budget_bytes:
+    if (
+        overlap
+        and 2 * num_experts * per_expert_bytes
+        + max(kv_reserve_pages, 2) * cache_per_page
+        > budget_bytes
+    ):
         overlap, lo = False, num_experts
     # MoE-priority: reserve KV first, then experts greedily take the remaining budget.
     raw = (budget_bytes - kv_reserve_bytes) // per_expert_bytes
@@ -99,7 +115,9 @@ def plan_cache_budget(
     # the reserve (or negative), yielding a plan that exceeds budget_bytes. Reject here so
     # --moe-cache-auto fails in arithmetic instead of OOMing in a later CUDA allocation.
     total = moe_cache_size * per_expert_bytes + num_pages * cache_per_page
-    fit_pages = max(0, (budget_bytes - moe_cache_size * per_expert_bytes) // cache_per_page)
+    fit_pages = max(
+        0, (budget_bytes - moe_cache_size * per_expert_bytes) // cache_per_page
+    )
     assert total <= budget_bytes, (
         f"cache budget too small: minimum plan (moe={moe_cache_size} slots, "
         f"kv={num_pages} pages) needs {total / 2**30:.2f} GiB > budget {budget_bytes / 2**30:.2f} GiB; "
@@ -125,6 +143,7 @@ def resolve_moe_cache_auto(
     kv_reserve_tokens: int,
     page_size: int,
     max_slots: int | None = None,
+    min_slots: int = 0,
 ) -> tuple[int, int, bool]:
     """Resolve --moe-cache-auto into (moe_cache_size, num_pages, prefill_overlap).
 
@@ -134,7 +153,9 @@ def resolve_moe_cache_auto(
     the MoE-vs-KV split to plan_cache_budget. The (1-memory_ratio) remainder is the
     CUDA-graph/activation headroom (not subtracted here).
     """
-    budget_bytes = net_cache_budget_bytes(memory_ratio, baseline_free, weights_bytes, fixed_cache_size)
+    budget_bytes = net_cache_budget_bytes(
+        memory_ratio, baseline_free, weights_bytes, fixed_cache_size
+    )
     max_slots = total_experts if max_slots is None else min(max_slots, total_experts)
     # Every pool keeps page 0 as an unreachable dummy/sentinel. The CLI floor is expressed in
     # usable tokens, so reserve that internal page in addition to the user-visible capacity.
@@ -149,4 +170,5 @@ def resolve_moe_cache_auto(
         kv_reserve_pages=kv_reserve_pages,
         max_slots=max_slots,
         page_size=page_size,
+        min_slots=min_slots,
     )

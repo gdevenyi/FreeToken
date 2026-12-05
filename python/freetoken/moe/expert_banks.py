@@ -292,6 +292,7 @@ def _mixed_expert_banks(
     workers,
     chunk,
     layer_sink=None,
+    resident=False,
 ) -> ExpertBanks:
     from freetoken.moe.expert_pieces import iter_expert_pieces
 
@@ -324,6 +325,7 @@ def _mixed_expert_banks(
                 layer_sink=layer_sink,
                 dummy=dummy,
                 layers=layers,
+                resident=resident,
             )
         )
         logger.info_rank0(
@@ -508,10 +510,8 @@ def load_expert_banks(
     )
 
     mixed = is_mixed(layer_methods)
-    if mixed and (resident or layer_residency is not None):
-        raise ValueError(
-            "experts of several formats are served from the offload slot cache only (no resident experts, no --moe-cpu-layers)"
-        )
+    if mixed and layer_residency is not None:
+        raise ValueError("experts of several formats do not support --moe-cpu-layers")
     if resident:
         assert method is not None and layer_sink is None and layer_residency is None
     if model_path and is_ftw_checkpoint(model_path) and not dummy:
@@ -583,6 +583,7 @@ def load_expert_banks(
                 workers,
                 chunk,
                 layer_sink,
+                resident,
             )
         if method is not None and method.kind is QuantKind.GGUF:
             from freetoken.distributed import try_get_tp_info
@@ -595,9 +596,7 @@ def load_expert_banks(
                 else 1
             )
             ep_offset = (
-                tp.rank * (model_config.num_experts // ep_size)
-                if ep_size > 1
-                else 0
+                tp.rank * (model_config.num_experts // ep_size) if ep_size > 1 else 0
             )
             # each layer keeps its own ggml types, so the banks come from the file, not from one method's layout
             return load_gguf_expert_banks(
@@ -734,7 +733,13 @@ def attach_resident_banks(layers, banks: ExpertBanks) -> None:
         rows = {
             role: (e, *spec.shape) for role, spec in layout.items() if not spec.resident
         }
-        if set(banks.sources) != set(rows):
+        # experts of several formats: the banks span every format's roles, a layer holds data only in its own
+        foreign = [
+            role
+            for role in set(banks.sources) - set(rows)
+            if banks.sources[role][i].numel()
+        ]
+        if not set(rows) <= set(banks.sources) or foreign:
             raise ValueError(
                 f"expert banks hold {sorted(banks.sources)}, the {layer.quant_method.kernel.name} kernel reads {sorted(rows)}"
             )
@@ -760,7 +765,5 @@ def attach_resident_banks(layers, banks: ExpertBanks) -> None:
                     f"the {layer.quant_method.kernel.name} kernel needs {num_layers * e} {layout[role].dtype} {role} values, the expert banks carry {None if a is None else (a.numel(), a.dtype)}"
                 )
             alphas.append(a)
-        layer._expert_banks = {
-            role: per_layer[i] for role, per_layer in banks.sources.items()
-        }
+        layer._expert_banks = {role: banks.sources[role][i] for role in rows}
         layer._expert_alphas = tuple(a[i * e : (i + 1) * e] for a in alphas) or None

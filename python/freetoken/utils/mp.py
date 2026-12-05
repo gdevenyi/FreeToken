@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import time
-from typing import Callable, Dict, Generic, TypeVar
+from collections.abc import Callable, Collection
+from typing import Generic, TypeVar
 
 import msgpack
 import zmq
@@ -15,7 +16,7 @@ class ZmqPushQueue(Generic[T]):
         self,
         addr: str,
         create: bool,
-        encoder: Callable[[T], Dict],
+        encoder: Callable[[T], dict],
     ):
         self.context = zmq.Context()
         self.socket = self.context.socket(zmq.PUSH)
@@ -36,7 +37,7 @@ class ZmqAsyncPushQueue(Generic[T]):
         self,
         addr: str,
         create: bool,
-        encoder: Callable[[T], Dict],
+        encoder: Callable[[T], dict],
     ):
         self.context = zmq.asyncio.Context()
         self.socket = self.context.socket(zmq.PUSH)
@@ -57,7 +58,7 @@ class ZmqPullQueue(Generic[T]):
         self,
         addr: str,
         create: bool,
-        decoder: Callable[[Dict], T],
+        decoder: Callable[[dict], T],
     ):
         self.context = zmq.Context()
         self.socket = self.context.socket(zmq.PULL)
@@ -87,7 +88,7 @@ class ZmqAsyncPullQueue(Generic[T]):
         self,
         addr: str,
         create: bool,
-        decoder: Callable[[Dict], T],
+        decoder: Callable[[dict], T],
     ):
         self.context = zmq.asyncio.Context()
         self.socket = self.context.socket(zmq.PULL)
@@ -108,41 +109,54 @@ class ZmqPubQueue(Generic[T]):
         self,
         addr: str,
         create: bool,
-        encoder: Callable[[T], Dict],
+        encoder: Callable[[T], dict],
+        subscribers: Collection[str] = (),
+        subscribe_timeout: float | None = None,
     ):
+        """``subscribers``: the names of the ``ZmqSubQueue``s that must have subscribed before the first send, since PUB
+        silently drops what it sends before a subscription reaches it. ``subscribe_timeout`` (seconds) bounds that wait,
+        which ``wait_for_subscribers`` runs up front and the first send runs if no one did."""
         self.context = zmq.Context()
-        # XPUB sends like a PUB and surfaces inbound subscription events, so
-        # wait_for_subscribers can close the slow-joiner gap
-        self.socket = self.context.socket(zmq.XPUB)
-        # By default XPUB reports only the first subscriber of a topic; TP > 2 has several on ""
-        self.socket.setsockopt(zmq.XPUB_VERBOSE, 1)
+        # an XPUB reports every subscription, including the topic each named subscriber adds (ZmqSubQueue)
+        self.socket = self.context.socket(zmq.XPUB if subscribers else zmq.PUB)
+        if subscribers:
+            self.socket.setsockopt(zmq.XPUB_VERBOSE, 1)
         self.socket.bind(addr) if create else self.socket.connect(addr)
         self.encoder = encoder
+        self._unjoined = set(subscribers)
+        self._subscribe_timeout = subscribe_timeout
 
-    def wait_for_subscribers(self, count: int, timeout_s: float = 30.0) -> None:
-        """Block until ``count`` subscribers have registered.
-
-        A SUB's subscribe only reaches the publisher asynchronously; anything
-        broadcast before it lands is silently dropped.
-        """
-        if count <= 0:
-            return
-        deadline = time.monotonic() + timeout_s
-        seen = 0
-        while seen < count:
-            remaining_ms = int(max(0, deadline - time.monotonic()) * 1000)
-            if not self.socket.poll(remaining_ms):
-                raise TimeoutError(f"only {seen}/{count} subscribers registered within {timeout_s}s")
-            event = self.socket.recv(copy=False)
-            if event.bytes and event.bytes[0] == 1:
-                seen += 1
+    def wait_for_subscribers(self) -> None:
+        """Block until every named subscriber has subscribed; raise naming the missing ones after ``subscribe_timeout``."""
+        deadline = (
+            None
+            if self._subscribe_timeout is None
+            else time.monotonic() + self._subscribe_timeout
+        )
+        while self._unjoined:
+            wait = (
+                None
+                if deadline is None
+                else max(0, int((deadline - time.monotonic()) * 1000))
+            )
+            if not self.socket.poll(wait):
+                missing = ", ".join(sorted(self._unjoined))
+                raise RuntimeError(
+                    f"{missing} never subscribed to this publisher within {self._subscribe_timeout:g} s"
+                )
+            msg = self.socket.recv()
+            # 0x01 + topic is a subscribe (0x00 an unsubscribe); a subscriber that reconnects subscribes again, which the
+            # set absorbs, and the unnamed "" subscriptions name no one
+            if msg[:1] == b"\x01":
+                self._unjoined.discard(msg[1:].decode(errors="replace"))
 
     def put_raw(self, raw: bytes):
+        if self._unjoined:
+            self.wait_for_subscribers()
         self.socket.send(raw, copy=False)
 
     def put(self, obj: T):
-        event = msgpack.packb(self.encoder(obj), use_bin_type=True)
-        self.socket.send(event, copy=False)
+        self.put_raw(msgpack.packb(self.encoder(obj), use_bin_type=True))
 
     def stop(self):
         self.socket.close()
@@ -154,12 +168,17 @@ class ZmqSubQueue(Generic[T]):
         self,
         addr: str,
         create: bool,
-        decoder: Callable[[Dict], T],
+        decoder: Callable[[dict], T],
+        name: str | None = None,
     ):
+        """``name``: also subscribe to that topic, which nothing is published on, so a ``ZmqPubQueue`` waiting for its
+        ``subscribers`` can tell this subscriber's arrival from the others'."""
         self.context = zmq.Context()
         self.socket = self.context.socket(zmq.SUB)
         self.socket.bind(addr) if create else self.socket.connect(addr)
         self.socket.setsockopt_string(zmq.SUBSCRIBE, "")
+        if name is not None:
+            self.socket.setsockopt_string(zmq.SUBSCRIBE, name)
         self.decoder = decoder
 
     def get(self) -> T:

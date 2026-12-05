@@ -9,34 +9,44 @@ Contracts shared across modules (do not rename):
 - kvcache.qsa_pool.QSAKVCache(MHAKVCache): ``cmp_k_cache(slot) -> [rows, index_head_dim]`` (compressed index keys, row = kv slot // index_ratio), ``pending_ring(slot) -> [num_req_slots, ring_capacity, index_head_dim]`` (per-request pre-RoPE index-k tail indexed by table_idx, never cleared), ``cmp_scratch_base`` (int, first scratch row for non-closing decode writes). ``slot`` is the sparse layer's order in the attention backend.
 """
 
+# Official FP8 checkpoints share qwen3_5_moe's block-fp8 expert layout and bf16 ones its stacked experts (same
+# model.language_model.layers.* keys), so reuse its expert readers.
+from freetoken.models.qwen3_5_moe.weight import (
+    iter_expert_pieces,
+    iter_weights_parallel,
+)
+
 from .config import parse_config
-from .gguf import gguf_float_modules, gguf_mm_config, iter_gguf_weights, parse_gguf_config, to_gguf
+from .gguf import (
+    gguf_float_modules,
+    gguf_mm_config,
+    iter_gguf_weights,
+    parse_gguf_config,
+    to_gguf,
+)
 from .model import Qwen4ExpForCausalLM, Qwen4ExpForConditionalGeneration
 from .weight import (
     ftw_side_files,
-    nvfp4_expert_spec,
     iter_vision_weights,
     iter_weights,
     load_ple_table,
+    nvfp4_expert_spec,
 )
 
-# Official FP8 checkpoints share qwen3_5_moe's block-fp8 expert layout (same
-# model.language_model.layers.* keys), so reuse its expert reader.
-from freetoken.models.qwen3_5_moe.weight import iter_expert_pieces
-
 __all__ = [
-    "ftw_side_files",
-    "nvfp4_expert_spec",
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",
-    "iter_vision_weights",
-    "iter_weights",
-    "load_ple_table",
-    "parse_config",
-    "iter_expert_pieces",
+    "ftw_side_files",
     "gguf_float_modules",
     "gguf_mm_config",
+    "iter_expert_pieces",
     "iter_gguf_weights",
+    "iter_vision_weights",
+    "iter_weights",
+    "iter_weights_parallel",
+    "load_ple_table",
+    "nvfp4_expert_spec",
+    "parse_config",
     "parse_gguf_config",
     "to_gguf",
 ]

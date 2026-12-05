@@ -390,7 +390,13 @@ class FrontendManager:
         def _fail_all() -> None:
             # stats too, not just ack_map: client-aborted requests still count as active until a terminal reply
             for uid in set(self.ack_map) | set(self.stats.inflight_uids):
-                reply = UserReply(uid=uid, incremental_output="", finished=True, error=message, error_code=BACKEND_FAILED)
+                reply = UserReply(
+                    uid=uid,
+                    incremental_output="",
+                    finished=True,
+                    error=message,
+                    error_code=BACKEND_FAILED,
+                )
                 self.stats.observe(reply)
                 if uid in self.ack_map:
                     self.ack_map[uid].append(reply)

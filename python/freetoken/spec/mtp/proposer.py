@@ -307,6 +307,7 @@ class MTPProposer(Proposer):
                 num_req_slots=rows,
                 num_speculative_tokens=self.k,
                 kv_format=getattr(self.config, "kv_format", NONE),
+                qsa_index_fp8=getattr(self.config, "indexer_kv_dtype", "auto") == "fp8",
             )
         width = self.draft.relay_width(self.config.model_config)
         self.relay = HiddenRelay(rows, width, self.dtype, ctx.device)

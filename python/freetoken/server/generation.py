@@ -50,7 +50,6 @@ from .reasoning_parser import (
     strip_special_tokens,
 )
 
-
 #: ``UserReply.error_code`` of the replies that end in-flight requests after a backend worker death.
 BACKEND_FAILED = "backend_failed"
 

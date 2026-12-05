@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import msgpack
-import pytest
 import time
 
+import msgpack
+import pytest
 from freetoken.utils import ZmqPubQueue, ZmqSubQueue
-
-ADDR = "tcp://127.0.0.1:5590"
 
 
 def encode(obj: dict) -> dict:
@@ -25,12 +23,19 @@ def _close(*queues) -> None:
             pass
 
 
-def test_pub_wait_for_subscribers_then_deliver():
+def test_pub_wait_for_subscribers_then_deliver(tmp_path):
+    addr = f"ipc://{tmp_path}/deliver"
     pub = sub = None
     try:
-        pub = ZmqPubQueue(ADDR, create=True, encoder=encode)
-        sub = ZmqSubQueue(ADDR, create=False, decoder=decode)
-        pub.wait_for_subscribers(1, timeout_s=10.0)
+        pub = ZmqPubQueue(
+            addr,
+            create=True,
+            encoder=encode,
+            subscribers=["rank 1"],
+            subscribe_timeout=10.0,
+        )
+        sub = ZmqSubQueue(addr, create=False, decoder=decode, name="rank 1")
+        pub.wait_for_subscribers()
         msg = {"role": "broadcast", "seq": 1}
         pub.put(msg)
         deadline = time.monotonic() + 2.0
@@ -42,32 +47,47 @@ def test_pub_wait_for_subscribers_then_deliver():
         _close(sub, pub)
 
 
-def test_pub_wait_zero_returns_immediately():
+def test_pub_wait_zero_returns_immediately(tmp_path):
+    addr = f"ipc://{tmp_path}/zero"
     pub = None
     try:
-        pub = ZmqPubQueue(ADDR, create=True, encoder=encode)
-        pub.wait_for_subscribers(0, timeout_s=1.0)
+        pub = ZmqPubQueue(addr, create=True, encoder=encode, subscribers=())
+        pub.wait_for_subscribers()
     finally:
         _close(pub)
 
 
-def test_pub_wait_timeout_without_subscribers():
+def test_pub_wait_timeout_without_subscribers(tmp_path):
+    addr = f"ipc://{tmp_path}/timeout"
     pub = None
     try:
-        pub = ZmqPubQueue(ADDR, create=True, encoder=encode)
-        with pytest.raises(TimeoutError):
-            pub.wait_for_subscribers(1, timeout_s=1.0)
+        pub = ZmqPubQueue(
+            addr,
+            create=True,
+            encoder=encode,
+            subscribers=["rank 1"],
+            subscribe_timeout=0.5,
+        )
+        with pytest.raises(RuntimeError, match="rank 1 never subscribed"):
+            pub.wait_for_subscribers()
     finally:
         _close(pub)
 
 
-def test_payload_roundtrip_bytes_identical():
+def test_payload_roundtrip_bytes_identical(tmp_path):
     """XPUB must deliver the same msgpack bytes a PUB would."""
+    addr = f"ipc://{tmp_path}/roundtrip"
     pub = sub = None
     try:
-        pub = ZmqPubQueue(ADDR, create=True, encoder=encode)
-        sub = ZmqSubQueue(ADDR, create=False, decoder=decode)
-        pub.wait_for_subscribers(1, timeout_s=10.0)
+        pub = ZmqPubQueue(
+            addr,
+            create=True,
+            encoder=encode,
+            subscribers=["rank 1"],
+            subscribe_timeout=10.0,
+        )
+        sub = ZmqSubQueue(addr, create=False, decoder=decode, name="rank 1")
+        pub.wait_for_subscribers()
         obj = {"tokens": [1, 2, 3], "nested": {"a": b"\x00\x01"}}
         packed = msgpack.packb(obj, use_bin_type=True)
         pub.put_raw(packed)

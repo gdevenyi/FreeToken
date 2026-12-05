@@ -40,6 +40,7 @@ from freetoken.kvcache.linear_state_pool import (
     gdn_prefill_workspace_bytes,
     state_pool_bytes,
 )
+from freetoken.kvcache.qsa_pool import QSAKVCache
 from freetoken.layers import (
     OffloadMoELayer,
     ParallelLMHead,
@@ -85,6 +86,7 @@ from freetoken.moe.pool_policy import (
     pool_of_layer,
     resolve_profile,
     split_slots,
+    stage_floor,
 )
 from freetoken.utils import (
     align_ceil,
@@ -341,6 +343,20 @@ def _adjust_spec_config(config, override, windowed_kv: bool) -> None:
 
 
 def _validate_kv_format(config, model_config) -> None:
+    pool_cls = resolve_pool_class(model_config)
+    indexer_kv_dtype = getattr(config, "indexer_kv_dtype", "auto")
+    if indexer_kv_dtype not in ("auto", "bf16", "fp8"):
+        raise ValueError(
+            f"--indexer-kv-dtype must be auto, bf16 or fp8, got {indexer_kv_dtype!r}"
+        )
+    if indexer_kv_dtype == "bf16" and config.dtype != torch.bfloat16:
+        raise ValueError(
+            f"--indexer-kv-dtype bf16 needs --dtype bfloat16, got {config.dtype}"
+        )
+    if indexer_kv_dtype != "auto" and pool_cls is not QSAKVCache:
+        raise ValueError(
+            f"--indexer-kv-dtype applies to QSA attention models; {model_config.model_type} has none"
+        )
     kv_format = getattr(config, "kv_format", NONE)
     raw_kv_dtype = getattr(config, "kv_cache_dtype", "auto")
     cfg_dtype = getattr(config, "dtype", None)
@@ -1161,7 +1177,7 @@ class Engine:
             batch.mm_embeds = torch.cat([p.to(self.dtype) for p in parts], dim=0)
 
     def _resolve_auto_moe_cache_size(
-        self, config: EngineConfig, banks, method=None, max_slots=None
+        self, config: EngineConfig, banks, method=None, max_slots=None, min_slots=0
     ) -> tuple[int, int, bool]:
         """Resolve --moe-cache-auto into (moe_cache_size, num_pages, prefill_overlap).
 
@@ -1187,13 +1203,15 @@ class Engine:
             config.model_config, "local_num_experts", config.model_config.num_experts
         )
         total_experts = config.model_config.num_moe_layers * num_experts
+        per_expert_bytes = expert_bytes_per_slot(banks.sources)
         return resolve_moe_cache_auto(
             baseline_free=self._baseline_free,
             weights_bytes=self._weights_bytes,
             memory_ratio=config.memory_ratio,
             cache_per_page=cache_per_page,
             fixed_cache_size=fixed_cache_size,
-            per_expert_bytes=expert_bytes_per_slot(banks.sources),
+            per_expert_bytes=per_expert_bytes,
+            min_slots=min_slots,
             num_experts=num_experts,
             total_experts=total_experts,
             prefill_overlap=config.moe_prefill_overlap,
@@ -1217,10 +1235,10 @@ class Engine:
         layer_methods = offload_layer_methods(self.model)
         if not is_mixed(layer_methods):
             layer_methods = None
-        elif config.moe_strategy == "cpu" or config.moe_cpu_layers:
+        elif config.moe_cpu_layers:
             raise ValueError(
                 "this model's experts come in several formats, which are served from per-format GPU slot pools; "
-                "they do not combine with --moe-strategy cpu or --moe-cpu-layers (use offload or hybrid)"
+                "they do not combine with --moe-cpu-layers (use offload, hybrid or cpu)"
             )
         # Fast path: an FTW checkpoint loads its repacked banks directly.
         # Slow path: load_expert_banks auto-picks parallel vs serial baseline by
@@ -1278,6 +1296,7 @@ class Engine:
                 cpu_layer_ids,
                 method,
                 capped=_pin_budget_bytes(reserved) is not None,
+                layer_methods=layer_methods,
             )
             requested_residency = None
             if split_residency:
@@ -1326,10 +1345,15 @@ class Engine:
         if probe:
             cpu_layer_ids = probed
             decode_target, split_residency = self._residency_split(
-                config, cpu_layer_ids, method, capped=True
+                config,
+                cpu_layer_ids,
+                method,
+                capped=True,
+                layer_methods=layer_methods,
             )
         from freetoken.engine.cache_budget import (
             expert_bytes_per_slot,
+            layer_bank_bytes,
             layer_slot_bytes,
         )
 
@@ -1349,7 +1373,16 @@ class Engine:
         if locked_fetch:
             # a locked refill costs a staged copy: place the locked pools after the pinned ones, which hold the prefill staging when they are big enough
             self._moe_pool_groups.sort(key=lambda layers: layers[0] in cpu_layer_ids)
-        if len(self._moe_pool_groups) > 1 and cpu_layer_ids and not locked_fetch:
+        # --moe-strategy cpu decodes no layer from the slots, which only back the prefill staging (sized below)
+        staging_only = (
+            config.moe_strategy == "cpu" and config.moe_cache_scope == "unified"
+        )
+        if (
+            len(self._moe_pool_groups) > 1
+            and cpu_layer_ids
+            and not locked_fetch
+            and not staging_only
+        ):
             raise ValueError(
                 "several MoE slot pools (--moe-cache-scope per-layer, or experts in several quant formats) need every MoE "
                 "layer to decode from the GPU slot cache; they combine with --moe-cpu-layers only for locked layers under "
@@ -1378,8 +1411,15 @@ class Engine:
         elastic_auto_defer = False
         greedy_auto_plan: tuple[int, int, bool] | None = None
         if config.moe_cache_auto:
+            # experts of several formats: the cache must still stage one whole layer of each through the shared bank bytes
+            floor = stage_floor(
+                layer_bank_bytes(banks.sources),
+                pools,
+                local_num_experts,
+                self._moe_expert_counts,
+            )
             size, pages, overlap = self._resolve_auto_moe_cache_size(
-                config, banks, method, max_slots=size_cap
+                config, banks, method, max_slots=size_cap, min_slots=floor
             )
             if config.moe_prefill_overlap and not overlap:
                 logger.info_rank0(
@@ -1428,6 +1468,21 @@ class Engine:
             logger.info_rank0(
                 f"--moe-cache-mem {mem_GB(config.moe_cache_mem)} resolved moe_cache_size={size} "
                 f"({per_slot / 2**20:.2f} MiB per slot, prefill_overlap={overlap})"
+            )
+        if staging_only and len(pools) > 1:
+            # 2 * local_num_experts slots split over the pools leave a bank short of two layers of its widest format
+            size = stage_floor(
+                layer_bank_bytes(banks.sources),
+                pools,
+                local_num_experts,
+                self._moe_expert_counts,
+                buffers=2,
+            )
+            object.__setattr__(
+                config, "moe_cache_size", max(config.moe_cache_size, size)
+            )
+            logger.info_rank0(
+                f"MoE backend 'cpu': {len(pools)} slot pools, prefill double buffer of moe_cache_size={config.moe_cache_size}"
             )
         _require_offload_cache_size(config.moe_cache_size, local_num_experts)
         pool_sizes = split_slots(config.moe_cache_size, pools, self._moe_expert_counts)
@@ -1504,6 +1559,7 @@ class Engine:
             bank_allocator=bank_allocator,
             ep_size=ep_size,
             ep_offset=ep_offset,
+            layer_order=config.model_config.moe_layer_order or None,
         )
         # before set_bank_sources: the residency validation and the copy plan's skip of non-pinned layers key on the CPU-layer set
         cache.cpu_layer_ids = cpu_layer_ids
@@ -1675,7 +1731,13 @@ class Engine:
         return self.elastic_pool.make_moe_bank_allocator()
 
     def _residency_split(
-        self, config: EngineConfig, cpu_layer_ids, method, *, capped: bool
+        self,
+        config: EngineConfig,
+        cpu_layer_ids,
+        method,
+        *,
+        capped: bool,
+        layer_methods=None,
     ):
         """(decode_target, split_residency) for a CPU-layer set; turns prefill overlap off when some layers stay unpinned."""
         # the kernels were picked for model_config.decode_target; --moe-cpu-layers auto may still find that every bank fits the pin budget
@@ -1692,15 +1754,16 @@ class Engine:
         )
         if config.moe_strategy == "cpu" and not split_residency:
             # cpu mode pins every bank for the prefill double buffer; over the pin cap that dies in cudaHostRegister, so lock everything instead
-            from freetoken.moe.expert_banks import bank_bytes_estimate, ftw_bank_bytes
-
             budget = _pin_budget_bytes(self._host_tables_bytes)
             bank_bytes = None
             if budget is not None:
-                bank_bytes = ftw_bank_bytes(config.model_path) or bank_bytes_estimate(
-                    config.model_config, method
-                )
+                bank_bytes = _bank_bytes(config, method, layer_methods)
             if bank_bytes and bank_bytes > budget:
+                if layer_methods is not None:
+                    raise ValueError(
+                        f"--moe-strategy cpu: the expert banks ({bank_bytes / 2**30:.2f} GiB) exceed this host's pin budget, and "
+                        "experts of several formats cannot be OS-locked instead"
+                    )
                 split_residency = True
                 logger.info_rank0(
                     f"--moe-strategy cpu: banks {bank_bytes / 2**30:.2f} GiB exceed the "
@@ -2586,7 +2649,7 @@ def _is_unified_memory_gpu(index: int | None = None) -> bool:
         return False
 
 
-_RESIDENT_EXPERT_QUANTS = ("none", "fp8_block", "nvfp4", "gguf")
+_RESIDENT_EXPERT_QUANTS = ("none", "fp8_block", "mxfp8", "nvfp4", "gguf")
 
 
 def _fused_resident_ok(model_config) -> bool:
@@ -2801,6 +2864,7 @@ _CPU_MOE_ACTS = (
     "gelu_pytorch_tanh",
     "swigluoai",
     "swiglu_clamp",
+    "softcap_swiglu",
 )
 
 
@@ -3068,6 +3132,11 @@ def _adjust_config(config: EngineConfig):
         object.__setattr__(config, attr, value)
 
     model_config = config.model_config
+    if getattr(config, "swa_full_tokens_ratio", 0.2) is None:
+        override(
+            "swa_full_tokens_ratio",
+            getattr(model_config, "swa_full_tokens_ratio", None) or 0.2,
+        )
     single_stream_only = getattr(model_config, "single_stream_only", False)
     is_dsv4 = getattr(model_config, "dsv4_args", None) is not None
     is_dsv41 = getattr(model_config, "dsv41_args", None) is not None
@@ -3212,6 +3281,8 @@ def _adjust_config(config: EngineConfig):
 
     if getattr(config, "speculative_algorithm", None) is not None:
         _adjust_spec_config(config, override, is_dsv4 or is_dsv41 or has_swa_attention)
+        # a proposer may add its own KV layers to the target's config
+        model_config = config.model_config
 
     if config.moe_cache_rate is not None:
         local_experts = getattr(

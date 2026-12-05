@@ -216,6 +216,8 @@ class Req:
         None  # structural policy: the first turn boundary, whose snapshot is pinned
     )
     swa_evicted_seqlen: int = 0  # SWA radix: positions < this had their swa KV freed (slid out of window) during decode
+    # SWA window states (tier 2, ...): per tier, the [lo, hi) position spans of this request's own live rows
+    state_live: tuple = ()
     decode_batch_idx: int = 0  # SWA radix: # of decode forwards done; the proactive free_swa skips the first (overlap guard)
     # Set once, at the first sampled tool-call opener token (scheduler detection): the state
     # length just after that token (its index + 1). A client-side rewrite of the echoed tool

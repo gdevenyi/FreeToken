@@ -16,7 +16,7 @@ Commands:
   daemon      Run the FreeToken supervisor (persistent engine service)
   launch      Configure and launch an agent against a FreeToken server
   checkpoint  Convert an HF safetensors checkpoint to FTW
-  bench       Run a micro-benchmark (e.g. "bench bw" = CPU vs PCIe bandwidth)
+  bench       Run a benchmark ("bench bw" = CPU vs PCIe bandwidth, "bench serve" = API speed)
 
 Use "ft <command> --help" for command-specific options.
 Use "ft --version" to print the FreeToken version.""",
@@ -66,8 +66,9 @@ def _print_bench_help(file: TextIO) -> None:
         """usage: ft bench <subcommand> [args]
 
 Subcommands:
-  bw   Benchmark CPU vs PCIe bandwidth and pick the MoE backend (hybrid/offload)
-  kld  KL divergence of a server (--enable-kld-endpoint) against a llama.cpp base file
+  bw      Benchmark CPU vs PCIe bandwidth and pick the MoE backend (hybrid/offload)
+  kld     KL divergence of a server (--enable-kld-endpoint) against a llama.cpp base file
+  serve   Benchmark prefill / decode speed of a running ft serve through its API
 
 Use "ft bench <subcommand> --help" for subcommand-specific options.""",
         file=file,
@@ -90,6 +91,10 @@ def _run_bench(argv: list[str]) -> int:
         from freetoken.benchmark.kld import main
 
         return main(argv[1:], prog="ft bench kld")
+    if sub == "serve":
+        from freetoken.benchmark.serve import main
+
+        return main(argv[1:], prog="ft bench serve")
     print(f"unknown ft bench subcommand: {sub}", file=sys.stderr)
     _print_bench_help(sys.stderr)
     return 2
