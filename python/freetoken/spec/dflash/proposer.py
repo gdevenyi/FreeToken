@@ -312,10 +312,12 @@ class DFlashProposer(Proposer):
         self._slots_buf_idx = 0
 
     def _ensure_propose_host_bufs(self, cap: int):
-        bufs = self._propose_host_bufs
+        bufs = getattr(self, "_propose_host_bufs", None)
         if bufs is not None and bufs[0][0].shape[0] >= cap:
             return bufs
-        size = max(cap, int(getattr(self.config, "max_running_req", 0)) + 1)
+        size = max(
+            cap, int(getattr(getattr(self, "config", None), "max_running_req", 0)) + 1
+        )
         pin = self.device.type == "cuda"
         h_starts = [
             torch.empty(size, dtype=torch.int64, pin_memory=pin) for _ in range(2)
@@ -659,7 +661,7 @@ class DFlashProposer(Proposer):
         total = padded or bs
         pad = total - bs
         h_starts_b, h_flags_b, h_temps_b, _, _ = self._ensure_propose_host_bufs(total)
-        buf_i = self._propose_buf_idx
+        buf_i = getattr(self, "_propose_buf_idx", 0)
         self._propose_buf_idx = 1 - buf_i
         starts = h_starts_b[buf_i][:total]
         flags = h_flags_b[buf_i][:total]
@@ -747,7 +749,7 @@ class DFlashProposer(Proposer):
         slots = None
         if self.window is not None:
             _, _, _, h_slots_b, d_slots = self._ensure_propose_host_bufs(padded)
-            buf_i = self._slots_buf_idx
+            buf_i = getattr(self, "_slots_buf_idx", 0)
             self._slots_buf_idx = 1 - buf_i
             h_s = h_slots_b[buf_i][:padded]
             for i, r in enumerate(batch.padded_reqs):

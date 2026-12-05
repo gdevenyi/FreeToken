@@ -62,10 +62,12 @@ class SpecRunner:
         self._propose_buf_idx = 0
 
     def _ensure_propose_bufs(self, bs: int):
-        bufs = self._propose_bufs
+        bufs = getattr(self, "_propose_bufs", None)
         if bufs is not None and bufs[0][0].shape[0] >= bs:
             return bufs
-        cap = max(bs, int(getattr(self.config, "max_running_req", 0)) + 1)
+        cap = max(
+            bs, int(getattr(getattr(self, "config", None), "max_running_req", 0)) + 1
+        )
         pin = self.device.type == "cuda"
         h_rows = [torch.empty(cap, dtype=torch.int64, pin_memory=pin) for _ in range(2)]
         h_cols = [torch.empty(cap, dtype=torch.int64, pin_memory=pin) for _ in range(2)]
@@ -171,7 +173,7 @@ class SpecRunner:
         """Draft k tokens per request into token_pool after its pending token at cached_len."""
         bs = len(reqs)
         h_rows_b, h_cols_b, d_rows_b, d_cols_b, k_offs = self._ensure_propose_bufs(bs)
-        buf_i = self._propose_buf_idx
+        buf_i = getattr(self, "_propose_buf_idx", 0)
         self._propose_buf_idx = 1 - buf_i
         h_rows, h_cols = h_rows_b[buf_i][:bs], h_cols_b[buf_i][:bs]
         for i, r in enumerate(reqs):
