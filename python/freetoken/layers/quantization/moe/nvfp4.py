@@ -269,6 +269,21 @@ def _marlin_symbols_ok() -> bool:
     return True
 
 
+@functools.cache
+def _marlin_alpha_dtype() -> torch.dtype:
+    """vLLM >=0.30 keeps NVFP4 Marlin global_scale in fp32 (accepting ``a_dtype``); older builds use bf16."""
+    try:
+        from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
+            nvfp4_marlin_process_global_scale,
+        )
+
+        if "a_dtype" in inspect.signature(nvfp4_marlin_process_global_scale).parameters:
+            return torch.float32
+    except Exception:  # noqa: BLE001
+        pass
+    return torch.bfloat16
+
+
 # Marlin pack: mirrors vLLM's prepare_moe_fp4_layer_for_marlin so the host prep always matches the AOT op.
 def _marlin_pack_proj(
     packed: torch.Tensor,
@@ -323,7 +338,10 @@ def _marlin_pack_proj(
     if isinstance(s, tuple):  # newer vLLM returns (scales, scale_factor)
         s, factor = s
         g_max = g_max / factor
-    g_out = nvfp4_marlin_process_global_scale(g_max.to(torch.bfloat16).reshape(1))
+    if _marlin_alpha_dtype() == torch.float32:
+        g_out = nvfp4_marlin_process_global_scale(g_max.reshape(1), torch.bfloat16)
+    else:
+        g_out = nvfp4_marlin_process_global_scale(g_max.to(torch.bfloat16).reshape(1))
     return qweight, s, g_out
 
 
@@ -453,13 +471,14 @@ class MarlinNvfp4MoEKernel(MoEKernel):
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
         i, h = cfg.local_intermediate, cfg.hidden
+        alpha_dtype = _marlin_alpha_dtype()
         return {
             "gate_up": BankSpec((h // GROUP, 4 * i), torch.int32),
             "gate_up_scale": BankSpec((h // GROUP, 2 * i), FP8),
             "down": BankSpec((i // GROUP, 2 * h), torch.int32),
             "down_scale": BankSpec((i // GROUP, h), FP8),
-            "gate_up_alpha": BankSpec((), torch.bfloat16, resident=True),
-            "down_alpha": BankSpec((), torch.bfloat16, resident=True),
+            "gate_up_alpha": BankSpec((), alpha_dtype, resident=True),
+            "down_alpha": BankSpec((), alpha_dtype, resident=True),
         }
 
     def pack(self, pieces, cfg: MoEConfig, out):
@@ -476,8 +495,9 @@ class MarlinNvfp4MoEKernel(MoEKernel):
             global_rows(pieces["down_global"], h),
         )
         e = gu.shape[0]
-        gate_up_alpha = torch.empty(e, dtype=torch.bfloat16, device=device)
-        down_alpha = torch.empty(e, dtype=torch.bfloat16, device=device)
+        alpha_dtype = _marlin_alpha_dtype()
+        gate_up_alpha = torch.empty(e, dtype=alpha_dtype, device=device)
+        down_alpha = torch.empty(e, dtype=alpha_dtype, device=device)
         for k in range(e):
             qw, sc, al = _marlin_pack_proj(
                 gu[k].to(device),

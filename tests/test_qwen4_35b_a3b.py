@@ -405,19 +405,27 @@ class TestBlockFP8AndStackedBF16Sharding:
         down_w = torch.arange(256 * 512, dtype=torch.int16).view(256, 512)
         down_s = torch.arange(2 * 4, dtype=torch.float32).view(2, 4)
 
-        w0, s0 = _tp_shard_fp8_expert(gate_w, gate_s, "gate", tp_rank=0, tp_size=2)
-        w1, s1 = _tp_shard_fp8_expert(gate_w, gate_s, "gate", tp_rank=1, tp_size=2)
+        w0 = _tp_shard_fp8_expert("gate", gate_w, 512, tp_size=2, tp_rank=0)
+        w1 = _tp_shard_fp8_expert("gate", gate_w, 512, tp_size=2, tp_rank=1)
+        s0 = _tp_shard_fp8_expert("gate_scale", gate_s, 512, tp_size=2, tp_rank=0)
+        s1 = _tp_shard_fp8_expert("gate_scale", gate_s, 512, tp_size=2, tp_rank=1)
         assert w0.shape == (256, 256) and s0.shape == (2, 2)
         assert torch.equal(torch.cat([w0, w1], dim=0), gate_w)
         assert torch.equal(torch.cat([s0, s1], dim=0), gate_s)
 
-        dw0, ds0 = _tp_shard_fp8_expert(down_w, down_s, "down", tp_rank=0, tp_size=2)
-        dw1, ds1 = _tp_shard_fp8_expert(down_w, down_s, "down", tp_rank=1, tp_size=2)
+        dw0 = _tp_shard_fp8_expert("down", down_w, 512, tp_size=2, tp_rank=0)
+        dw1 = _tp_shard_fp8_expert("down", down_w, 512, tp_size=2, tp_rank=1)
+        ds0 = _tp_shard_fp8_expert("down_scale", down_s, 512, tp_size=2, tp_rank=0)
+        ds1 = _tp_shard_fp8_expert("down_scale", down_s, 512, tp_size=2, tp_rank=1)
         assert dw0.shape == (256, 256) and ds0.shape == (2, 2)
         assert torch.equal(torch.cat([dw0, dw1], dim=1), down_w)
         assert torch.equal(torch.cat([ds0, ds1], dim=1), down_s)
 
-    def test_stacked_bf16_expert_pieces_tp2(self):
+    def test_stacked_bf16_expert_pieces_tp2(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import freetoken.distributed.info as dist_info
+        from freetoken.distributed import DistributedInfo
         from freetoken.moe.expert_pieces import stacked_expert_pieces
 
         E, I, H = 4, 32, 16
@@ -425,110 +433,115 @@ class TestBlockFP8AndStackedBF16Sharding:
         up = torch.randn(E, I, H, dtype=torch.bfloat16)
         w13 = torch.cat([gate, up], dim=1)
         w2 = torch.randn(E, H, I, dtype=torch.bfloat16)
-        src = {"p.experts.gate_up_proj": w13, "p.experts.down_proj": w2}
+        tensors = [
+            ("model.layers.0.mlp.experts.gate_up_proj", w13),
+            ("model.layers.0.mlp.experts.down_proj", w2),
+        ]
+        cfg = SimpleNamespace(
+            num_experts=E, moe_ep=False, is_moe_layer=lambda layer: True, num_layers=1
+        )
 
-        p0 = dict(
-            stacked_expert_pieces(
-                src, "p.experts", E, ep_rank=0, ep_size=1, tp_rank=0, tp_size=2
-            )
+        monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(0, 2))
+        p0 = list(stacked_expert_pieces(tensors, cfg))[0]
+        monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(1, 2))
+        p1 = list(stacked_expert_pieces(tensors, cfg))[0]
+
+        assert p0.tensors["gate_up"].shape == (E, I, H)
+        assert p0.tensors["down"].shape == (E, H, I // 2)
+        assert torch.equal(
+            torch.cat(
+                [
+                    p0.tensors["gate_up"][:, : I // 2],
+                    p1.tensors["gate_up"][:, : I // 2],
+                ],
+                dim=1,
+            ),
+            gate,
         )
-        p1 = dict(
-            stacked_expert_pieces(
-                src, "p.experts", E, ep_rank=0, ep_size=1, tp_rank=1, tp_size=2
-            )
+        assert torch.equal(
+            torch.cat(
+                [
+                    p0.tensors["gate_up"][:, I // 2 :],
+                    p1.tensors["gate_up"][:, I // 2 :],
+                ],
+                dim=1,
+            ),
+            up,
         )
-        for e in range(E):
-            assert torch.equal(
-                torch.cat([p0[(e, "gate")], p1[(e, "gate")]], dim=0), gate[e]
-            )
-            assert torch.equal(torch.cat([p0[(e, "up")], p1[(e, "up")]], dim=0), up[e])
-            assert torch.equal(
-                torch.cat([p0[(e, "down")], p1[(e, "down")]], dim=1), w2[e]
-            )
+        assert torch.equal(
+            torch.cat([p0.tensors["down"], p1.tensors["down"]], dim=2), w2
+        )
 
 
 class TestStep4SM89AndTP2Optimizations:
     def test_resident_moe_tp2_uses_single_all_reduce(self, monkeypatch):
         from types import SimpleNamespace
 
-        from freetoken.distributed import DistributedInfo, set_tp_info
+        import freetoken.distributed.info as dist_info
+        from freetoken.distributed import DistributedInfo
         from freetoken.layers import LinearRowParallel
         from freetoken.layers.moe import MoELayer
         from freetoken.models.qwen4_exp.moe import Qwen4ExpMoE
 
-        prev = None
-        try:
-            from freetoken.distributed import get_tp_info
+        monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(0, 2))
+        calls = []
 
-            prev = get_tp_info()
-        except Exception:
-            prev = None
+        class _FakeComm:
+            def all_reduce(self, x):
+                calls.append(x.shape)
+                return x * 2.0
 
-        set_tp_info(0, 2)
-        try:
-            calls = []
+        moe = Qwen4ExpMoE.__new__(Qwen4ExpMoE)
+        moe._tp_size = 2
+        moe._comm = _FakeComm()
 
-            class _FakeComm:
-                def all_reduce(self, x):
-                    calls.append(x.shape)
-                    return x * 2.0
+        # Build minimal resident MoELayer + LinearRowParallel shared_expert stub.
+        se_down = LinearRowParallel.__new__(LinearRowParallel)
+        se_down.bias = None
+        se_down.quant_method = SimpleNamespace(
+            apply=lambda layer, x: x[:, :8].contiguous()
+        )
+        moe.shared_expert = SimpleNamespace(
+            gate_up_proj=SimpleNamespace(
+                forward=lambda x: torch.ones((x.shape[0], 16), dtype=x.dtype)
+            ),
+            down_proj=se_down,
+        )
+        moe.shared_expert_gate = SimpleNamespace(
+            weight=torch.zeros((1, 8), dtype=torch.bfloat16)
+        )
+        moe._compute_router_logits = lambda x: torch.zeros((x.shape[0], 4))
 
-            moe = Qwen4ExpMoE.__new__(Qwen4ExpMoE)
-            moe._tp_size = 2
-            moe._comm = _FakeComm()
+        ex = MoELayer.__new__(MoELayer)
+        ex.forward_local = lambda h, r: torch.ones_like(h)
+        moe.experts = ex
 
-            # Build minimal resident MoELayer + LinearRowParallel shared_expert stub.
-            se_down = LinearRowParallel.__new__(LinearRowParallel)
-            se_down.bias = None
-            se_down.quant_method = SimpleNamespace(
-                apply=lambda layer, x: x[:, :8].contiguous()
-            )
-            moe.shared_expert = SimpleNamespace(
-                gate_up_proj=SimpleNamespace(
-                    forward=lambda x: torch.ones((x.shape[0], 16), dtype=x.dtype)
-                ),
-                down_proj=se_down,
-            )
-            moe.shared_expert_gate = SimpleNamespace(
-                weight=torch.zeros((1, 8), dtype=torch.bfloat16)
-            )
-            moe._compute_router_logits = lambda x: torch.zeros((x.shape[0], 4))
+        monkeypatch.setattr(
+            "freetoken.models.qwen4_exp.moe.get_global_ctx",
+            lambda: SimpleNamespace(batch=SimpleNamespace(is_prefill=False)),
+        )
+        monkeypatch.setattr(
+            "freetoken.models.qwen4_exp.moe.shared_gate_sigmoid",
+            lambda x, w: torch.full((x.shape[0],), 0.5, dtype=torch.float32),
+        )
+        monkeypatch.setattr(
+            "freetoken.models.qwen4_exp.moe.shared_gate_mul_add",
+            lambda routed, shared, gate: (
+                routed + shared * gate.unsqueeze(-1).to(routed.dtype)
+            ),
+        )
+        monkeypatch.setattr(
+            "freetoken.models.qwen4_exp.moe.silu_and_mul",
+            lambda x: torch.ones((x.shape[0], 8), dtype=x.dtype),
+        )
 
-            ex = MoELayer.__new__(MoELayer)
-            ex.forward_local = lambda h, r: torch.ones_like(h)
-            moe.experts = ex
-
-            monkeypatch.setattr(
-                "freetoken.models.qwen4_exp.moe.get_global_ctx",
-                lambda: SimpleNamespace(batch=SimpleNamespace(is_prefill=False)),
-            )
-            monkeypatch.setattr(
-                "freetoken.models.qwen4_exp.moe.shared_gate_sigmoid",
-                lambda x, w: torch.full((x.shape[0],), 0.5, dtype=torch.float32),
-            )
-            monkeypatch.setattr(
-                "freetoken.models.qwen4_exp.moe.shared_gate_mul_add",
-                lambda routed, shared, gate: (
-                    routed + shared * gate.unsqueeze(-1).to(routed.dtype)
-                ),
-            )
-            monkeypatch.setattr(
-                "freetoken.models.qwen4_exp.moe.silu_and_mul",
-                lambda x: torch.ones((x.shape[0], 8), dtype=x.dtype),
-            )
-
-            x = torch.zeros((3, 8), dtype=torch.bfloat16)
-            out = moe.forward_parts(x)
-            assert isinstance(out, torch.Tensor)
-            # Exactly ONE combined all-reduce (never two separate all-reduces!).
-            assert calls == [(3, 8)]
-            # (routed=1.0 + 0.5 * shared=1.0) * 2.0 (fake all-reduce) = 3.0
-            assert torch.allclose(out, torch.full((3, 8), 3.0, dtype=torch.bfloat16))
-        finally:
-            if isinstance(prev, DistributedInfo):
-                set_tp_info(prev.rank, prev.size)
-            else:
-                set_tp_info(0, 1)
+        x = torch.zeros((3, 8), dtype=torch.bfloat16)
+        out = moe.forward_parts(x)
+        assert isinstance(out, torch.Tensor)
+        # Exactly ONE combined all-reduce (never two separate all-reduces!).
+        assert calls == [(3, 8)]
+        # (routed=1.0 + 0.5 * shared=1.0) * 2.0 (fake all-reduce) = 3.0
+        assert torch.allclose(out, torch.full((3, 8), 3.0, dtype=torch.bfloat16))
 
     def test_mtp_draft_token_casts_to_int32_for_pcie_allreduce(self):
         from types import SimpleNamespace
