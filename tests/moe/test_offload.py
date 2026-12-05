@@ -1840,7 +1840,7 @@ def test_hybrid_ep_remote_minus_one_and_crf_no_fetch():
     from freetoken.moe.offload_cache import OffloadMoeCache
 
     _init_tp()
-    L, E, slots = 2, 16, 12
+    L, E, slots = 2, 16, 20
     sources = {
         "gate_up": [
             torch.randn(E, 32, 16, dtype=torch.bfloat16).pin_memory() for _ in range(L)
@@ -1866,7 +1866,8 @@ def test_hybrid_ep_remote_minus_one_and_crf_no_fetch():
     )
     weights = torch.full((1, 8), 0.125, dtype=torch.float32, device="cuda")
     ids = raw_ids.clone()
-    routes = cache.ensure_experts_hybrid(0, ids, weights, max_fetch=2)
+    cache.hybrid_max_fetch = 2
+    routes = cache.ensure_experts_hybrid(0, ids, weights)
     torch.cuda.synchronize()
     remote_mask = raw_ids < 0
     assert (routes.cpu_ids[remote_mask] == -1).all()
@@ -1877,7 +1878,8 @@ def test_hybrid_ep_remote_minus_one_and_crf_no_fetch():
 
     # Step 2: max_fetch == 0 (num_fetch == 0) with -1 remote ids -> CRF + lease still advance.
     ids2 = raw_ids.clone()
-    routes2 = cache.ensure_experts_hybrid(0, ids2, weights, max_fetch=0)
+    cache.hybrid_max_fetch = 0
+    routes2 = cache.ensure_experts_hybrid(0, ids2, weights)
     torch.cuda.synchronize()
     assert (routes2.cpu_ids[remote_mask] == -1).all()
     assert (routes2.gpu_w[remote_mask] == 0.0).all()

@@ -873,7 +873,11 @@ def test_convert_output_config_effort():
     assert ctk(output_config={}) == {}
     assert ctk(output_config={"effort": ""}, thinking={"type": "enabled"}) == on
     assert (
-        ctk(output_config={"format": {"type": "json_schema", "schema": {"type": "object"}}})
+        ctk(
+            output_config={
+                "format": {"type": "json_schema", "schema": {"type": "object"}}
+            }
+        )
         == {}
     )
 
@@ -1157,10 +1161,22 @@ def test_validation_error_uses_anthropic_envelope():
     assert r.status_code == 400
     assert r.json()["error"]["type"] == "invalid_request_error"
     # Claude Code's WebSearch: an Anthropic server tool, no input_schema
-    r = client.post("/v1/messages", json={"model": "claude-x", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}],
-                                          "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 8}]})
+    r = client.post(
+        "/v1/messages",
+        json={
+            "model": "claude-x",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "web_search_20250305", "name": "web_search", "max_uses": 8}
+            ],
+        },
+    )
     assert r.status_code == 400
-    assert "tool type 'web_search_20250305' is not supported" in r.json()["error"]["message"]
+    assert (
+        "tool type 'web_search_20250305' is not supported"
+        in r.json()["error"]["message"]
+    )
     # non-Anthropic routes keep FastAPI's default 422 shape
     r = client.post("/v1/chat/completions", json={})
     assert r.status_code == 422
@@ -1182,7 +1198,7 @@ def test_frontend_tokenizer_concurrent_first_build_dedupes():
     class _SlowTok:
         pass
 
-    def _slow_load(path):
+    def _slow_load(path, **_kw):
         calls.append(path)
         _time.sleep(0.05)
         return _SlowTok()

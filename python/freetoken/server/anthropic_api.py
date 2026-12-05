@@ -415,7 +415,7 @@ def _tool_to_openai_dict(tool: Any) -> dict[str, Any]:
         name = tool.get("name") or ""
         if ttype not in (None, "custom", "function"):
             raise ValueError(
-                f"Server tool type {ttype!r} (tool {name!r}) is not supported; only custom client tools are supported"
+                f"Server tool type {ttype!r} is not supported (tool {name!r}); only custom client tools are supported"
             )
         if "function" in tool and isinstance(tool["function"], dict):
             fn = dict(tool["function"])
@@ -436,7 +436,7 @@ def _tool_to_openai_dict(tool: Any) -> dict[str, Any]:
         return {"type": "function", "function": fn_dict}
     if tool.type not in (None, "custom"):
         raise ValueError(
-            f"Server tool type {tool.type!r} (tool {tool.name!r}) is not supported; only custom client tools are supported"
+            f"Server tool type {tool.type!r} is not supported (tool {tool.name!r}); only custom client tools are supported"
         )
     schema = dict(tool.input_schema or {"type": "object"})
     if "type" not in schema:
@@ -1283,7 +1283,10 @@ def _classify_generation_error(exc: GenerationError) -> tuple[int, str]:
         return 529, "overloaded_error"
     if code in {"rate_limit", "rate_limit_exceeded"}:
         return 429, "rate_limit_error"
-    if getattr(exc, "server_fault", False) or code in {"internal_error", "engine_error"}:
+    if getattr(exc, "server_fault", False) or code in {
+        "internal_error",
+        "engine_error",
+    }:
         return 500, "api_error"
     return 400, "invalid_request_error"
 

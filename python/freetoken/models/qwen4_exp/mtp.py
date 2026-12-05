@@ -293,8 +293,8 @@ class Qwen4ExpMTPDraft(BaseOP):
                 raise ValueError("Strata GGUF MTP packs require --tp 1")
             if not any(name.startswith("mtp.") for name in gguf_tensor_index(path)):
                 raise ValueError(
-                    f"{path} has no mtp.* tensors or nextn block; pass a Strata MTP pack or an mtp-*.gguf "
-                    "sidecar with --speculative-draft-model-path"
+                    f"{path}: no MTP (nextn) block or mtp.* tensors; pass the model's mtp-*.gguf "
+                    "sidecar (or a Strata MTP pack) with --speculative-draft-model-path"
                 )
         elif is_gguf_path(target_path):
             # a draft read from a folder takes the target's quant config, which for a GGUF target describes GGUF tensors
