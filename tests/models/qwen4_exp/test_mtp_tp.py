@@ -8,11 +8,9 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import freetoken.distributed.info as dist_info
 import pytest
 import torch
-from safetensors.torch import save_file
-
-import freetoken.distributed.info as dist_info
 from freetoken.core import Batch
 from freetoken.distributed import DistributedInfo
 from freetoken.kvcache.format import NONE
@@ -27,6 +25,7 @@ from freetoken.spec.mtp.proposer import MTPProposer, with_resident_moe
 from freetoken.spec.proposer import SpecProposal
 from freetoken.spec.runner import SpecRunner
 from freetoken.utils import cached_load_hf_config, torch_dtype
+from safetensors.torch import save_file
 
 from .common import NVIDIA_NVFP4, QWEN_FP8, hf_config
 
@@ -59,7 +58,9 @@ def _hf_dict(quant_cfg: dict | None = None, **overrides) -> dict:
     return out
 
 
-def _quantize_fp8_block(w: torch.Tensor, block: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
+def _quantize_fp8_block(
+    w: torch.Tensor, block: int = 128
+) -> tuple[torch.Tensor, torch.Tensor]:
     rows, cols = w.shape
     assert rows % block == 0 and cols % block == 0, (rows, cols, block)
     blocks = w.float().view(rows // block, block, cols // block, block)
@@ -97,7 +98,9 @@ def _write_mtp_checkpoint(
     g = torch.Generator().manual_seed(1234)
 
     def bf16(*shape):
-        return (torch.randn(*shape, generator=g, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+        return (torch.randn(*shape, generator=g, dtype=torch.float32) * 0.05).to(
+            torch.bfloat16
+        )
 
     tensors: dict[str, torch.Tensor] = {}
 
@@ -133,22 +136,33 @@ def _write_mtp_checkpoint(
     put_linear(f"{mlp}.shared_expert.up_proj", SI, H)
     put_linear(f"{mlp}.shared_expert.down_proj", H, SI)
 
-    for hc_name in ("mtp.layers.0.attn_hyper_connection", "mtp.layers.0.mlp_hyper_connection"):
+    for hc_name in (
+        "mtp.layers.0.attn_hyper_connection",
+        "mtp.layers.0.mlp_hyper_connection",
+    ):
         tensors[f"{hc_name}.hc_norm.weight"] = bf16(W)
         put_linear(f"{hc_name}.input_mix_weight_down", lr, W, allow_fp8_block=False)
         put_linear(f"{hc_name}.block_inject_weight", hc, W, allow_fp8_block=False)
         put_linear(f"{hc_name}.input_mix_weight_up", W, lr, allow_fp8_block=False)
 
     tensors["mtp.hyper_connection_mixer.hc_norm.weight"] = bf16(W)
-    put_linear("mtp.hyper_connection_mixer.input_mix_weight_down", lr, W, allow_fp8_block=False)
-    put_linear("mtp.hyper_connection_mixer.input_mix_weight_up", W, lr, allow_fp8_block=False)
+    put_linear(
+        "mtp.hyper_connection_mixer.input_mix_weight_down", lr, W, allow_fp8_block=False
+    )
+    put_linear(
+        "mtp.hyper_connection_mixer.input_mix_weight_up", W, lr, allow_fp8_block=False
+    )
 
     if expert_mode == "stacked_bf16":
         tensors[f"{mlp}.experts.gate_up_proj"] = bf16(E, 2 * I, H)
         tensors[f"{mlp}.experts.down_proj"] = bf16(E, H, I)
     elif expert_mode == "per_expert_fp8":
         for e in range(E):
-            for proj, r, c in (("gate_proj", I, H), ("up_proj", I, H), ("down_proj", H, I)):
+            for proj, r, c in (
+                ("gate_proj", I, H),
+                ("up_proj", I, H),
+                ("down_proj", H, I),
+            ):
                 q, s = _quantize_fp8_block(bf16(r, c), 128)
                 tensors[f"{mlp}.experts.{e}.{proj}.weight"] = q
                 tensors[f"{mlp}.experts.{e}.{proj}.weight_scale_inv"] = s
@@ -180,11 +194,21 @@ def _write_gguf(path, tensors: dict[str, torch.Tensor]) -> None:
     def s(x: str) -> bytes:
         return struct.pack("<Q", len(x.encode())) + x.encode()
 
-    head = struct.pack("<IIQQ", 0x46554747, 3, len(tensors), 1) + s("general.architecture") + struct.pack("<I", 8) + s("qwen4exp")
+    head = (
+        struct.pack("<IIQQ", 0x46554747, 3, len(tensors), 1)
+        + s("general.architecture")
+        + struct.pack("<I", 8)
+        + s("qwen4exp")
+    )
     data, off = b"", 0
     for name, t in tensors.items():
         raw = t.float().contiguous().numpy().tobytes()
-        head += s(name) + struct.pack("<I", t.dim()) + b"".join(struct.pack("<Q", n) for n in reversed(t.shape)) + struct.pack("<IQ", 0, off)
+        head += (
+            s(name)
+            + struct.pack("<I", t.dim())
+            + b"".join(struct.pack("<Q", n) for n in reversed(t.shape))
+            + struct.pack("<IQ", 0, off)
+        )
         data += raw + b"\0" * (-len(raw) % 32)
         off = len(data)
     path.write_bytes(head + b"\0" * (-len(head) % 32) + data)
@@ -242,7 +266,9 @@ def replace_ns(ns: SimpleNamespace, **updates) -> SimpleNamespace:
 
 @pytest.mark.parametrize("fp8_dense", ["0", "1"])
 @pytest.mark.parametrize("tp_size", [1, 2])
-def test_nvidia_nvfp4_mtp_loads_across_tp_and_fp8_dense(tmp_path, monkeypatch, cpu_rope, fp8_dense, tp_size):
+def test_nvidia_nvfp4_mtp_loads_across_tp_and_fp8_dense(
+    tmp_path, monkeypatch, cpu_rope, fp8_dense, tp_size
+):
     """NVIDIA_NVFP4 ships bf16 mtp.* dense linears + 128x128 FP8_PB_WO mtp experts (whose local_intermediate=64 at TP=2 is not 128-divisible)."""
     monkeypatch.setenv("FREETOKEN_FP8_DENSE", fp8_dense)
     ckpt = tmp_path / f"nvfp4_tp{tp_size}_fp8{fp8_dense}"
@@ -268,7 +294,9 @@ def test_nvidia_nvfp4_mtp_loads_across_tp_and_fp8_dense(tmp_path, monkeypatch, c
 
     for rank in range(tp_size):
         monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, tp_size))
-        draft = Qwen4ExpMTPDraft.load(mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16)
+        draft = Qwen4ExpMTPDraft.load(
+            mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16
+        )
         moe = draft.layers.op_list[0].mlp.experts
         if tp_size > 1:
             # 128 // 2 = 64 local_intermediate -> dequantized to BF16 FusedMoEKernel per rank
@@ -289,7 +317,9 @@ def test_qwen_fp8_mtp_dequantizes_and_shards_at_tp2(tmp_path, monkeypatch, cpu_r
         "*hyper_connection*",
     ]
     ckpt = tmp_path / "qwen_fp8_tp2"
-    hf = _hf_dict(quant_cfg=qwen_fp8, hidden=128, head_dim=64, index_head_dim=64, index_heads=3)
+    hf = _hf_dict(
+        quant_cfg=qwen_fp8, hidden=128, head_dim=64, index_head_dim=64, index_heads=3
+    )
     _write_mtp_checkpoint(ckpt, hf, expert_mode="per_expert_fp8", dense_fp8_block=True)
 
     hf_obj = cached_load_hf_config(str(ckpt))
@@ -301,17 +331,28 @@ def test_qwen_fp8_mtp_dequantizes_and_shards_at_tp2(tmp_path, monkeypatch, cpu_r
     shards = []
     for rank in range(2):
         monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, 2))
-        draft = Qwen4ExpMTPDraft.load(mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16)
+        draft = Qwen4ExpMTPDraft.load(
+            mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16
+        )
         shards.append(draft)
 
     # Replicated projections match bit-for-bit across ranks; sharded ones split cleanly in half
     assert torch.equal(shards[0].fc_embedding.weight, shards[1].fc_embedding.weight)
     assert shards[0].layers.op_list[0].self_attn.o_proj.weight.shape == (128, 128)
-    assert shards[0].layers.op_list[0].mlp.shared_expert.down_proj.weight.shape == (128, 64)
-    assert shards[0].layers.op_list[0].mlp.experts._expert_banks["gate_up"].shape == (8, 128, 128)
+    assert shards[0].layers.op_list[0].mlp.shared_expert.down_proj.weight.shape == (
+        128,
+        64,
+    )
+    assert shards[0].layers.op_list[0].mlp.experts._expert_banks["gate_up"].shape == (
+        8,
+        128,
+        128,
+    )
 
 
-def test_tp2_mtp_mlp_and_head_input_numerical_equivalence(tmp_path, monkeypatch, cpu_rope):
+def test_tp2_mtp_mlp_and_head_input_numerical_equivalence(
+    tmp_path, monkeypatch, cpu_rope
+):
     """TP=2 sharded MTP MLP + HC mixer + fc_embedding/fc_hidden produces the same output as TP=1."""
     monkeypatch.setenv("FREETOKEN_FP8_DENSE", "0")
     ckpt = tmp_path / "bf16_mtp"
@@ -323,12 +364,18 @@ def test_tp2_mtp_mlp_and_head_input_numerical_equivalence(tmp_path, monkeypatch,
     mc = with_resident_moe(parse_config(hf_obj))
 
     monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(0, 1))
-    draft_tp1 = Qwen4ExpMTPDraft.load(mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16)
+    draft_tp1 = Qwen4ExpMTPDraft.load(
+        mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16
+    )
 
     ranks = []
     for rank in range(2):
         monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, 2))
-        ranks.append(Qwen4ExpMTPDraft.load(mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16))
+        ranks.append(
+            Qwen4ExpMTPDraft.load(
+                mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16
+            )
+        )
 
     from freetoken.models.qwen4_exp.hc import grouped_plus_one_rms_norm
 
@@ -338,8 +385,12 @@ def test_tp2_mtp_mlp_and_head_input_numerical_equivalence(tmp_path, monkeypatch,
     prev = torch.randn(3, 4 * 128, dtype=torch.bfloat16)
 
     def pre_layer(d):
-        en = grouped_plus_one_rms_norm(x, d.pre_fc_norm_embedding.weight, d.pre_fc_norm_embedding.eps, 1)
-        hn = grouped_plus_one_rms_norm(prev, d.pre_fc_norm_hidden.weight, d.pre_fc_norm_hidden.eps, 1)
+        en = grouped_plus_one_rms_norm(
+            x, d.pre_fc_norm_embedding.weight, d.pre_fc_norm_embedding.eps, 1
+        )
+        hn = grouped_plus_one_rms_norm(
+            prev, d.pre_fc_norm_hidden.weight, d.pre_fc_norm_hidden.eps, 1
+        )
         e = d.fc_embedding.forward(en)
         r = d.fc_hidden.forward(hn.view(3 * 4, 128)).view(3, 4, 128) + e.unsqueeze(1)
         return r.view(3, -1)
@@ -391,7 +442,9 @@ def test_parallel_lm_head_keep_rows_tp2_even_and_odd_vocab(monkeypatch):
     for rank in range(2):
         monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, 2))
         h = ParallelLMHead(vocab, hidden, prefix="lm_head")
-        shard = shard_tensor("lm_head.weight", full_weight, rank=rank, world_size=2, num_kv_heads=None)
+        shard = shard_tensor(
+            "lm_head.weight", full_weight, rank=rank, world_size=2, num_kv_heads=None
+        )
         h.weight = shard
         heads.append(h)
 
@@ -417,7 +470,9 @@ def test_parallel_lm_head_keep_rows_tp2_even_and_odd_vocab(monkeypatch):
     for h in heads:
         h._comm = SimpleNamespace(
             all_reduce=lambda _x, s=summed: s.clone(),
-            all_gather=lambda _x: (_ for _ in ()).throw(AssertionError("unexpected all_gather")),
+            all_gather=lambda _x: (_ for _ in ()).throw(
+                AssertionError("unexpected all_gather")
+            ),
         )
         h.keep_rows(ids, None)
 
@@ -463,7 +518,9 @@ def test_fp8_parallel_lm_head_keep_rows_tp1_and_tp2(monkeypatch):
         monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, 2))
         h = Fp8ParallelLMHead(vocab, hidden)
         h.weight, h.weight_scale = quant_per_tensor_cpu(shard_bf16)
-        h._comm = SimpleNamespace(all_reduce=lambda x, p=partials: (p.append(x.clone()), x)[1])
+        h._comm = SimpleNamespace(
+            all_reduce=lambda x, p=partials: (p.append(x.clone()), x)[1]
+        )
         h.keep_rows(ids, None)
         heads.append(h)
 
@@ -476,13 +533,14 @@ def test_fp8_parallel_lm_head_keep_rows_tp1_and_tp2(monkeypatch):
     for h in heads:
         kept, padded = h.kept_rows
         assert kept.tp_size == 1
-        deq = (kept.weight.float() * kept.weight_scale)
+        deq = kept.weight.float() * kept.weight_scale
         expected = full_w[padded].float()
         torch.testing.assert_close(deq, expected, rtol=0.1, atol=0.15)
 
 
 def test_cross_rank_lockstep_in_draft_token_and_verify_step(monkeypatch):
     """Rank 0's draft tokens and verify [out, emitted] decisions override rank 1 via all_reduce."""
+
     # 1. MTPProposer._draft_token lockstep
     def make_proposer(rank: int, local_logits: torch.Tensor, comm):
         p = object.__new__(MTPProposer)
@@ -503,17 +561,29 @@ def test_cross_rank_lockstep_in_draft_token_and_verify_step(monkeypatch):
     reduced = sent[0] + sent[1]
     assert reduced.tolist() == [20, 40]
     sync_comm = SimpleNamespace(all_reduce=lambda _t: reduced.clone())
-    assert make_proposer(0, logits_r0, sync_comm)._draft_token(torch.zeros(2, 4)).tolist() == [20, 40]
-    assert make_proposer(1, logits_r1, sync_comm)._draft_token(torch.zeros(2, 4)).tolist() == [20, 40]
+    assert make_proposer(0, logits_r0, sync_comm)._draft_token(
+        torch.zeros(2, 4)
+    ).tolist() == [20, 40]
+    assert make_proposer(1, logits_r1, sync_comm)._draft_token(
+        torch.zeros(2, 4)
+    ).tolist() == [20, 40]
 
     # 2. SpecRunner.verify_step lockstep (even when stochastic reject differs across ranks)
     import freetoken.spec.runner as runner_mod
 
-    monkeypatch.setattr(runner_mod.torch.cuda, "Event", lambda: SimpleNamespace(record=lambda _s: None))
+    monkeypatch.setattr(
+        runner_mod.torch.cuda, "Event", lambda: SimpleNamespace(record=lambda _s: None)
+    )
 
     decisions = [
-        (torch.tensor([[101, 102, 103]], dtype=torch.int64), torch.tensor([2], dtype=torch.int64)),  # rank 0: accept 2
-        (torch.tensor([[101, 999, 0]], dtype=torch.int64), torch.tensor([0], dtype=torch.int64)),    # rank 1: reject first!
+        (
+            torch.tensor([[101, 102, 103]], dtype=torch.int64),
+            torch.tensor([2], dtype=torch.int64),
+        ),  # rank 0: accept 2
+        (
+            torch.tensor([[101, 999, 0]], dtype=torch.int64),
+            torch.tensor([0], dtype=torch.int64),
+        ),  # rank 1: reject first!
     ]
     post_seen = []
     sent_verify = []
@@ -527,13 +597,25 @@ def test_cross_rank_lockstep_in_draft_token_and_verify_step(monkeypatch):
         sr._host = torch.zeros(2, 4, dtype=torch.int64)
         sr._proposal = SpecProposal(torch.tensor([[101, 102]], dtype=torch.int64))
         sr.feature_sink = lambda _b: None
-        sr.proposer = SimpleNamespace(post_verify=lambda _b, out, em: post_seen.append((rank, out.tolist(), em.tolist())))
+        sr.proposer = SimpleNamespace(
+            post_verify=lambda _b, out, em: post_seen.append(
+                (rank, out.tolist(), em.tolist())
+            )
+        )
         sr.engine = SimpleNamespace(
             forward_logits=lambda _b: torch.zeros(3, 16),
-            sampler=object(),
+            sampler=SimpleNamespace(
+                attach_verify_grammar=lambda *_a: None,
+                compute_verify_logprobs=lambda *_a: None,
+            ),
             stream=None,
         )
-        batch = SimpleNamespace(size=1, rows_per_req=3, input_ids=torch.tensor([50, 101, 102], dtype=torch.int64), features=None)
+        batch = SimpleNamespace(
+            size=1,
+            rows_per_req=3,
+            input_ids=torch.tensor([50, 101, 102], dtype=torch.int64),
+            features=None,
+        )
         return sr.verify_step(batch, None)
 
     rec_v = SimpleNamespace(all_reduce=lambda t: (sent_verify.append(t.clone()), t)[1])
@@ -560,10 +642,18 @@ def test_sidecar_names_map_to_the_nextn_block():
     tensors = {"blk.48.nextn.eh_proj.weight": 8, "blk.48.attn_q.weight": 8}
     assert sidecar_to_gguf("mtp.fc_embedding", tensors) == ("blk.48.nextn.eh_proj",)
     assert sidecar_to_gguf("mtp.fc_hidden", tensors) == ("blk.48.nextn.eh_proj",)
-    assert sidecar_to_gguf("mtp.hyper_connection_mixer.input_mix_weight_down", tensors) == ("blk.48.nextn.hc_head_down",)
-    assert sidecar_to_gguf("mtp.hyper_connection_mixer.input_mix_weight_up", tensors) == ("blk.48.nextn.hc_head_up",)
-    assert sidecar_to_gguf("mtp.layers.0.self_attn.q_proj", tensors) == ("blk.48.attn_q",)
-    assert sidecar_to_gguf("mtp.layers.0.mlp.experts.0.down_proj", tensors) == ("blk.48.ffn_down_exps",)
+    assert sidecar_to_gguf(
+        "mtp.hyper_connection_mixer.input_mix_weight_down", tensors
+    ) == ("blk.48.nextn.hc_head_down",)
+    assert sidecar_to_gguf(
+        "mtp.hyper_connection_mixer.input_mix_weight_up", tensors
+    ) == ("blk.48.nextn.hc_head_up",)
+    assert sidecar_to_gguf("mtp.layers.0.self_attn.q_proj", tensors) == (
+        "blk.48.attn_q",
+    )
+    assert sidecar_to_gguf("mtp.layers.0.mlp.experts.0.down_proj", tensors) == (
+        "blk.48.ffn_down_exps",
+    )
 
 
 def test_sidecar_weights_split_eh_proj_embedding_first_and_unshift_norms(monkeypatch):
@@ -575,14 +665,35 @@ def test_sidecar_weights_split_eh_proj_embedding_first_and_unshift_norms(monkeyp
 
     hidden, hc, low, inter = 4, 2, 2, 4
     shapes = {
-        "nextn.eh_proj": (hidden, 2 * hidden), "nextn.enorm": (hidden,), "nextn.hnorm": (hc * hidden,),
-        "nextn.hc_head_down": (hc * hidden, low), "nextn.hc_head_up": (low, hc * hidden), "nextn.hc_head_norm": (hc * hidden,),
-        "attn_q": (2 * hidden, hidden), "attn_k": (hidden, hidden), "attn_v": (hidden, hidden), "attn_output": (hidden, 2 * hidden),
-        "attn_q_norm": (hidden,), "attn_k_norm": (hidden,), "indexer.q_proj": (hidden, hidden), "indexer.k_proj": (hidden, hidden),
-        "indexer.q_norm": (hidden,), "indexer.k_norm": (hidden,), "ffn_gate_inp": (8, hidden), "ffn_gate_inp_shexp": (hidden,),
-        "ffn_gate_shexp": (inter, hidden), "ffn_up_shexp": (inter, hidden), "ffn_down_shexp": (hidden, inter),
-        "hc_attn_down": (hc * hidden, low), "hc_attn_inject": (hc * hidden, hc), "hc_attn_up": (low, hc * hidden), "hc_attn_norm": (hc * hidden,),
-        "hc_ffn_down": (hc * hidden, low), "hc_ffn_inject": (hc * hidden, hc), "hc_ffn_up": (low, hc * hidden), "hc_ffn_norm": (hc * hidden,),
+        "nextn.eh_proj": (hidden, 2 * hidden),
+        "nextn.enorm": (hidden,),
+        "nextn.hnorm": (hc * hidden,),
+        "nextn.hc_head_down": (hc * hidden, low),
+        "nextn.hc_head_up": (low, hc * hidden),
+        "nextn.hc_head_norm": (hc * hidden,),
+        "attn_q": (2 * hidden, hidden),
+        "attn_k": (hidden, hidden),
+        "attn_v": (hidden, hidden),
+        "attn_output": (hidden, 2 * hidden),
+        "attn_q_norm": (hidden,),
+        "attn_k_norm": (hidden,),
+        "indexer.q_proj": (hidden, hidden),
+        "indexer.k_proj": (hidden, hidden),
+        "indexer.q_norm": (hidden,),
+        "indexer.k_norm": (hidden,),
+        "ffn_gate_inp": (8, hidden),
+        "ffn_gate_inp_shexp": (hidden,),
+        "ffn_gate_shexp": (inter, hidden),
+        "ffn_up_shexp": (inter, hidden),
+        "ffn_down_shexp": (hidden, inter),
+        "hc_attn_down": (hc * hidden, low),
+        "hc_attn_inject": (hc * hidden, hc),
+        "hc_attn_up": (low, hc * hidden),
+        "hc_attn_norm": (hc * hidden,),
+        "hc_ffn_down": (hc * hidden, low),
+        "hc_ffn_inject": (hc * hidden, hc),
+        "hc_ffn_up": (low, hc * hidden),
+        "hc_ffn_norm": (hc * hidden,),
     }
     data = {}
     for i, (leaf, shape) in enumerate(shapes.items()):
@@ -591,20 +702,40 @@ def test_sidecar_weights_split_eh_proj_embedding_first_and_unshift_norms(monkeyp
             t[:, hidden:] = -1.0  # the hidden half
         data[f"blk.48.{leaf}.weight"] = t
     index = {
-        n: GgufTensorInfo(n, "x", 0, t.numel() * 4, 0, tuple(reversed(t.shape))) for n, t in data.items()
+        n: GgufTensorInfo(n, "x", 0, t.numel() * 4, 0, tuple(reversed(t.shape)))
+        for n, t in data.items()
     }
     monkeypatch.setattr(g, "gguf_tensor_index", lambda path: index)
     monkeypatch.setattr(g, "float_tensor", lambda info: data[info.name])
     monkeypatch.setattr(g, "matrix", lambda info: data[info.name])
-    cfg = NS(hidden_size=hidden, shared_expert_intermediate_size=inter, qwen4_args=NS(hc_count=hc, hc_lowrank=low))
+    cfg = NS(
+        hidden_size=hidden,
+        shared_expert_intermediate_size=inter,
+        qwen4_args=NS(hc_count=hc, hc_lowrank=low),
+    )
     out = dict(g.iter_sidecar_weights("x", cfg))
     eh = data["blk.48.nextn.eh_proj.weight"]
-    assert torch.equal(out["mtp.fc_embedding.weight"], eh[:, :hidden]) and torch.equal(out["mtp.fc_hidden.weight"], eh[:, hidden:])
-    assert torch.equal(out["mtp.pre_fc_norm_embedding.weight"], data["blk.48.nextn.enorm.weight"] - 1)
-    assert torch.equal(out["mtp.pre_fc_norm_hidden.weight"], data["blk.48.nextn.hnorm.weight"] - 1)
-    assert torch.equal(out["mtp.hyper_connection_mixer.hc_norm.weight"], data["blk.48.nextn.hc_head_norm.weight"] - 1)
-    assert torch.equal(out["mtp.hyper_connection_mixer.input_mix_weight_down.weight"], data["blk.48.nextn.hc_head_down.weight"])
-    assert torch.equal(out["mtp.layers.0.self_attn.q_norm.weight"], data["blk.48.attn_q_norm.weight"] - 1)
+    assert torch.equal(out["mtp.fc_embedding.weight"], eh[:, :hidden]) and torch.equal(
+        out["mtp.fc_hidden.weight"], eh[:, hidden:]
+    )
+    assert torch.equal(
+        out["mtp.pre_fc_norm_embedding.weight"], data["blk.48.nextn.enorm.weight"] - 1
+    )
+    assert torch.equal(
+        out["mtp.pre_fc_norm_hidden.weight"], data["blk.48.nextn.hnorm.weight"] - 1
+    )
+    assert torch.equal(
+        out["mtp.hyper_connection_mixer.hc_norm.weight"],
+        data["blk.48.nextn.hc_head_norm.weight"] - 1,
+    )
+    assert torch.equal(
+        out["mtp.hyper_connection_mixer.input_mix_weight_down.weight"],
+        data["blk.48.nextn.hc_head_down.weight"],
+    )
+    assert torch.equal(
+        out["mtp.layers.0.self_attn.q_norm.weight"],
+        data["blk.48.attn_q_norm.weight"] - 1,
+    )
 
 
 def test_sidecar_float_globs_cover_the_dense_draft_but_not_its_experts():
@@ -613,10 +744,20 @@ def test_sidecar_float_globs_cover_the_dense_draft_but_not_its_experts():
     from freetoken.models.qwen4_exp.gguf import _LAYER_LEAVES, _SIDECAR_FLOAT_MODULES
 
     hit = name_set(_SIDECAR_FLOAT_MODULES)
-    dense = [f"mtp.layers.0.{leaf}" for leaf in _LAYER_LEAVES if not leaf.startswith(("linear_attn.", "ple.", "mlp.experts."))]
-    dense += ["mtp.fc_embedding", "mtp.fc_hidden", "mtp.hyper_connection_mixer.input_mix_weight_down"]
+    dense = [
+        f"mtp.layers.0.{leaf}"
+        for leaf in _LAYER_LEAVES
+        if not leaf.startswith(("linear_attn.", "ple.", "mlp.experts."))
+    ]
+    dense += [
+        "mtp.fc_embedding",
+        "mtp.fc_hidden",
+        "mtp.hyper_connection_mixer.input_mix_weight_down",
+    ]
     assert [n for n in dense if not hit(n)] == []
-    assert not any(hit(f"mtp.layers.0.mlp.experts.0.{p}_proj") for p in ("gate", "up", "down"))
+    assert not any(
+        hit(f"mtp.layers.0.mlp.experts.0.{p}_proj") for p in ("gate", "up", "down")
+    )
 
 
 def test_speculative_max_batch_size_picks_the_width_and_validates():
@@ -625,23 +766,36 @@ def test_speculative_max_batch_size_picks_the_width_and_validates():
 
     # one rule for every rank's scheduler: k + 1 rows up to the limit, one row (no drafts) above it
     cfg = SimpleNamespace(speculative_max_batch_size=2, decode_rows_per_req=4)
-    assert [EngineConfig.verify_rows_for(cfg, bs) for bs in (1, 2, 3, 8)] == [4, 4, 1, 1]
+    assert [EngineConfig.verify_rows_for(cfg, bs) for bs in (1, 2, 3, 8)] == [
+        4,
+        4,
+        1,
+        1,
+    ]
     cfg.speculative_max_batch_size = None
     assert EngineConfig.verify_rows_for(cfg, 8) == 4
 
     import freetoken.spec.runner as runner_mod
-
     from freetoken.spec.mtp.shared_proposer import SharedKVMTPProposer
 
     # the mtp name can resolve to SharedKVMTPProposer, whose post_verify and capture_graphs assume k + 1 rows
-    assert MTPProposer.one_row_verify and not getattr(SharedKVMTPProposer, "one_row_verify", False)
-    stub = SimpleNamespace(adjust_config=lambda c, o: None, num_steps=lambda c: (3, 8), one_row_verify=True)
+    assert MTPProposer.one_row_verify and not getattr(
+        SharedKVMTPProposer, "one_row_verify", False
+    )
+    stub = SimpleNamespace(
+        adjust_config=lambda c, o: None, num_steps=lambda c: (3, 8), one_row_verify=True
+    )
     orig = runner_mod.proposer_class
     runner_mod.proposer_class = lambda c: stub
     try:
+
         def make(gate, algo="mtp"):
-            return SimpleNamespace(speculative_algorithm=algo, speculative_num_steps=2, max_running_req=8,
-                                   speculative_max_batch_size=gate)
+            return SimpleNamespace(
+                speculative_algorithm=algo,
+                speculative_num_steps=2,
+                max_running_req=8,
+                speculative_max_batch_size=gate,
+            )
 
         c = make(2)
         SpecRunner.adjust_config(c, lambda k, v: setattr(c, k, v))
@@ -666,12 +820,16 @@ def test_verify_step_of_a_no_draft_step(monkeypatch):
     import freetoken.spec.runner as runner_mod
     from freetoken.spec.runner import SpecRunner
 
-    monkeypatch.setattr(runner_mod.torch.cuda, "Event", lambda: SimpleNamespace(record=lambda _s: None))
+    monkeypatch.setattr(
+        runner_mod.torch.cuda, "Event", lambda: SimpleNamespace(record=lambda _s: None)
+    )
     seen = {}
 
     def fake_reject(logits, drafts, args, sampler):
         seen["drafts"] = tuple(drafts.shape)
-        return torch.tensor([[7], [9]], dtype=torch.int64), torch.zeros(2, dtype=torch.int64)
+        return torch.tensor([[7], [9]], dtype=torch.int64), torch.zeros(
+            2, dtype=torch.int64
+        )
 
     monkeypatch.setattr(runner_mod, "reject", fake_reject)
     sr = object.__new__(SpecRunner)
@@ -680,19 +838,41 @@ def test_verify_step_of_a_no_draft_step(monkeypatch):
     sr._host = torch.zeros(4, sr.k + 2, dtype=torch.int64)
     sr.feature_sink = lambda _b: None
     posted = []
-    sr.proposer = SimpleNamespace(post_verify=lambda b, out, em: posted.append((b.rows_per_req, out.tolist(), em.tolist())))
-    sr.engine = SimpleNamespace(forward_logits=lambda _b: torch.zeros(2, 16), sampler=object(), stream=None)
-    batch = SimpleNamespace(size=2, rows_per_req=1, input_ids=torch.tensor([5, 6], dtype=torch.int64), features=None)
+    sr.proposer = SimpleNamespace(
+        post_verify=lambda b, out, em: posted.append(
+            (b.rows_per_req, out.tolist(), em.tolist())
+        )
+    )
+    sr.engine = SimpleNamespace(
+        forward_logits=lambda _b: torch.zeros(2, 16),
+        sampler=SimpleNamespace(
+            attach_verify_grammar=lambda *_a: None,
+            compute_verify_logprobs=lambda *_a: None,
+        ),
+        stream=None,
+    )
+    batch = SimpleNamespace(
+        size=2,
+        rows_per_req=1,
+        input_ids=torch.tensor([5, 6], dtype=torch.int64),
+        features=None,
+    )
 
     out = sr.verify_step(batch, None)
 
     assert seen["drafts"] == (2, 0)
-    assert out.next_tokens_cpu.tolist() == [[7], [9]] and out.emitted_cpu.tolist() == [0, 0]
+    assert out.next_tokens_cpu.tolist() == [[7], [9]] and out.emitted_cpu.tolist() == [
+        0,
+        0,
+    ]
     assert posted == [(1, [[7], [9]], [0, 0])]
     # the D2H destination is one contiguous block of the pinned buffer: a strided slice of it would make the
     # non-blocking copy go through a pageable temporary, which blocks the host until the step is done
     assert out.emitted_cpu.stride() == (2,)
-    assert out.emitted_cpu.untyped_storage().data_ptr() == sr._host.untyped_storage().data_ptr()
+    assert (
+        out.emitted_cpu.untyped_storage().data_ptr()
+        == sr._host.untyped_storage().data_ptr()
+    )
 
 
 def test_reject_with_no_drafts_takes_the_target_token():
@@ -701,7 +881,12 @@ def test_reject_with_no_drafts_takes_the_target_token():
 
     logits = torch.zeros(2, 16)
     logits[0, 7] = logits[1, 9] = 5.0
-    out, emitted = reject(logits, torch.zeros(2, 0, dtype=torch.int64), BatchSamplingArgs(temperatures=None), Sampler(torch.device("cpu"), 16))
+    out, emitted = reject(
+        logits,
+        torch.zeros(2, 0, dtype=torch.int64),
+        BatchSamplingArgs(temperatures=None),
+        Sampler(torch.device("cpu"), 16),
+    )
     assert out.tolist() == [[7], [9]] and emitted.tolist() == [0, 0]
 
 
@@ -722,13 +907,19 @@ def _one_row_proposer(monkeypatch, k=3, rows=9, width=4):
     monkeypatch.setattr(prop, "get_global_ctx", lambda: fctx)
     p = object.__new__(MTPProposer)
     p.k, p.device, p.kv, p.mrope = k, torch.device("cpu"), None, False
-    p.extend_backend = p.extend_backend_narrow = SimpleNamespace(prepare_metadata=lambda _b: None)
+    p.extend_backend = p.extend_backend_narrow = SimpleNamespace(
+        prepare_metadata=lambda _b: None
+    )
     p.extend_graphs = p.extend_graphs_narrow = None
     p.picked_rows = torch.arange(rows, dtype=torch.int64) * (k + 1)
     p.verify_hidden = torch.zeros(rows * (k + 1), width)
-    p.relay = SimpleNamespace(hidden=torch.zeros(rows, width), d1=torch.zeros(rows, dtype=torch.int64))
+    p.relay = SimpleNamespace(
+        hidden=torch.zeros(rows, width), d1=torch.zeros(rows, dtype=torch.int64)
+    )
     p.draft = SimpleNamespace(
-        embed_tokens=SimpleNamespace(forward=lambda ids: ids.float().unsqueeze(1).expand(-1, width)),
+        embed_tokens=SimpleNamespace(
+            forward=lambda ids: ids.float().unsqueeze(1).expand(-1, width)
+        ),
         forward_hidden=lambda embeds, _hidden: embeds,
     )
     p._draft_token = lambda picked: picked[:, 0].long()
@@ -739,12 +930,19 @@ def test_one_row_post_verify_gathers_inside_a_padded_batch(monkeypatch):
     # a no-draft step of 3 requests padded to 4 has 4 draft hidden rows, while attach() (and any k + 1-row step) leaves
     # k + 1 strides in picked_rows, which index past them. Red if the one-row extend gathers through picked_rows.
     p, _ = _one_row_proposer(monkeypatch)
-    reqs = [SimpleNamespace(cached_len=10 + i, device_len=11 + i, table_idx=t) for i, t in enumerate([5, 2, 7])]
+    reqs = [
+        SimpleNamespace(cached_len=10 + i, device_len=11 + i, table_idx=t)
+        for i, t in enumerate([5, 2, 7])
+    ]
     batch = Batch(reqs=reqs, phase="verify", rows_per_req=1)
-    batch.padded_reqs = reqs + [SimpleNamespace(cached_len=0, device_len=1, table_idx=8)]
+    batch.padded_reqs = reqs + [
+        SimpleNamespace(cached_len=0, device_len=1, table_idx=8)
+    ]
     batch.positions, batch.out_loc = torch.zeros(4, dtype=torch.int64), None
 
-    p.post_verify(batch, torch.tensor([[21], [22], [23]]), torch.zeros(3, dtype=torch.int64))
+    p.post_verify(
+        batch, torch.tensor([[21], [22], [23]]), torch.zeros(3, dtype=torch.int64)
+    )
 
     assert p.relay.d1[[5, 2, 7]].tolist() == [21, 22, 23]
     assert p.relay.hidden[[5, 2, 7], 0].tolist() == [21.0, 22.0, 23.0]
@@ -756,13 +954,21 @@ def test_one_row_draft_graph_capture_gathers_inside_its_batch(monkeypatch):
     import freetoken.engine.graph as graph_mod
 
     p, fctx = _one_row_proposer(monkeypatch)
-    p.ctx = SimpleNamespace(stream=None, device=p.device, page_table=torch.zeros(9, 64), dummy_req=None, dummy_req_narrow=None)
+    p.ctx = SimpleNamespace(
+        stream=None,
+        device=p.device,
+        page_table=torch.zeros(9, 64),
+        dummy_req=None,
+        dummy_req_narrow=None,
+    )
     captured = []
 
     class _CapturingRunner:
         def __init__(self, *, forward, cuda_graph_bs, rows_per_req, **_):
             for bs in cuda_graph_bs:
-                fctx.batch = SimpleNamespace(input_ids=torch.arange(bs * rows_per_req, dtype=torch.int64))
+                fctx.batch = SimpleNamespace(
+                    input_ids=torch.arange(bs * rows_per_req, dtype=torch.int64)
+                )
                 captured.append((bs, forward()[1].tolist()))
 
     monkeypatch.setattr(graph_mod, "GraphRunner", _CapturingRunner)
@@ -774,11 +980,17 @@ def test_one_row_draft_graph_capture_gathers_inside_its_batch(monkeypatch):
 @pytest.mark.parametrize(
     ("max_bs", "gate", "main", "narrow"),
     [
-        (8, 1, [1], [2, 4, 8]), (8, 3, [1, 2, 3], [4, 8]), (8, 4, [1, 2, 4], [8]), (8, 6, [1, 2, 4, 6], [8]),
-        (8, 8, [1, 2, 4, 8], None), (0, 2, [], None),
+        (8, 1, [1], [2, 4, 8]),
+        (8, 3, [1, 2, 3], [4, 8]),
+        (8, 4, [1, 2, 4], [8]),
+        (8, 6, [1, 2, 4, 6], [8]),
+        (8, 8, [1, 2, 4, 8], None),
+        (0, 2, [], None),
     ],
 )
-def test_verify_graph_sizes_split_at_the_limit_and_keep_a_graph_for_it(monkeypatch, max_bs, gate, main, narrow):
+def test_verify_graph_sizes_split_at_the_limit_and_keep_a_graph_for_it(
+    monkeypatch, max_bs, gate, main, narrow
+):
     # --cuda-graph-max-bs 8 captures 1, 2, 4, 8. Under a limit of 3 a batch of 3 still verifies k + 1 rows; without a
     # size-3 graph it would run eagerly (max_graph_bs 2). Red if the limit is not added to the k + 1-row sizes.
     # With graphs off (max 0, or the CPU-MoE safety switch) the limit must not capture any graph.
@@ -794,14 +1006,24 @@ def test_verify_graph_sizes_split_at_the_limit_and_keep_a_graph_for_it(monkeypat
     monkeypatch.setattr(engine_mod, "GraphRunner", _Runner)
     eng = object.__new__(engine_mod.Engine)
     eng.config = SimpleNamespace(
-        speculative_max_batch_size=gate, cuda_graph_max_bs=max_bs, max_running_req=16,
+        speculative_max_batch_size=gate,
+        cuda_graph_max_bs=max_bs,
+        max_running_req=16,
         model_config=SimpleNamespace(model_is_mrope=False),
     )
-    eng.spec = SimpleNamespace(capture_graphs=lambda bs, pool, rows_per_req=None: made.setdefault("draft", (bs, rows_per_req)))
-    eng.stream = eng.device = eng.model = eng.attn_backend_narrow = eng.linear_backend_narrow = None
+    eng.spec = SimpleNamespace(
+        capture_graphs=lambda bs, pool, rows_per_req=None: made.setdefault(
+            "draft", (bs, rows_per_req)
+        )
+    )
+    eng.stream = eng.device = eng.model = eng.attn_backend_narrow = (
+        eng.linear_backend_narrow
+    ) = None
     eng.dummy_req_narrow = eng.moe_offload_cache = eng._prepare_verify_batch = None
     eng.model = SimpleNamespace(forward=None)
-    eng._make_graph_runner = lambda bs, _free, _len: made.setdefault("main", list(bs)) and SimpleNamespace(graph_pool=None)
+    eng._make_graph_runner = lambda bs, _free, _len: (
+        made.setdefault("main", list(bs)) and SimpleNamespace(graph_pool=None)
+    )
 
     _, narrow_runner = eng._make_graph_runners(None, 0, 4096)
 
@@ -809,4 +1031,8 @@ def test_verify_graph_sizes_split_at_the_limit_and_keep_a_graph_for_it(monkeypat
     if narrow is None:
         assert narrow_runner is None and "narrow" not in made
     else:
-        assert made["narrow"] == narrow and made["narrow_rows"] == 1 and made["draft"] == (narrow, 1)
+        assert (
+            made["narrow"] == narrow
+            and made["narrow_rows"] == 1
+            and made["draft"] == (narrow, 1)
+        )

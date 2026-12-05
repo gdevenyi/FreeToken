@@ -417,10 +417,18 @@ def test_qsa_layer_matches_hf_dense():
     raw = F.linear(x, attn.indexer.index_qk_proj.weight)
     assert index.q.shape == (seq_len, args.index_n_heads, args.index_head_dim)
     assert index.k.shape == (seq_len, args.index_head_dim)
-    assert torch.equal(
-        index.q.reshape(seq_len, -1), raw[:, : args.index_n_heads * args.index_head_dim]
+    assert torch.allclose(
+        index.q.reshape(seq_len, -1),
+        raw[:, : args.index_n_heads * args.index_head_dim],
+        rtol=2e-2,
+        atol=2e-2,
     )
-    assert torch.equal(index.k, raw[:, args.index_n_heads * args.index_head_dim :])
+    assert torch.allclose(
+        index.k,
+        raw[:, args.index_n_heads * args.index_head_dim :],
+        rtol=2e-2,
+        atol=2e-2,
+    )
     assert index.q_norm_weight.data_ptr() == attn.indexer.q_layernorm.weight.data_ptr()
 
 

@@ -97,7 +97,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         if (
             self._tp_size > 1
             and isinstance(se.down_proj, LinearRowParallel)
-            and se.down_proj.bias is None
+            and getattr(se.down_proj, "bias", None) is None
             and isinstance(ex, MoELayer)
         ):
             is_prefill = get_global_ctx().batch.is_prefill

@@ -442,35 +442,27 @@ class TestBlockFP8AndStackedBF16Sharding:
         )
 
         monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(0, 2))
-        p0 = list(stacked_expert_pieces(tensors, cfg))[0]
+        p0 = list(stacked_expert_pieces(tensors, cfg))[0][3]
         monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(1, 2))
-        p1 = list(stacked_expert_pieces(tensors, cfg))[0]
+        p1 = list(stacked_expert_pieces(tensors, cfg))[0][3]
 
-        assert p0.tensors["gate_up"].shape == (E, I, H)
-        assert p0.tensors["down"].shape == (E, H, I // 2)
+        assert p0["gate_up"].shape == (E, I, H)
+        assert p0["down"].shape == (E, H, I // 2)
         assert torch.equal(
             torch.cat(
-                [
-                    p0.tensors["gate_up"][:, : I // 2],
-                    p1.tensors["gate_up"][:, : I // 2],
-                ],
+                [p0["gate_up"][:, : I // 2], p1["gate_up"][:, : I // 2]],
                 dim=1,
             ),
             gate,
         )
         assert torch.equal(
             torch.cat(
-                [
-                    p0.tensors["gate_up"][:, I // 2 :],
-                    p1.tensors["gate_up"][:, I // 2 :],
-                ],
+                [p0["gate_up"][:, I // 2 :], p1["gate_up"][:, I // 2 :]],
                 dim=1,
             ),
             up,
         )
-        assert torch.equal(
-            torch.cat([p0.tensors["down"], p1.tensors["down"]], dim=2), w2
-        )
+        assert torch.equal(torch.cat([p0["down"], p1["down"]], dim=2), w2)
 
 
 class TestStep4SM89AndTP2Optimizations:

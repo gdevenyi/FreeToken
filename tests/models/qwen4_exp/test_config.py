@@ -367,6 +367,7 @@ def test_gguf_qwen4exp_supports_yarn_rope_hf_overrides(monkeypatch):
         "qwen4exp.ple.conv_kernel": 2,
         "qwen4exp.ple.ngram_size": 3,
         "qwen4exp.ple.heads_per_ngram": 8,
+        "qwen4exp.ple.head_vocab_sizes": [10_000_000] * 16,
         "qwen4exp.ple.eos_token_id": 248044,
     }
     shim = GgufConfigShim(
