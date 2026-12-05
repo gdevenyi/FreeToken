@@ -16,6 +16,8 @@ experts into a GPU slot cache. Rules every kernel here follows:
 
 from __future__ import annotations
 
+import functools
+import inspect
 import math
 
 import torch
@@ -102,7 +104,8 @@ class TritonNvfp4MoEKernel(MoEKernel):
             t["down_global"],
         )
         alpha, limit = float(layer.alpha), limit_or_inf(layer)
-        extra = {"has_inactive": True} if getattr(layer, "ep_size", 1) > 1 else {}
+        ep_size = int(getattr(layer, "ep_size", 1))
+        extra = {"has_inactive": True, "ep_size": ep_size} if ep_size > 1 else {}
         if is_prefill:
             return fused_experts_nvfp4(
                 x,
@@ -187,7 +190,8 @@ class W4a4Nvfp4MoEKernel(TritonNvfp4MoEKernel):
 
         t = view.tensors
         assert view.alphas is not None
-        extra = {"has_inactive": True} if getattr(layer, "ep_size", 1) > 1 else {}
+        ep_size = int(getattr(layer, "ep_size", 1))
+        extra = {"has_inactive": True, "ep_size": ep_size} if ep_size > 1 else {}
         return fused_experts_nvfp4_w4a4(
             x,
             t["gate_up"],
@@ -324,6 +328,24 @@ def _marlin_pack_proj(
 
 
 @torch.no_grad()
+@functools.cache
+def _marlin_fused_params() -> frozenset[str]:
+    return frozenset(inspect.signature(_import_fused_marlin_moe()).parameters)
+
+
+@functools.cache
+def _marlin_ep_identity_map(
+    device_index: int, local_experts: int, ep_size: int
+) -> torch.Tensor:
+    """Identity map ``[0..E-1] -> [0..E-1]`` with tail ``[E..E*ep_size-1] -> -1`` so Marlin's
+    ``expert_map`` skips EP-inactive routes (remapped from -1 -> E) and sizes ``block_size_m``
+    using ``global_num_experts = E * ep_size``."""
+    dev = torch.device("cuda", device_index)
+    m = torch.full((local_experts * ep_size,), -1, dtype=torch.int32, device=dev)
+    m[:local_experts] = torch.arange(local_experts, dtype=torch.int32, device=dev)
+    return m
+
+
 def marlin_fused_experts(
     hidden_states: torch.Tensor,
     gate_up_q: torch.Tensor,
@@ -336,6 +358,8 @@ def marlin_fused_experts(
     topk_ids: torch.Tensor,
     activation: str,
     apply_router_weight_on_input: bool,
+    *,
+    ep_size: int = 1,
 ) -> torch.Tensor:
     """Marlin W4A16 fused MoE (two grouped GEMMs + activation + reduce).
 
@@ -347,13 +371,11 @@ def marlin_fused_experts(
     vLLM's implementation is device-side only (no host syncs), so the decode call is
     CUDA-graph capturable.
     """
-    import inspect
-
     from vllm.scalar_type import scalar_types
 
     assert activation == "silu", "Marlin NVFP4 backend supports gated silu only"
     fused_marlin_moe = _import_fused_marlin_moe()
-    accepted = inspect.signature(fused_marlin_moe).parameters
+    accepted = _marlin_fused_params()
     act_arg: object = activation
     if "gating_output" not in accepted:
         try:
@@ -362,16 +384,33 @@ def marlin_fused_experts(
             act_arg = MoEActivation.SILU
         except ImportError:
             pass
+    local_e = gate_up_q.size(0)
+    use_ep = ep_size > 1
+    if use_ep:
+        dev_idx = (
+            torch.cuda.current_device()
+            if topk_ids.device.index is None
+            else int(topk_ids.device.index)
+        )
+        expert_map = _marlin_ep_identity_map(dev_idx, local_e, ep_size)
+        call_ids = torch.where(topk_ids >= 0, topk_ids, local_e)
+        global_e = local_e * ep_size
+    else:
+        expert_map = None
+        call_ids = topk_ids
+        global_e = local_e
     kwargs = {
         "topk_weights": topk_weights,
-        "topk_ids": topk_ids,
+        "topk_ids": call_ids,
         "quant_type_id": scalar_types.float4_e2m1f.id,
         "apply_router_weight_on_input": apply_router_weight_on_input,
-        "global_num_experts": gate_up_q.size(0),
+        "global_num_experts": global_e,
         "activation": act_arg,
         "global_scale1": gate_up_alpha,
         "global_scale2": down_alpha,
     }
+    if expert_map is not None:
+        kwargs["expert_map"] = expert_map
     if "gating_output" in accepted:
         kwargs["gating_output"] = None
     return fused_marlin_moe(
@@ -391,21 +430,22 @@ class MarlinNvfp4MoEKernel(MoEKernel):
 
     name = "marlin"
     max_slots = MARLIN_MAX_SLOTS
+    supports_inactive_slots = True
 
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
         if backend.is_rocm():
             return "Marlin is CUDA-only and unavailable on ROCm; use triton"
-        if cfg.ep_size > 1:
-            return "Marlin NVFP4 MoE kernel does not support --moe-ep; use triton"
         if not backend.is_vllm_installed():
             return "vLLM is not installed"
         reason = self._common_reject(
-            cfg, tp_ok=False, cpu_ok=False, plain_silu_only=True
+            cfg, tp_ok=(cfg.ep_size > 1), cpu_ok=False, plain_silu_only=True
         )
         if reason:
             return reason
         if not _marlin_symbols_ok():
             return "vLLM Marlin donor symbols are unusable"
+        if cfg.ep_size > 1 and "expert_map" not in _marlin_fused_params():
+            return "installed vLLM fused_marlin_moe lacks expert_map for --moe-ep; use triton"
         return None
 
     def worth_it(self, cfg: MoEConfig) -> bool:
@@ -479,6 +519,7 @@ class MarlinNvfp4MoEKernel(MoEKernel):
             topk_ids,
             layer.activation,
             layer.apply_router_weight_on_input,
+            ep_size=int(getattr(layer, "ep_size", 1)),
         )
 
 

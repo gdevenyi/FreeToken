@@ -24,11 +24,13 @@ import triton.language as tl
 
 from freetoken.distributed import DistributedCommunicator, get_tp_info
 from freetoken.models.config import verify_invariant_enabled
-from freetoken.utils import div_even
+from freetoken.utils import div_even, init_logger
 
 from .base import BaseOP
 from .embedding import ParallelLMHead
 
+logger = init_logger(__name__)
+_LOGGED_BACKENDS: set[str] = set()
 GROUP_SIZE = 32
 
 
@@ -475,6 +477,13 @@ class Int8G32Linear(BaseOP):
             self.weight, self.weight_scale, act_dtype or self._act_dtype
         )
         if packed is None:
+            if "triton" not in _LOGGED_BACKENDS and get_tp_info().rank == 0:
+                _LOGGED_BACKENDS.add("triton")
+                logger.info(
+                    "Int8G32Linear: Marlin uint8b128 unavailable for shape (%d, %d); using Triton W8A16 fallback",
+                    self.local_output_size,
+                    self.local_input_size,
+                )
             return False
         mqw, msc, ws, padded_n = packed
         dev = self.weight.device
@@ -482,6 +491,14 @@ class Int8G32Linear(BaseOP):
         self._marlin_pack = (mqw, msc, ws, empty_i32, padded_n)
         self.weight = torch.empty(0, dtype=torch.int8, device=dev)
         self.weight_scale = torch.empty(0, dtype=torch.float16, device=dev)
+        if "marlin" not in _LOGGED_BACKENDS and get_tp_info().rank == 0:
+            _LOGGED_BACKENDS.add("marlin")
+            logger.info(
+                "Int8G32Linear: using vLLM Marlin uint8b128 Tensor-Core kernel (e.g. %dx%d -> padded_n=%d)",
+                self.local_output_size,
+                self.local_input_size,
+                padded_n,
+            )
         return True
 
     def forward(self, x: torch.Tensor, _xq: torch.Tensor | None = None) -> torch.Tensor:

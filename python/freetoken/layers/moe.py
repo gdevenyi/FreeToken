@@ -178,11 +178,12 @@ class MoELayer(BaseOP):
         out = self._resident_gemm(hidden_states, topk_weights, topk_ids)
         return self._maybe_all_reduce(out)
 
-    def forward(
+    def forward_local(
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor | None = None,
-    ):
+    ) -> torch.Tensor:
+        """Resident routed-expert compute returning this rank's local partial sum (without TP all-reduce)."""
         topk_weights, topk_ids = fused_topk(
             hidden_states=hidden_states,
             gating_output=router_logits,
@@ -190,9 +191,14 @@ class MoELayer(BaseOP):
             renormalize=self.renormalize,
         )
         topk_weights, topk_ids = self._remap_ep_routes(topk_weights, topk_ids)
-        return self._maybe_all_reduce(
-            self._resident_gemm(hidden_states, topk_weights, topk_ids)
-        )
+        return self._resident_gemm(hidden_states, topk_weights, topk_ids)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor | None = None,
+    ):
+        return self._maybe_all_reduce(self.forward_local(hidden_states, router_logits))
 
 
 class OffloadMoELayer(MoELayer):

@@ -403,12 +403,14 @@ class MTPProposer(Proposer):
         token = self.lm_head.logits(self.draft.head_input(hidden)).argmax(dim=-1)
         token = token if self.hot_ids is None else self.hot_ids[token]
         if self._comm is not None:
-            token = (
-                token.contiguous()
+            # Cast to int32 so PcieAllReduce handles the single-token broadcast on TP=2 PCIe
+            # instead of falling back to PyNCCL for int64 (matches spec/runner.py & dflash).
+            token_i32 = (
+                token.to(torch.int32).contiguous()
                 if self._tp_info.is_primary()
-                else torch.zeros_like(token)
+                else torch.zeros(token.shape, dtype=torch.int32, device=token.device)
             )
-            token = self._comm.all_reduce(token)
+            token = self._comm.all_reduce(token_i32).to(token.dtype)
         return token
 
     def _view(self, req, cached_len: int, device_len: int) -> _DraftReq:

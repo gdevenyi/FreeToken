@@ -159,6 +159,7 @@ def fused_experts_nvfp4(
     act_limit: float = 7.0,
     *,
     has_inactive: bool = False,
+    ep_size: int = 1,
 ) -> torch.Tensor:
     """Prefill inline-NVFP4 MoE. ``topk_ids`` index rows of the bank tensors in
     ``[0, num_experts)``: full-layer banks with position == expert id (the
@@ -170,7 +171,11 @@ def fused_experts_nvfp4(
     two_i = gate_up_packed.shape[1]
     inter = two_i // 2
     dev, dt = hidden_states.device, hidden_states.dtype
-    cfg = nvfp4_moe.prefill_config(M, top_k, num_experts, hidden_states.device.index)
+    # Under EP>1 each rank receives only ~1/ep_size of routes, so pass global expert count
+    # (num_experts * ep_size) to prefill_config to avoid 2x overestimating per-expert tokens.
+    cfg = nvfp4_moe.prefill_config(
+        M, top_k, num_experts * max(1, ep_size), hidden_states.device.index
+    )
 
     sorted_ids, expert_ids, ntpp = moe_align_block_size(
         topk_ids, cfg["BLOCK_SIZE_M"], num_experts, has_inactive=has_inactive
@@ -240,6 +245,7 @@ def fused_experts_nvfp4_w4a4(
     act_limit: float = 7.0,
     *,
     has_inactive: bool = False,
+    ep_size: int = 1,
 ) -> torch.Tensor:
     """Prefill NVFP4 MoE with NVFP4 activations (W4A4) where the GPU and the batch favour it, else :func:`fused_experts_nvfp4`.
 
@@ -251,7 +257,7 @@ def fused_experts_nvfp4_w4a4(
     cfg = nvfp4_moe.w4a4_prefill_config(
         M,
         top_k,
-        num_experts,
+        num_experts * max(1, ep_size),
         H,
         inter,
         activation,
@@ -275,6 +281,7 @@ def fused_experts_nvfp4_w4a4(
             act_alpha,
             act_limit,
             has_inactive=has_inactive,
+            ep_size=ep_size,
         )
     dev = hidden_states.device
     g = (

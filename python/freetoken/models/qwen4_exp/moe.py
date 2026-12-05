@@ -12,7 +12,7 @@ from freetoken.kernel.triton.moe_shared_gate import (
     shared_gate_sigmoid,
 )
 from freetoken.layers import LinearRowParallel, silu_and_mul
-from freetoken.layers.moe import OffloadMoELayer
+from freetoken.layers.moe import MoELayer, OffloadMoELayer
 from freetoken.models.qwen3_5_moe.moe import Qwen3_5MoE
 
 if TYPE_CHECKING:
@@ -97,9 +97,11 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         if (
             self._tp_size > 1
             and isinstance(se.down_proj, LinearRowParallel)
-            and isinstance(ex, OffloadMoELayer)
+            and se.down_proj.bias is None
+            and isinstance(ex, MoELayer)
         ):
             is_prefill = get_global_ctx().batch.is_prefill
+            is_offload = isinstance(ex, OffloadMoELayer)
             if capturing and not is_prefill:
                 # Overlap local partial-sum branches only; single all_reduce stays on main stream.
                 main = torch.cuda.current_stream()
@@ -115,7 +117,10 @@ class Qwen4ExpMoE(Qwen3_5MoE):
                         hidden_states, self.shared_expert_gate.weight.view(-1)
                     )
                 router_logits = self._compute_router_logits(routed_input)
-                routed = ex.decode_forward(routed_input, router_logits)
+                if is_offload:
+                    routed = ex.decode_forward(routed_input, router_logits)
+                else:
+                    routed = ex.forward_local(routed_input, router_logits)
                 main.wait_stream(side)
                 out = self._comm.all_reduce(shared_gate_mul_add(routed, shared, gate))
                 return out.view(num_tokens, hidden_dim)
@@ -126,10 +131,13 @@ class Qwen4ExpMoE(Qwen3_5MoE):
             shared = se.down_proj.quant_method.apply(
                 se.down_proj, silu_and_mul(se.gate_up_proj.forward(hidden_states))
             )
-            if is_prefill:
-                routed = ex.prefill_forward(hidden_states, router_logits)
+            if is_offload:
+                if is_prefill:
+                    routed = ex.prefill_forward(hidden_states, router_logits)
+                else:
+                    routed = ex.decode_forward(hidden_states, router_logits)
             else:
-                routed = ex.decode_forward(hidden_states, router_logits)
+                routed = ex.forward_local(hidden_states, router_logits)
             out = self._comm.all_reduce(shared_gate_mul_add(routed, shared, gate))
             return out.view(num_tokens, hidden_dim)
         if capturing and self._tp_size == 1:

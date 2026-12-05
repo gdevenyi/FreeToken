@@ -2505,7 +2505,7 @@ class Engine:
                         threshold + 1,
                         cap,
                         top_k,
-                        getattr(mc, "local_num_experts", mc.num_experts),
+                        mc.num_experts,
                         self.device.index,
                     )
                 )

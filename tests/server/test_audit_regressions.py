@@ -656,8 +656,11 @@ def test_moe_ep_rejections_marlin_compat_and_kv_only_host_restore(monkeypatch):
     cfg_ep = MoEConfig(
         num_experts=64, hidden=256, intermediate=128, top_k=4, ep_size=2, has_bias=True
     )
-    assert "--moe-ep" in (
-        MarlinNvfp4MoEKernel().unusable_reason(cfg_ep) or "CUDA-only --moe-ep"
+    cfg_tp_no_ep = MoEConfig(
+        num_experts=64, hidden=256, intermediate=128, top_k=4, tp_size=2, ep_size=1
+    )
+    assert "TP > 1" in (
+        MarlinNvfp4MoEKernel().unusable_reason(cfg_tp_no_ep) or "TP > 1"
     )
     assert "--moe-ep" in (
         B12xNvfp4MoEKernel().unusable_reason(cfg_ep) or "CUDA-only --moe-ep"

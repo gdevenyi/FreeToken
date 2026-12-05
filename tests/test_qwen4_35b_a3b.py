@@ -445,3 +445,235 @@ class TestBlockFP8AndStackedBF16Sharding:
             assert torch.equal(
                 torch.cat([p0[(e, "down")], p1[(e, "down")]], dim=1), w2[e]
             )
+
+
+class TestStep4SM89AndTP2Optimizations:
+    def test_resident_moe_tp2_uses_single_all_reduce(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from freetoken.distributed import DistributedInfo, set_tp_info
+        from freetoken.layers import LinearRowParallel
+        from freetoken.layers.moe import MoELayer
+        from freetoken.models.qwen4_exp.moe import Qwen4ExpMoE
+
+        prev = None
+        try:
+            from freetoken.distributed import get_tp_info
+
+            prev = get_tp_info()
+        except Exception:
+            prev = None
+
+        set_tp_info(0, 2)
+        try:
+            calls = []
+
+            class _FakeComm:
+                def all_reduce(self, x):
+                    calls.append(x.shape)
+                    return x * 2.0
+
+            moe = Qwen4ExpMoE.__new__(Qwen4ExpMoE)
+            moe._tp_size = 2
+            moe._comm = _FakeComm()
+
+            # Build minimal resident MoELayer + LinearRowParallel shared_expert stub.
+            se_down = LinearRowParallel.__new__(LinearRowParallel)
+            se_down.bias = None
+            se_down.quant_method = SimpleNamespace(
+                apply=lambda layer, x: x[:, :8].contiguous()
+            )
+            moe.shared_expert = SimpleNamespace(
+                gate_up_proj=SimpleNamespace(
+                    forward=lambda x: torch.ones((x.shape[0], 16), dtype=x.dtype)
+                ),
+                down_proj=se_down,
+            )
+            moe.shared_expert_gate = SimpleNamespace(
+                weight=torch.zeros((1, 8), dtype=torch.bfloat16)
+            )
+            moe._compute_router_logits = lambda x: torch.zeros((x.shape[0], 4))
+
+            ex = MoELayer.__new__(MoELayer)
+            ex.forward_local = lambda h, r: torch.ones_like(h)
+            moe.experts = ex
+
+            monkeypatch.setattr(
+                "freetoken.models.qwen4_exp.moe.get_global_ctx",
+                lambda: SimpleNamespace(batch=SimpleNamespace(is_prefill=False)),
+            )
+            monkeypatch.setattr(
+                "freetoken.models.qwen4_exp.moe.shared_gate_sigmoid",
+                lambda x, w: torch.full((x.shape[0],), 0.5, dtype=torch.float32),
+            )
+            monkeypatch.setattr(
+                "freetoken.models.qwen4_exp.moe.shared_gate_mul_add",
+                lambda routed, shared, gate: (
+                    routed + shared * gate.unsqueeze(-1).to(routed.dtype)
+                ),
+            )
+            monkeypatch.setattr(
+                "freetoken.models.qwen4_exp.moe.silu_and_mul",
+                lambda x: torch.ones((x.shape[0], 8), dtype=x.dtype),
+            )
+
+            x = torch.zeros((3, 8), dtype=torch.bfloat16)
+            out = moe.forward_parts(x)
+            assert isinstance(out, torch.Tensor)
+            # Exactly ONE combined all-reduce (never two separate all-reduces!).
+            assert calls == [(3, 8)]
+            # (routed=1.0 + 0.5 * shared=1.0) * 2.0 (fake all-reduce) = 3.0
+            assert torch.allclose(out, torch.full((3, 8), 3.0, dtype=torch.bfloat16))
+        finally:
+            if isinstance(prev, DistributedInfo):
+                set_tp_info(prev.rank, prev.size)
+            else:
+                set_tp_info(0, 1)
+
+    def test_mtp_draft_token_casts_to_int32_for_pcie_allreduce(self):
+        from types import SimpleNamespace
+
+        from freetoken.spec.mtp.proposer import MTPProposer
+
+        seen_dtypes = []
+
+        class _Comm:
+            def all_reduce(self, t):
+                seen_dtypes.append(t.dtype)
+                return t
+
+        prop = MTPProposer.__new__(MTPProposer)
+        prop.draft = SimpleNamespace(head_input=lambda h: h)
+        prop.lm_head = SimpleNamespace(
+            logits=lambda h: torch.tensor([[0.1, 5.0, 0.2], [3.0, 0.1, 0.2]])
+        )
+        prop.hot_ids = None
+        prop._comm = _Comm()
+        prop._tp_info = SimpleNamespace(is_primary=lambda: True)
+
+        tok = prop._draft_token(torch.zeros((2, 4)))
+        assert seen_dtypes == [torch.int32]
+        assert tok.dtype == torch.int64
+        assert tok.tolist() == [1, 0]
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+    def test_marlin_nvfp4_ep2_parity_on_gpu(self):
+        """Verify MarlinNvfp4MoEKernel EP=2 (expert_map + inactive -1 slots) matches EP=1."""
+        from freetoken.layers.quantization.moe.base import MoEConfig
+        from freetoken.layers.quantization.moe.nvfp4 import (
+            MarlinNvfp4MoEKernel,
+            marlin_fused_experts,
+        )
+
+        k = MarlinNvfp4MoEKernel()
+        cfg = MoEConfig(
+            num_experts=8,
+            hidden=256,
+            intermediate=256,
+            top_k=2,
+            tp_size=2,
+            ep_size=2,
+        )
+        if k.unusable_reason(cfg) is not None:
+            pytest.skip(k.unusable_reason(cfg))
+
+        device = torch.device("cuda")
+        torch.manual_seed(0)
+        E, H, I = 8, 256, 256
+        # Build synthetic ModelOpt NVFP4 pieces for 8 experts.
+        pieces = {
+            "gate": torch.randint(0, 256, (E, I, H // 2), dtype=torch.uint8),
+            "up": torch.randint(0, 256, (E, I, H // 2), dtype=torch.uint8),
+            "gate_scale": torch.full((E, I, H // 16), 0.5, dtype=torch.float8_e4m3fn),
+            "up_scale": torch.full((E, I, H // 16), 0.5, dtype=torch.float8_e4m3fn),
+            "gate_global": torch.full((E, 1), 0.25, dtype=torch.float32),
+            "up_global": torch.full((E, 1), 0.25, dtype=torch.float32),
+            "down": torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8),
+            "down_scale": torch.full((E, H, I // 16), 0.5, dtype=torch.float8_e4m3fn),
+            "down_global": torch.full((E, 1), 0.25, dtype=torch.float32),
+        }
+
+        def pack_slice(sl):
+            sub = {key: val[sl] for key, val in pieces.items()}
+            sub_e = sub["gate"].shape[0]
+            sub_cfg = MoEConfig(
+                num_experts=sub_e,
+                hidden=H,
+                intermediate=I,
+                top_k=2,
+                tp_size=1,
+                ep_size=1,
+            )
+            lay = k.layout(sub_cfg)
+            out = {
+                role: torch.empty((sub_e, *spec.shape), dtype=spec.dtype, device=device)
+                for role, spec in lay.items()
+                if not spec.resident
+            }
+            res = k.pack(sub, sub_cfg, out)
+            return out, res["gate_up_alpha"], res["down_alpha"]
+
+        full_b, full_ga, full_da = pack_slice(slice(0, E))
+        r0_b, r0_ga, r0_da = pack_slice(slice(0, E // 2))
+        r1_b, r1_ga, r1_da = pack_slice(slice(E // 2, E))
+
+        x = torch.randn((5, H), dtype=torch.bfloat16, device=device)
+        # Include tokens routed strictly to rank 0, strictly to rank 1, and split across both!
+        ids = torch.tensor(
+            [[0, 1], [4, 5], [0, 5], [3, 7], [6, 2]], dtype=torch.int32, device=device
+        )
+        w = torch.tensor(
+            [[0.6, 0.4], [0.7, 0.3], [0.5, 0.5], [0.2, 0.8], [0.9, 0.1]],
+            dtype=torch.float32,
+            device=device,
+        )
+
+        ref = marlin_fused_experts(
+            x,
+            full_b["gate_up"],
+            full_b["gate_up_scale"],
+            full_ga,
+            full_b["down"],
+            full_b["down_scale"],
+            full_da,
+            w,
+            ids,
+            "silu",
+            False,
+            ep_size=1,
+        )
+
+        ids0 = torch.where((ids >= 0) & (ids < 4), ids, -1).to(torch.int32)
+        w0 = torch.where(ids0 >= 0, w, 0.0)
+        ids1 = torch.where(ids >= 4, ids - 4, -1).to(torch.int32)
+        w1 = torch.where(ids1 >= 0, w, 0.0)
+
+        out0 = marlin_fused_experts(
+            x,
+            r0_b["gate_up"],
+            r0_b["gate_up_scale"],
+            r0_ga,
+            r0_b["down"],
+            r0_b["down_scale"],
+            r0_da,
+            w0,
+            ids0,
+            "silu",
+            False,
+            ep_size=2,
+        )
+        out1 = marlin_fused_experts(
+            x,
+            r1_b["gate_up"],
+            r1_b["gate_up_scale"],
+            r1_ga,
+            r1_b["down"],
+            r1_b["down_scale"],
+            r1_da,
+            w1,
+            ids1,
+            "silu",
+            False,
+            ep_size=2,
+        )
+        torch.testing.assert_close(out0 + out1, ref, rtol=1e-2, atol=1e-2)
