@@ -207,7 +207,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
             self.head_dim,
             local_q // local_kv,
         )
-        self.supports_fused_output_gate = self._fi_attend is not None
+        # Both FlashInfer CUDA and Triton qsa_sparse_paged_attention fuse output_gate.
+        self.supports_fused_output_gate = True
         self._indices_width = (
             self.select_width + 1 if self._fi_attend is not None else self.select_width
         )
@@ -451,7 +452,31 @@ class QSASparseAttnBackend(BaseAttnBackend):
             k_scale=self.kvcache.k_scale(layer_id),
             v_scale=self.kvcache.v_scale(layer_id),
             is_prefill=md.is_prefill,
+            output_gate=output_gate,
         )
+
+    def qsa_store_kv_only(
+        self,
+        k: torch.Tensor,  # [T, KVH * D]
+        v: torch.Tensor,  # [T, KVH * D]
+        index,  # models.qwen4_exp.attention.QSAIndexerInputs
+        layer_id: int,
+        batch: Batch,
+    ) -> None:
+        """Update paged K/V, compressed index slab, and pending ring without scoring or attending.
+
+        Used by the final QSA layer on intermediate chunks of a multi-chunk prefill whose
+        output residuals are never consumed (bit-exact with full qsa_forward on all caches).
+        """
+        md = batch.attn_metadata
+        assert isinstance(md, QSASparseMetadata)
+        slot = self._idx_slot[layer_id]
+        self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
+        if md.block_table is None:
+            self._snapshot_decode(md, batch)
+        if slot == 0 or md.cmp_rows is None:
+            self._plan_index_writes(md, batch)
+        self._update_index_cache(index, md, slot)
 
     def _plan_index_writes(self, md: QSASparseMetadata, batch: Batch) -> None:
         """Per-token slab row and ring row for this forward; the other QSA layers reuse it

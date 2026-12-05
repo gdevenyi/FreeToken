@@ -446,13 +446,14 @@ def _ensure_experts_hybrid_kernel(
     e_vec = tl.load(expert_ids_ptr + off_a, mask=a_mask, other=-1)
     valid_e = a_mask & (e_vec >= 0) & (e_vec < num_experts)
     safe_e = tl.where(valid_e, e_vec, 0)
-    is_active = tl.histogram(safe_e, BLOCK_E, mask=valid_e) > 0
+    counts = tl.histogram(safe_e, BLOCK_E, mask=valid_e)
+    is_active = counts > 0
     # FIXME: Remove once Triton 3.8 is unsupported. Its AMD backend folds histogram counts > 0 to false.
     # https://github.com/triton-lang/triton/pull/11246
     if torch.version.hip is not None and tl.constexpr(triton.__version__).startswith(
         "3.8."
     ):
-        is_active = tl.histogram(safe_e, BLOCK_E, mask=valid_e) != 0
+        is_active = counts != 0
     tl.store(active_mask_ptr + off_e, is_active.to(tl.int32), mask=e_mask)
     slot = tl.load(slot_for_id_ptr + base + off_e, mask=e_mask, other=-1)
     is_missing = is_active & (slot == -1) & e_mask
@@ -510,23 +511,26 @@ def _ensure_experts_hybrid_kernel(
 
     # ---- Phase 2: evict victims by argmin(usage), only for the capped fetches ----
     if num_fetch > 0:
-        # Fetch-selection priority: encode (crf/recency desc, id asc) into one strictly-ordered
-        # score so argmax has no ties. Only the fetch path reads it, so a nofetch step skips it.
+        # Fetch-selection priority: encode (multiplicity desc, crf/recency desc, id asc)
+        # into one strictly-ordered score so multi-token misses are fetched over PCIe first
+        # (saving multiple CPU evaluations per single fetch, bit-exact with CPU fallback).
+        mult_q = tl.minimum(counts.to(tl.int64), 31)
         if BY_CRF:
-            crf_q = tl.minimum((decayed_crf * 1024.0).to(tl.int64), 1048575)
-            rec_term = (tl.maximum(old_rec, 0) & 0x3FFFFFFF) * num_experts
+            crf_q = tl.minimum((decayed_crf * 1024.0).to(tl.int64), 524287)
+            rec_term = (tl.maximum(old_rec, 0) & 0x07FFFFFF) * num_experts
             score = tl.where(
                 is_missing,
-                (crf_q << 40) + rec_term + (num_experts - 1 - off_e),
+                (mult_q << 56) + (crf_q << 37) + rec_term + (num_experts - 1 - off_e),
                 -1152921504606846976,
             ).to(tl.int64)
         elif BY_RECENCY:
             rec = tl.load(expert_recency_ptr + base + off_e, mask=e_mask, other=-1).to(
                 tl.int64
             )
+            rec_term = (tl.maximum(rec, 0) & 0x07FFFFFF) * num_experts
             score = tl.where(
                 is_missing,
-                rec * num_experts + (num_experts - 1 - off_e),
+                (mult_q << 56) + rec_term + (num_experts - 1 - off_e),
                 -1152921504606846976,
             ).to(tl.int64)
         else:
@@ -632,9 +636,11 @@ def crf_hybrid_step_reference(
     id_of_slot, usage = cache.pool_state(layer_id)
     num_slots = id_of_slot.numel()
 
-    active_list = sorted(
-        e for e in set(expert_ids.reshape(-1).tolist()) if 0 <= e < num_experts
-    )
+    mult_counts: dict[int, int] = {}
+    for e in expert_ids.reshape(-1).tolist():
+        if 0 <= e < num_experts:
+            mult_counts[e] = mult_counts.get(e, 0) + 1
+    active_list = sorted(mult_counts)
     cache.active_mask.zero_()
     if active_list:
         cache.active_mask[active_list] = 1
@@ -668,9 +674,10 @@ def crf_hybrid_step_reference(
         usage[s] = _STEP_LOCK_USAGE
 
     def _miss_key(e: int) -> int:
-        cq = min(int(decayed_crf[e].item() * 1024.0), 1048575)
-        rt = (max(int(old_rec[e].item()), 0) & 0x3FFFFFFF) * num_experts
-        return (cq << 40) + rt + (num_experts - 1 - e)
+        mq = min(mult_counts.get(e, 0), 31)
+        cq = min(int(decayed_crf[e].item() * 1024.0), 524287)
+        rt = (max(int(old_rec[e].item()), 0) & 0x07FFFFFF) * num_experts
+        return (mq << 56) + (cq << 37) + rt + (num_experts - 1 - e)
 
     ranked_misses = sorted(missing, key=_miss_key, reverse=True)[:num_fetch]
     for i, e in enumerate(ranked_misses):
