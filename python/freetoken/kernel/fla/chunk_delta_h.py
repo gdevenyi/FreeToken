@@ -1,9 +1,7 @@
 # Adapted from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/common/chunk_delta_h.py
-# -*- coding: utf-8 -*-
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
 import os
-from typing import Optional, Tuple
 
 import torch
 import triton
@@ -62,6 +60,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     initial_state_indices,
     cu_seqlens,
     chunk_offsets,
+    track_chunk_indices,
+    track_dst_indices,
     T,
     H: tl.constexpr,
     Hg: tl.constexpr,
@@ -75,14 +75,16 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     INPLACE_UPDATE: tl.constexpr,
     SAVE_NEW_VALUE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_TRACK_STATE: tl.constexpr,
     NT_BUCKET: tl.constexpr,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
     if IS_VARLEN:
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int32)
+        bos, eos = (
+            tl.load(cu_seqlens + i_n).to(tl.int32),
+            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+        )
         T = eos - bos
         NT = tl.cdiv(T, BT)
         boh = tl.load(chunk_offsets + i_n).to(tl.int32)
@@ -112,13 +114,16 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     stride_k = Hg * K
     stride_w = H * K
 
-    index = tl.load(initial_state_indices + i_n).to(tl.int32)
+    index = tl.load(initial_state_indices + i_n).to(tl.int64)
     h0 = initial_state + index * stride_h
     ht = initial_state + index * stride_h
     if USE_INITIAL_STATE:
         h0 = h0 + i_h * V * K
     if INPLACE_UPDATE:
         ht = ht + i_h * V * K
+    if USE_TRACK_STATE:
+        track_c = tl.load(track_chunk_indices + i_n).to(tl.int32)
+        track_slot = tl.load(track_dst_indices + i_n).to(tl.int64)
 
     # load initial state
     if USE_INITIAL_STATE:
@@ -161,6 +166,35 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 192), (BV, 64), (1, 0)
             )
             tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), boundary_check=(0, 1))
+
+        if USE_TRACK_STATE:
+            if (i_t == track_c) and (track_slot >= 0):
+                ts = initial_state + track_slot * stride_h + i_h * V * K
+                p_ts1 = tl.make_block_ptr(
+                    ts, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0)
+                )
+                tl.store(p_ts1, b_h1.to(p_ts1.dtype.element_ty), boundary_check=(0, 1))
+                if K > 64:
+                    p_ts2 = tl.make_block_ptr(
+                        ts, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0)
+                    )
+                    tl.store(
+                        p_ts2, b_h2.to(p_ts2.dtype.element_ty), boundary_check=(0, 1)
+                    )
+                if K > 128:
+                    p_ts3 = tl.make_block_ptr(
+                        ts, (V, K), (K, 1), (i_v * BV, 128), (BV, 64), (1, 0)
+                    )
+                    tl.store(
+                        p_ts3, b_h3.to(p_ts3.dtype.element_ty), boundary_check=(0, 1)
+                    )
+                if K > 192:
+                    p_ts4 = tl.make_block_ptr(
+                        ts, (V, K), (K, 1), (i_v * BV, 192), (BV, 64), (1, 0)
+                    )
+                    tl.store(
+                        p_ts4, b_h4.to(p_ts4.dtype.element_ty), boundary_check=(0, 1)
+                    )
 
         p_w = tl.make_block_ptr(
             w, (T, K), (stride_w, 1), (i_t * BT, 0), (BT, 64), (1, 0)
@@ -296,14 +330,16 @@ def chunk_gated_delta_rule_fwd_h(
     k: torch.Tensor,
     w: torch.Tensor,
     u: torch.Tensor,
-    g: Optional[torch.Tensor] = None,
-    gk: Optional[torch.Tensor] = None,
-    initial_state: Optional[torch.Tensor] = None,
-    initial_state_indices: Optional[torch.Tensor] = None,
+    g: torch.Tensor | None = None,
+    gk: torch.Tensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    initial_state_indices: torch.Tensor | None = None,
     save_new_value: bool = True,
-    cu_seqlens: Optional[torch.LongTensor] = None,
-    chunk_indices: Optional[torch.LongTensor] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    track_chunk_indices: torch.Tensor | None = None,
+    track_dst_indices: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, Hg, K, V = *k.shape, u.shape[-1]
     H = u.shape[-2]
     BT = CHUNK_SIZE
@@ -328,6 +364,11 @@ def chunk_gated_delta_rule_fwd_h(
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), N * H)
 
+    use_track_state = (
+        initial_state is not None
+        and track_chunk_indices is not None
+        and track_dst_indices is not None
+    )
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
         k=k,
         v=u,
@@ -340,6 +381,8 @@ def chunk_gated_delta_rule_fwd_h(
         initial_state_indices=initial_state_indices,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
+        track_chunk_indices=track_chunk_indices,
+        track_dst_indices=track_dst_indices,
         T=T,
         H=H,
         Hg=Hg,
@@ -352,6 +395,7 @@ def chunk_gated_delta_rule_fwd_h(
         INPLACE_UPDATE=True,
         SAVE_NEW_VALUE=v_new is not None,
         IS_VARLEN=cu_seqlens is not None,
+        USE_TRACK_STATE=use_track_state,
         NT_BUCKET=(0 if NT <= 32 else (1 if NT <= 128 else 2)),
     )
     return h, v_new

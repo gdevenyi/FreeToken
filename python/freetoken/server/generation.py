@@ -331,7 +331,12 @@ def resolve_sampling(
     if resolved_top_k <= 0:
         resolved_top_k = -1
     resolved_min_p = float(pick(min_p, "min_p", 0.0))
-    resolved_rep = float(pick(repetition_penalty, "repetition_penalty", 1.0))
+    # Pure greedy (temperature == 0) must not silently inherit a checkpoint default
+    # repetition_penalty (basalt e3a420f5): explicit caller repetition_penalty still applies.
+    if resolved_temperature == 0.0 and repetition_penalty is None:
+        resolved_rep = 1.0
+    else:
+        resolved_rep = float(pick(repetition_penalty, "repetition_penalty", 1.0))
     if not 0.0 <= resolved_min_p <= 1.0:
         raise ValueError(f"min_p must be in [0, 1], got {resolved_min_p}")
     # not `<= 0`: NaN compares False and would poison every seen token's logit

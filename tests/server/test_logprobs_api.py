@@ -581,7 +581,6 @@ def test_completion_allowed_token_ids_at_the_vocab_edge_pass() -> None:
         ({"temperature": 0, "presence_penalty": 0.5}, {}),
         ({"temperature": 0, "frequency_penalty": 0.5}, {}),
         ({"temperature": 0, "repetition_penalty": 1.1}, {}),
-        ({"temperature": 0}, {"repetition_penalty": 1.05}),
         ({"temperature": 0, "min_tokens": 1}, {}),
         ({"temperature": 0, "logit_bias": {"32": 1.0}}, {}),
     ],
@@ -595,6 +594,24 @@ def test_restricted_logprobs_refuse_what_they_would_not_fold_in(
     assert (
         _status(run(handle_completion(req, None, _one_token_state(), model_sampling)))
         == 400
+    )
+
+
+def test_greedy_temperature_zero_ignores_checkpoint_default_repetition_penalty() -> (
+    None
+):
+    # temperature=0 must stay pure greedy (no inherited checkpoint repetition_penalty),
+    # so restricted logprobs and deterministic evals succeed even when generation_config sets one.
+    req = _completion(allowed_token_ids=[32, 33], logprobs=2, temperature=0)
+    assert (
+        _status(
+            run(
+                handle_completion(
+                    req, None, _one_token_state(), {"repetition_penalty": 1.05}
+                )
+            )
+        )
+        == 200
     )
 
 
