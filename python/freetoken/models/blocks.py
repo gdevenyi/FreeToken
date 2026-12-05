@@ -60,12 +60,20 @@ class FeatureSink(Protocol):
         """Every row's final hidden state, once per forward: the LM head's input, or what the model hands over itself before the head."""
         ...
 
-    def layer_output(self, layer_id: int, x: torch.Tensor, residual: torch.Tensor | None = None, num_streams: int = 1) -> None:
+    def layer_output(
+        self,
+        layer_id: int,
+        x: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        num_streams: int = 1,
+    ) -> None:
         """A layer's output rows, ``x + residual`` (``x`` alone when ``residual`` is None), ``[T, num_streams*H]`` stream-major; called only for layers in ``wanted_layers``. The sum is left to the sink, so it adds only the rows it keeps. The forward may overwrite ``x`` and ``residual`` afterwards, so copy what is kept."""
         ...
 
 
-def embed_input_ids(embed_tokens, input_ids: torch.Tensor, batch: Batch) -> torch.Tensor:
+def embed_input_ids(
+    embed_tokens, input_ids: torch.Tensor, batch: Batch
+) -> torch.Tensor:
     """Token embeddings of the batch; on a chunk with multimodal rows, batch.mm_embeds' leading columns replace the rows batch.mm_rows."""
     if batch.mm_embeds is None:
         return embed_tokens.forward(input_ids)
@@ -83,28 +91,45 @@ class GatedMLP(BaseOP):
         intermediate_size: int | None = None,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
+        int8_dense: bool = False,
     ):
         intermediate_size = intermediate_size or config.intermediate_size
-        self.gate_up_proj = LinearColParallelMerged(
-            config.hidden_size,
-            [intermediate_size, intermediate_size],
-            has_bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.gate_up_proj",
-        )
+        if int8_dense:
+            from freetoken.layers.int8_g32 import Int8G32ColMerged, Int8G32RowParallel
 
-        fn_map = {"silu": silu_and_mul, "gelu": gelu_and_mul, "gelu_tanh": gelu_tanh_and_mul}
+            self.gate_up_proj = Int8G32ColMerged(
+                config.hidden_size,
+                [intermediate_size, intermediate_size],
+            )
+            self.down_proj = Int8G32RowParallel(
+                intermediate_size,
+                config.hidden_size,
+            )
+        else:
+            self.gate_up_proj = LinearColParallelMerged(
+                config.hidden_size,
+                [intermediate_size, intermediate_size],
+                has_bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.gate_up_proj",
+            )
+            self.down_proj = LinearRowParallel(
+                intermediate_size,
+                config.hidden_size,
+                has_bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.down_proj",
+            )
+
+        fn_map = {
+            "silu": silu_and_mul,
+            "gelu": gelu_and_mul,
+            "gelu_tanh": gelu_tanh_and_mul,
+        }
         act_fn = fn_map.get(config.hidden_act, None)
         if act_fn is None:
             raise ValueError(f"Unsupported activation function: {config.hidden_act}")
         self.act_fn = act_fn
-        self.down_proj = LinearRowParallel(
-            intermediate_size,
-            config.hidden_size,
-            has_bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.down_proj",
-        )
 
     @nvtx_annotate("MLP")
     def forward(self, x: torch.Tensor) -> torch.Tensor:

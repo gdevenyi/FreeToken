@@ -512,6 +512,14 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--cuda-graph-bs",
+        type=int,
+        nargs="+",
+        default=ServerArgs.cuda_graph_bs,
+        help="Explicit list of batch sizes to capture CUDA graphs for (e.g. --cuda-graph-bs 1 2 3 4 6 8).",
+    )
+
+    parser.add_argument(
         "--num-tokenizer",
         "--tokenizer-count",
         type=int,

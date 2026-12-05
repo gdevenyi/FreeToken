@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 import torch
 
 from freetoken.distributed import DistributedCommunicator
-from freetoken.engine.sample import make_device_tensor
 from freetoken.engine.spec_protocol import SpecForwardOutput
 
 from .proposer import DraftContext, Proposer, SpecProposal
@@ -50,6 +49,32 @@ class SpecRunner:
         self.engine = None
         # the step's drafts, from propose_into to the verify_step of the same batch
         self._proposal: SpecProposal | None = None
+        self._propose_bufs: (
+            tuple[
+                list[torch.Tensor],
+                list[torch.Tensor],
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+            ]
+            | None
+        ) = None
+        self._propose_buf_idx = 0
+
+    def _ensure_propose_bufs(self, bs: int):
+        bufs = self._propose_bufs
+        if bufs is not None and bufs[0][0].shape[0] >= bs:
+            return bufs
+        cap = max(bs, int(getattr(self.config, "max_running_req", 0)) + 1)
+        pin = self.device.type == "cuda"
+        h_rows = [torch.empty(cap, dtype=torch.int64, pin_memory=pin) for _ in range(2)]
+        h_cols = [torch.empty(cap, dtype=torch.int64, pin_memory=pin) for _ in range(2)]
+        d_rows = torch.empty(cap, dtype=torch.int64, device=self.device)
+        d_cols = torch.empty(cap, dtype=torch.int64, device=self.device)
+        k_offs = torch.arange(1, self.k + 1, dtype=torch.int64, device=self.device)
+        bufs = (h_rows, h_cols, d_rows, d_cols, k_offs)
+        self._propose_bufs = bufs
+        return bufs
 
     @classmethod
     def adjust_config(cls, config, override) -> None:
@@ -144,13 +169,22 @@ class SpecRunner:
 
     def propose_into(self, reqs: list[Req], token_pool: torch.Tensor) -> None:
         """Draft k tokens per request into token_pool after its pending token at cached_len."""
-        rows = make_device_tensor([r.table_idx for r in reqs], torch.int64, self.device)
-        cols = make_device_tensor(
-            [r.cached_len for r in reqs], torch.int64, self.device
-        )
+        bs = len(reqs)
+        h_rows_b, h_cols_b, d_rows_b, d_cols_b, k_offs = self._ensure_propose_bufs(bs)
+        buf_i = self._propose_buf_idx
+        self._propose_buf_idx = 1 - buf_i
+        h_rows, h_cols = h_rows_b[buf_i][:bs], h_cols_b[buf_i][:bs]
+        for i, r in enumerate(reqs):
+            h_rows[i] = r.table_idx
+            h_cols[i] = r.cached_len
+        nb = self.device.type == "cuda"
+        rows = d_rows_b[:bs]
+        cols = d_cols_b[:bs]
+        rows.copy_(h_rows, non_blocking=nb)
+        cols.copy_(h_cols, non_blocking=nb)
         self._proposal = self.proposer.propose(reqs, rows, token_pool[rows, cols])
-        cols = cols.unsqueeze(1) + 1 + torch.arange(self.k, device=self.device)
-        token_pool[rows.unsqueeze(1), cols] = self._proposal.draft_token_ids.to(
+        draft_cols = cols.unsqueeze(1) + k_offs
+        token_pool[rows.unsqueeze(1), draft_cols] = self._proposal.draft_token_ids.to(
             token_pool.dtype
         )
 

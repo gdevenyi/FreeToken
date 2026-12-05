@@ -250,6 +250,26 @@ class Qwen4ExpAttention(BaseOP):
             gated = o.reshape(-1, self._local_qo_dim) * torch.sigmoid(gate)
         return self.o_proj.forward(gated)
 
+    @nvtx_annotate("QSA_KV_ONLY")
+    def forward_kv_only(self, x: torch.Tensor, batch: Batch) -> None:
+        """Update paged K/V, compressed index slab, and pending ring only (no attention or o_proj)."""
+        _qg, k, v = self.qkv_proj.forward(x).split(self._qkv_split, dim=-1)
+        k = k.contiguous().view(-1, self._local_num_kv, self.head_dim)
+        v = v.contiguous()
+        self.k_norm.forward_inplace(k)
+        q_dummy = torch.empty(
+            (k.shape[0], self.head_dim), dtype=k.dtype, device=k.device
+        )
+        _, k = self.rotary.forward(
+            batch.get_attn_positions(),
+            q_dummy,
+            k.view(-1, self._local_kv_dim),
+        )
+        index = self.indexer.forward(x)
+        get_global_ctx().attn_backend.qsa_store_kv_only(
+            k, v, index, self.layer_id, batch
+        )
+
 
 class TorchDenseQSAReference:
     """Dense oracle for :class:`QSAAttentionBackend` (fp32 math): attend to every visible token.

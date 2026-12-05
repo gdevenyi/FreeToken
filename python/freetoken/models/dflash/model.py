@@ -7,6 +7,7 @@ The draft KV holds context rows (target features through ``fc`` and ``hidden_nor
 from __future__ import annotations
 
 import functools
+import os
 from dataclasses import dataclass
 
 import torch
@@ -29,6 +30,15 @@ from freetoken.layers import (
     RMSNormFused,
 )
 from freetoken.layers.base import BaseOP
+from freetoken.layers.int8_g32 import (
+    GROUP_SIZE as _INT8_GROUP_SIZE,
+)
+from freetoken.layers.int8_g32 import (
+    Int8G32ColMerged,
+    Int8G32Replicated,
+    Int8G32RowParallel,
+    quantize_int8_g32,
+)
 from freetoken.layers.quantization import (
     NoQuantConfig,
     QuantConfig,
@@ -37,11 +47,32 @@ from freetoken.layers.quantization import (
 )
 from freetoken.models.blocks import GatedMLP
 from freetoken.models.gguf.reader import is_gguf_path
-from freetoken.utils import cached_load_hf_config, torch_dtype
+from freetoken.utils import cached_load_hf_config, init_logger, torch_dtype
 
 from .config import DFlashDraftConfig, tp_heads
 from .gguf import gguf_quant, iter_gguf_weights, kv_context_weights
 from .weight import iter_weights
+
+logger = init_logger(__name__)
+
+
+def use_int8_dflash(config: DFlashDraftConfig) -> bool:
+    """Load-time symmetric Int8 group-32 Marlin quantization for safetensors DFlash 2 drafter projections.
+
+    Controlled by ``FREETOKEN_DFLASH_INT8`` (defaults to ``FREETOKEN_INT8_DENSE`` when unset).
+    Leaves ``candidate_selector``, ``conv.kernel_projection``, norms, and ``_kv_all`` in BF16.
+    """
+    raw = os.getenv("FREETOKEN_DFLASH_INT8")
+    if raw is None or not raw.strip():
+        raw = os.getenv("FREETOKEN_INT8_DENSE", "0")
+    if raw.strip().lower() not in ("1", "true", "yes", "on"):
+        return False
+    local_q, _ = tp_heads(config, get_tp_info().size)
+    return (
+        config.hidden_size % _INT8_GROUP_SIZE == 0
+        and (local_q * config.head_dim) % _INT8_GROUP_SIZE == 0
+        and (config.intermediate_size // get_tp_info().size) % _INT8_GROUP_SIZE == 0
+    )
 
 
 @dataclass
@@ -93,37 +124,74 @@ class DFlashGroupedConv(BaseOP):
 
 class DFlashAttention(BaseOP):
     def __init__(
-        self, config: DFlashDraftConfig, *, quant_config: QuantConfig, prefix: str
+        self,
+        config: DFlashDraftConfig,
+        *,
+        quant_config: QuantConfig,
+        prefix: str,
+        int8_dense: bool = False,
     ) -> None:
-        self.qkv_proj = LinearQKVMerged(
-            config.hidden_size,
-            config.head_dim,
-            config.num_heads,
-            config.num_kv_heads,
-            has_bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-        )
-        # the full query width: the layer takes this rank's share itself
-        self.o_proj = LinearRowParallel(
-            config.num_heads * config.head_dim,
-            config.hidden_size,
-            has_bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.o_proj",
-        )
+        if int8_dense:
+            local_q, local_kv = tp_heads(config, get_tp_info().size)
+            qkv_sizes = [
+                config.num_heads * config.head_dim,
+                config.num_kv_heads * config.head_dim,
+                config.num_kv_heads * config.head_dim,
+            ]
+            local_qkv_sizes = [
+                local_q * config.head_dim,
+                local_kv * config.head_dim,
+                local_kv * config.head_dim,
+            ]
+            self.qkv_proj = Int8G32ColMerged(
+                config.hidden_size, qkv_sizes, local_output_sizes=local_qkv_sizes
+            )
+            self.o_proj = Int8G32RowParallel(
+                config.num_heads * config.head_dim, config.hidden_size
+            )
+        else:
+            self.qkv_proj = LinearQKVMerged(
+                config.hidden_size,
+                config.head_dim,
+                config.num_heads,
+                config.num_kv_heads,
+                has_bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
+            # the full query width: the layer takes this rank's share itself
+            self.o_proj = LinearRowParallel(
+                config.num_heads * config.head_dim,
+                config.hidden_size,
+                has_bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.o_proj",
+            )
         self.q_norm = RMSNorm(config.head_dim, config.rms_norm_eps)
         self.k_norm = RMSNorm(config.head_dim, config.rms_norm_eps)
 
 
 class DFlashDecoderLayer(BaseOP):
     def __init__(
-        self, config: DFlashDraftConfig, *, quant_config: QuantConfig, prefix: str
+        self,
+        config: DFlashDraftConfig,
+        *,
+        quant_config: QuantConfig,
+        prefix: str,
+        int8_dense: bool = False,
     ) -> None:
         self.self_attn = DFlashAttention(
-            config, quant_config=quant_config, prefix=f"{prefix}.self_attn"
+            config,
+            quant_config=quant_config,
+            prefix=f"{prefix}.self_attn",
+            int8_dense=int8_dense,
         )
-        self.mlp = GatedMLP(config, quant_config=quant_config, prefix=f"{prefix}.mlp")
+        self.mlp = GatedMLP(
+            config,
+            quant_config=quant_config,
+            prefix=f"{prefix}.mlp",
+            int8_dense=int8_dense,
+        )
         self.input_layernorm = RMSNormFused(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNormFused(
             config.hidden_size, config.rms_norm_eps
@@ -176,26 +244,38 @@ class DFlash2DraftModel(BaseOP):
     """DFlash 2 weights and compute; the proposer owns the ring, batching and the verify."""
 
     def __init__(
-        self, config: DFlashDraftConfig, target_model, quant_config: QuantConfig
+        self,
+        config: DFlashDraftConfig,
+        target_model,
+        quant_config: QuantConfig,
+        *,
+        int8_dense: bool = False,
     ) -> None:
         self.config = config
+        self._int8_dense = int8_dense
         # this rank's heads: the ring, the q rows and the attention scratch hold these
         self.num_local_heads, self.num_local_kv_heads = tp_heads(
             config, get_tp_info().size
         )
         hidden, taps = config.hidden_size, len(config.target_layer_ids)
-        self.fc = LinearReplicated(
-            taps * hidden,
-            hidden,
-            has_bias=False,
-            quant_config=quant_config,
-            prefix="fc",
-        )
+        if int8_dense:
+            self.fc = Int8G32Replicated(taps * hidden, hidden)
+        else:
+            self.fc = LinearReplicated(
+                taps * hidden,
+                hidden,
+                has_bias=False,
+                quant_config=quant_config,
+                prefix="fc",
+            )
         self.hidden_norm = RMSNorm(hidden, config.rms_norm_eps)
         self.layers = OPList(
             [
                 DFlashDecoderLayer(
-                    config, quant_config=quant_config, prefix=f"layers.{i}"
+                    config,
+                    quant_config=quant_config,
+                    prefix=f"layers.{i}",
+                    int8_dense=int8_dense,
                 )
                 for i in range(config.num_layers)
             ]
@@ -247,10 +327,13 @@ class DFlash2DraftModel(BaseOP):
             raise ValueError(
                 f"{model_path}: at TP > 1 the candidate gather carries token ids as fp32, exact only up to 2**24, not vocab {config.vocab_size}"
             )
+        int8_dense = (
+            (not gguf) and isinstance(quant, NoQuantConfig) and use_int8_dflash(config)
+        )
         with torch.device("meta"), torch_dtype(dtype):
-            draft = cls(config, target_model, quant)
+            draft = cls(config, target_model, quant, int8_dense=int8_dense)
         expected = draft.state_dict()
-        float_qkv = all(
+        float_qkv = (not int8_dense) and all(
             layer.self_attn.qkv_proj.quant_method.kind is QuantKind.NONE
             for layer in draft.layers.op_list
         )
@@ -270,6 +353,10 @@ class DFlash2DraftModel(BaseOP):
             if qkv is None
             else {f"layers.{i}.self_attn.qkv_proj.weight": w for i, w in enumerate(qkv)}
         )
+        kv_all_int8: list[torch.Tensor | None] | None = (
+            [None] * config.num_layers if int8_dense else None
+        )
+        q_rows = draft.num_local_heads * config.head_dim
         loaded = {}
         for name, tensor in weights:
             if name not in expected:
@@ -278,6 +365,22 @@ class DFlash2DraftModel(BaseOP):
                 raise ValueError(
                     f"{model_path}: {name} is {tuple(tensor.shape)}, expected {tuple(expected[name].shape)}"
                 )
+            scale_name = f"{name[:-6]}weight_scale" if name.endswith(".weight") else ""
+            if (
+                int8_dense
+                and expected[name].dtype == torch.int8
+                and scale_name in expected
+            ):
+                w_dev = tensor.to(device=device, dtype=dtype)
+                if kv_all_int8 is not None and name.endswith(
+                    ".self_attn.qkv_proj.weight"
+                ):
+                    layer_idx = int(name.split(".")[1])
+                    kv_all_int8[layer_idx] = w_dev[q_rows:].contiguous()
+                qw, qs = quantize_int8_g32(w_dev)
+                loaded[name] = qw
+                loaded[scale_name] = qs
+                continue
             dst = qkv_slices.get(name)
             loaded[name] = (
                 tensor.to(device=device, dtype=expected[name].dtype)
@@ -290,12 +393,17 @@ class DFlash2DraftModel(BaseOP):
         # not the root: it reaches the target's embedding and head, which the target finalized already
         for op in (draft.fc, draft.layers, draft.candidate_selector):
             finalize_quant(op)
+        if int8_dense:
+            logger.info_rank0(
+                "DFlash 2 draft: load-time Int8G32 Marlin quantization active (fc, qkv/o, gate_up/down; selector/conv/norms BF16)"
+            )
         layers = draft.layers.op_list
-        draft._kv_all = (
-            qkv[:, draft.num_local_heads * config.head_dim :]
-            if float_qkv
-            else kv_context_weights(model_path, config, device, dtype)
-        )
+        if float_qkv:
+            draft._kv_all = qkv[:, q_rows:]
+        elif kv_all_int8 is not None:
+            draft._kv_all = torch.stack(kv_all_int8, dim=0).contiguous()
+        else:
+            draft._kv_all = kv_context_weights(model_path, config, device, dtype)
         draft._k_norms = torch.stack(
             [layer.self_attn.k_norm.weight for layer in layers]
         ).contiguous()

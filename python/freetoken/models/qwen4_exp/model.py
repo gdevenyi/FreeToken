@@ -91,6 +91,16 @@ class Qwen4ExpDecoderLayer(BaseOP):
             else None
         )
 
+    @nvtx_annotate("Layer_{}_KV_ONLY", layer_id_field="_layer_id")
+    def forward_kv_only(
+        self, hidden: torch.Tensor, batch: Batch, rn: torch.Tensor | None = None
+    ) -> None:
+        """Final-layer intermediate-chunk K/V-only update (bit-exact; skips QSA attend and MoE)."""
+        if self.ple is not None:
+            hidden = hidden + self.ple.forward(hidden, batch)
+        block_input, _inject = self.attn_hyper_connection.mix(hidden, rn=rn)
+        self.self_attn.forward_kv_only(block_input, batch)
+
     @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
     def forward(
         self, hidden: torch.Tensor, batch: Batch, rn: torch.Tensor | None = None
@@ -143,7 +153,12 @@ class Qwen4ExpModel(BaseOP):
 
     def forward(self, input_ids: torch.Tensor, batch: Batch) -> torch.Tensor:
         hidden = embed_input_ids(self.embed_tokens, input_ids, batch)
-        hidden = hidden.repeat(1, self.hc_count)
+        # torch.cat is ~2x faster than .repeat on small decode/verify rows on SM89; repeat wins on wide prefills.
+        hidden = (
+            torch.cat((hidden,) * self.hc_count, dim=-1)
+            if hidden.shape[0] <= 256
+            else hidden.repeat(1, self.hc_count)
+        )
         meta = None
         if self._ple:
             from .ple import build_ple_metadata, commit_ngram_context
@@ -155,12 +170,27 @@ class Qwen4ExpModel(BaseOP):
                 ple.start_prefetch(batch, meta)
         features = batch.features
         wanted = features.wanted_layers if features is not None else ()
+        layers = self.layers.op_list
+        last_idx = len(layers) - 1
+        kv_only_last = (
+            batch.is_prefill
+            and getattr(batch, "kld", None) is None
+            and bool(batch.reqs)
+            and all(type(r).__name__ == "ChunkedReq" for r in batch.reqs)
+            and last_idx not in wanted
+            and (features is None or not getattr(features, "needs_final_hidden", True))
+            and not layers[last_idx]._is_linear
+            and layers[last_idx].ple is None
+            and hasattr(get_global_ctx().attn_backend, "qsa_store_kv_only")
+        )
         # The last block of each layer combines through the layer boundary, fusing the
         # combine with the next consumer's hc_norm -- except before a PLE layer, whose
         # `hidden + ple(hidden)` happens after the boundary and changes what the norm sees.
-        layers = self.layers.op_list
         rn = None
         for i, layer in enumerate(layers):
+            if i == last_idx and kv_only_last:
+                layer.forward_kv_only(hidden, batch, rn=rn)
+                break
             hidden, mlp_out, inject = layer.forward(hidden, batch, rn=rn)
             nxt = layers[i + 1] if i + 1 < len(layers) else None
             if nxt is not None and nxt.ple is not None:
@@ -188,6 +218,12 @@ class Qwen4ExpModel(BaseOP):
             # single writer: the layers only read the context, so a second PLE layer's
             # prefetch sees the un-rolled window
             commit_ngram_context(meta, getattr(batch, "fla_metadata", None))
+        if kv_only_last:
+            return torch.zeros(
+                (hidden.shape[0], self.embed_tokens.embedding_dim),
+                dtype=hidden.dtype,
+                device=hidden.device,
+            )
         if features is not None:
             # a draft reads the residual streams before the final mix
             features.final_hidden(hidden)

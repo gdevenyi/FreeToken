@@ -61,6 +61,8 @@ def _write_tap(
 class DFlashPrefillSink:
     """The tapped layers' outputs of each request's last ``m`` chunk rows, side by side in one feature block; ``spans`` holds each request's (cached_len, device_len, m) when the batch was formed."""
 
+    needs_final_hidden = False
+
     def __init__(
         self,
         taps: tuple[int, ...],
@@ -284,11 +286,53 @@ class DFlashProposer(Proposer):
         self._inject_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._graph_grammar_bufs: tuple[torch.Tensor, torch.Tensor] | None = None
         state = self.draft.state_dict()
-        size = sum(t.nbytes for t in state.values()) / 2**20
+        size_bytes = sum(t.nbytes for t in state.values())
+        from freetoken.layers.base import iter_ops
+
+        for op in iter_ops(self.draft):
+            mp = getattr(op, "_marlin_pack", None)
+            if mp is not None:
+                size_bytes += mp[0].nbytes + mp[1].nbytes
+        size = size_bytes / 2**20
         logger.info_rank0(
             f"speculative decoding: DFlash 2 draft {path} resident ({size:.0f} MiB, {c.num_layers} layers, "
             f"window {c.window}, block {self.block}, top-{c.selector_top_k} selector, features of target layers {list(self.taps)})"
         )
+        self._propose_host_bufs: (
+            tuple[
+                list[torch.Tensor],
+                list[torch.Tensor],
+                list[torch.Tensor],
+                list[torch.Tensor],
+                torch.Tensor,
+            ]
+            | None
+        ) = None
+        self._propose_buf_idx = 0
+        self._slots_buf_idx = 0
+
+    def _ensure_propose_host_bufs(self, cap: int):
+        bufs = self._propose_host_bufs
+        if bufs is not None and bufs[0][0].shape[0] >= cap:
+            return bufs
+        size = max(cap, int(getattr(self.config, "max_running_req", 0)) + 1)
+        pin = self.device.type == "cuda"
+        h_starts = [
+            torch.empty(size, dtype=torch.int64, pin_memory=pin) for _ in range(2)
+        ]
+        h_flags = [
+            torch.empty(size, dtype=torch.bool, pin_memory=pin) for _ in range(2)
+        ]
+        h_temps = [
+            torch.empty(size, dtype=torch.float32, pin_memory=pin) for _ in range(2)
+        ]
+        h_slots = [
+            torch.empty(size, dtype=torch.int64, pin_memory=pin) for _ in range(2)
+        ]
+        d_slots = torch.empty(size, dtype=torch.int64, device=self.device)
+        bufs = (h_starts, h_flags, h_temps, h_slots, d_slots)
+        self._propose_host_bufs = bufs
+        return bufs
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -614,20 +658,20 @@ class DFlashProposer(Proposer):
         )
         total = padded or bs
         pad = total - bs
-        pin = {"pin_memory": True} if self.device.type == "cuda" else {}
-        starts = torch.tensor(
-            [r.cached_len for r in reqs] + [0] * pad, dtype=torch.int64, **pin
-        )
-        flags = torch.tensor(greedy + [True] * pad, dtype=torch.bool, **pin)
-        temps = torch.tensor(
-            [
-                1.0 if g else max(r.sampling_params.temperature, 1e-5)
-                for r, g in zip(reqs, greedy)
-            ]
-            + [1.0] * pad,
-            dtype=torch.float32,
-            **pin,
-        )
+        h_starts_b, h_flags_b, h_temps_b, _, _ = self._ensure_propose_host_bufs(total)
+        buf_i = self._propose_buf_idx
+        self._propose_buf_idx = 1 - buf_i
+        starts = h_starts_b[buf_i][:total]
+        flags = h_flags_b[buf_i][:total]
+        temps = h_temps_b[buf_i][:total]
+        for i, (r, g) in enumerate(zip(reqs, greedy)):
+            starts[i] = r.cached_len
+            flags[i] = g
+            temps[i] = 1.0 if g else max(r.sampling_params.temperature, 1e-5)
+        if pad:
+            starts[bs:total].zero_()
+            flags[bs:total].fill_(True)
+            temps[bs:total].fill_(1.0)
         uniforms = self._draft_uniforms(reqs, greedy, total)
         if padded is None:
             to = lambda t: t.to(self.device, non_blocking=self.device.type == "cuda")
@@ -702,9 +746,15 @@ class DFlashProposer(Proposer):
         rows = batch.active_table_idx.repeat_interleave(block)
         slots = None
         if self.window is not None:
-            slots = make_device_tensor(
-                [gdn_slot(r) for r in batch.padded_reqs], torch.int64, self.device
-            ).repeat_interleave(block)
+            _, _, _, h_slots_b, d_slots = self._ensure_propose_host_bufs(padded)
+            buf_i = self._slots_buf_idx
+            self._slots_buf_idx = 1 - buf_i
+            h_s = h_slots_b[buf_i][:padded]
+            for i, r in enumerate(batch.padded_reqs):
+                h_s[i] = gdn_slot(r)
+            d_s = d_slots[:padded]
+            d_s.copy_(h_s, non_blocking=self.device.type == "cuda")
+            slots = d_s.repeat_interleave(block)
         graph = self._inject_graphs.get(padded)
         if graph is None:
             self._inject(self.aux_buf[:n], batch.positions[:n], rows, slots)
