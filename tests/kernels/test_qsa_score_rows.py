@@ -31,9 +31,13 @@ def _case(lengths, rows_per_req, seed, with_invalid=False):
     if with_invalid:
         block_table[0, 1] = -1
         block_table[-1, 0] = total + 5
-    cache = torch.randn(total, CMP_PAGE, 1, DIM, device=device, dtype=torch.bfloat16, generator=gen)
+    cache = torch.randn(
+        total, CMP_PAGE, 1, DIM, device=device, dtype=torch.bfloat16, generator=gen
+    )
     rows = sum(rows_per_req)
-    q = torch.randn(rows, HEADS, DIM, device=device, dtype=torch.bfloat16, generator=gen)
+    q = torch.randn(
+        rows, HEADS, DIM, device=device, dtype=torch.bfloat16, generator=gen
+    )
     token_to_req = torch.repeat_interleave(
         torch.arange(bs, dtype=torch.int32), torch.tensor(rows_per_req)
     ).to(device)
@@ -44,8 +48,21 @@ def _case(lengths, rows_per_req, seed, with_invalid=False):
         ]
     )
     seq_lens = torch.tensor(lengths, dtype=torch.int32, device=device)
-    qo_indptr = torch.tensor([0] + list(rows_per_req), dtype=torch.int32).cumsum(0).to(torch.int32)
-    return q, cache, block_table, token_to_req, positions, seq_lens, qo_indptr, width * CMP_PAGE
+    qo_indptr = (
+        torch.tensor([0] + list(rows_per_req), dtype=torch.int32)
+        .cumsum(0)
+        .to(torch.int32)
+    )
+    return (
+        q,
+        cache,
+        block_table,
+        token_to_req,
+        positions,
+        seq_lens,
+        qo_indptr,
+        width * CMP_PAGE,
+    )
 
 
 def _run_both(case, start, end, rows_per_tile):
@@ -61,16 +78,29 @@ def _run_both(case, start, end, rows_per_tile):
     n = end - start
     out = []
     for rows_kernel in (False, True):
-        logits = torch.full((n, columns), float("nan"), dtype=torch.float32, device=q.device)
+        logits = torch.full(
+            (n, columns), float("nan"), dtype=torch.float32, device=q.device
+        )
         visible = torch.full((n,), -7, dtype=torch.int32, device=q.device)
         if rows_kernel:
             tiles = qsa_score_tile_map(qo, start, end, rows_per_tile, q.device)
             qsa_mqa_paged_rows(
-                q[sl], cache, table, tiles, t2r[sl], pos[sl], seq, RATIO, logits, visible,
+                q[sl],
+                cache,
+                table,
+                tiles,
+                t2r[sl],
+                pos[sl],
+                seq,
+                RATIO,
+                logits,
+                visible,
                 rows_per_tile=rows_per_tile,
             )
         else:
-            qsa_mqa_paged(q[sl], cache, table, t2r[sl], pos[sl], seq, RATIO, logits, visible)
+            qsa_mqa_paged(
+                q[sl], cache, table, t2r[sl], pos[sl], seq, RATIO, logits, visible
+            )
         blocks = torch.empty((n, TOPK), dtype=torch.int32, device=q.device)
         qsa_block_topk(logits.clone(), visible, blocks)
         out.append((logits, visible, blocks))
@@ -103,7 +133,9 @@ def _assert_same(old, new):
         ([4096], [4096]),
     ],
 )
-def test_rows_kernel_is_bitwise_the_one_row_kernel(lengths, rows_per_req, rows_per_tile):
+def test_rows_kernel_is_bitwise_the_one_row_kernel(
+    lengths, rows_per_req, rows_per_tile
+):
     case = _case(lengths, rows_per_req, seed=sum(lengths) + rows_per_tile)
     rows = sum(rows_per_req)
     old, new = _run_both(case, 0, rows, rows_per_tile)
@@ -113,7 +145,9 @@ def test_rows_kernel_is_bitwise_the_one_row_kernel(lengths, rows_per_req, rows_p
 @requires_cuda
 @pytest.mark.parametrize("start, end", [(100, 612), (0, 512), (517, 818)])
 def test_rows_kernel_on_a_row_slice(start, end):
-    case = _case([30000, 2000, 9000], [600, 101, 117], seed=start + end, with_invalid=True)
+    case = _case(
+        [30000, 2000, 9000], [600, 101, 117], seed=start + end, with_invalid=True
+    )
     old, new = _run_both(case, start, end, 16)
     _assert_same(old, new)
 
@@ -134,3 +168,17 @@ def test_tile_map_never_crosses_a_request():
     firsts, counts = tiles.tolist()
     assert firsts == [0, 2, 18, 34, 37, 38, 54, 70, 86]
     assert counts == [2, 16, 16, 3, 1, 16, 16, 16, 1]
+
+
+@requires_cuda
+@pytest.mark.parametrize("rows_per_tile", [16, 32])
+def test_rows_kernel_fp8_is_bitwise_the_one_row_kernel(rows_per_tile):
+    """Packed FP8 (uint8 e4m3) row-tiled prefill scoring matches one-row scoring bit for bit."""
+    q, cache, table, t2r, pos, seq, qo, columns = _case(
+        [12000, 3500], [180, 95], seed=77 + rows_per_tile, with_invalid=True
+    )
+    q_fp8 = q.to(torch.float8_e4m3fn).view(torch.uint8)
+    cache_fp8 = cache.to(torch.float8_e4m3fn).view(torch.uint8)
+    fp8_case = (q_fp8, cache_fp8, table, t2r, pos, seq, qo, columns)
+    old, new = _run_both(fp8_case, 0, q_fp8.shape[0], rows_per_tile)
+    _assert_same(old, new)
