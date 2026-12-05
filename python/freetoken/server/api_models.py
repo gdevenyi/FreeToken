@@ -314,6 +314,9 @@ class ModelCard(BaseModel):
     # (not []) when the model has no effort knob or the probe could not run.
     supported_reasoning_efforts: list[str] | None = None
     default_reasoning_effort: str | None = None
+    # Client-discovery metadata (OpenRouter / llama.cpp / IDE clients, warp34 8f40789).
+    architecture: dict[str, Any] | None = None
+    meta: dict[str, Any] | None = None
 
 
 class ModelList(BaseModel):

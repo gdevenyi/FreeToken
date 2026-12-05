@@ -148,6 +148,18 @@ async def _build_model_card(state: Any) -> ModelCard:
     model_id = _served_model_name(state)
     ctx = _model_context_length(state)
     efforts, default_effort = await _effort_fields(state)
+    modalities = ["text"]
+    served_mods = getattr(state.config, "served_modalities", ()) or ()
+    for mod in ("image", "audio", "video"):
+        if mod in served_mods and mod not in modalities:
+            modalities.append(mod)
+    if (
+        len(modalities) == 1
+        and getattr(getattr(state.config, "model_config", None), "is_multimodal", False)
+        and getattr(state.config, "mm", None) != "off"
+    ):
+        modalities.append("image")
+    meta = {"n_ctx": ctx} if ctx is not None else None
     return ModelCard(
         id=model_id,
         root=state.config.model_path,
@@ -155,6 +167,8 @@ async def _build_model_card(state: Any) -> ModelCard:
         context_length=ctx,
         supported_reasoning_efforts=efforts,
         default_reasoning_effort=default_effort,
+        architecture={"input_modalities": modalities},
+        meta=meta,
     )
 
 

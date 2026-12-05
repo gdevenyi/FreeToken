@@ -548,6 +548,10 @@ class Scheduler(SchedulerIOMixin):
                     if end_ids:
                         req.grammar_think_end_ids = end_ids
                         req.grammar_waiting_reasoning_end = True
+                if getattr(spec, "ban_tag", None):
+                    ban_ids = self._resolve_think_end_ids(spec.ban_tag)
+                    if len(ban_ids) == 1:
+                        req.grammar_ban_token_id = int(ban_ids[0])
             except GrammarUnavailableError as exc:
                 logger.warning(
                     "Grammar backend unavailable for uid=%d (using prompt fallback): %s",
@@ -578,10 +582,14 @@ class Scheduler(SchedulerIOMixin):
         now = time.perf_counter()
         reply: list[DetokenizeMsg | ErrorReplyMsg] = []
         new_finished_reqs: set[Req] = set()
+        deferred_free: list[Req] = []
+        deferred_cache_prefill: list[Req] = []
         generated = None
         with self.cache_manager.lazy_free_region():
             if batch.phase == "verify":
-                generated = self._drain_verify(batch, output, reply, new_finished_reqs)
+                generated = self._drain_verify(
+                    batch, output, reply, new_finished_reqs, deferred_free
+                )
             else:
                 for i, req in enumerate(batch.reqs):
                     if isinstance(req, ChunkedReq):
@@ -653,22 +661,16 @@ class Scheduler(SchedulerIOMixin):
                     # NOTE: overlap scheduling may make the request freed twice, skip second free
                     if finished and req not in self.finished_reqs:
                         self.decode_manager.remove_req(req)
-                        self._free_req_resources(req)
+                        deferred_free.append(req)
                         new_finished_reqs.add(req)
                     elif batch.is_prefill and req.table_idx != -1:
-                        # for prefill, non-chunk req, cache the prefix.
-                        # Polymorphic: the DSV4 naive manager keeps the request's slots (no-op);
-                        # the generic manager inserts the prefix into its radix/naive cache.
-                        # table_idx == -1 is defense-in-depth: aborts mark in-flight requests
-                        # instead of freeing them (handled above), so a freed request should
-                        # never reach this commit -- but if a future path frees one early, skip
-                        # rather than re-read the freed page-table row (and on hybrid, deref the
-                        # None'd GDN ping-pong slots).
-                        self.cache_manager.cache_req(req, finished=False)
+                        # Defer prefix-cache insertion until after send_result(reply) so the
+                        # client gets the first token before radix-tree / host-tier bookkeeping.
+                        deferred_cache_prefill.append(req)
 
         self.finished_reqs = new_finished_reqs
-        # Stamp each reply with the post-batch KV page occupancy so the frontend (shell
-        # status bar) can show live KV usage without a separate query.
+        # Stamp each reply with the KV page occupancy and dispatch it to the detokenizer
+        # BEFORE radix-tree insertion / resource free (sglang #50051) to cut final-token latency.
         used, total = self._kv_usage_pages()
         mamba_slots = self._mamba_slot_usage()
         swa_tokens = self._swa_token_usage()
@@ -686,6 +688,17 @@ class Scheduler(SchedulerIOMixin):
                 m.swa_used_tokens = swa_used
                 m.swa_total_tokens = swa_total
                 m.gpu_mem_bytes = mem
+        self.send_result(reply)
+        if deferred_free or deferred_cache_prefill:
+            with self.cache_manager.lazy_free_region():
+                for req in deferred_free:
+                    self._free_req_resources(req)
+                for req in deferred_cache_prefill:
+                    if req.table_idx != -1:
+                        self.cache_manager.cache_req(req, finished=False)
+            used, total = self._kv_usage_pages()
+            mamba_slots = self._mamba_slot_usage()
+            swa_tokens = self._swa_token_usage()
         self.status_reporter.report_batch(
             batch,
             running_reqs=len(self.decode_manager.running_reqs),
@@ -697,7 +710,6 @@ class Scheduler(SchedulerIOMixin):
             swa_tokens=swa_tokens,
             generated=generated,
         )
-        self.send_result(reply)
 
     def _drain_verify(
         self,
@@ -705,6 +717,7 @@ class Scheduler(SchedulerIOMixin):
         output,
         reply: list[DetokenizeMsg | ErrorReplyMsg],
         new_finished_reqs: set[Req],
+        deferred_free: list[Req] | None = None,
     ) -> int:
         """Commit each request's accepted tokens, return the slots its rejected rows took, then the target state; returns the tokens committed."""
         k = batch.rows_per_req - 1  # 0 on a step past --speculative-max-batch-size
@@ -777,7 +790,10 @@ class Scheduler(SchedulerIOMixin):
         )
         for req in finished:
             self.decode_manager.remove_req(req)
-            self._free_req_resources(req)
+            if deferred_free is not None:
+                deferred_free.append(req)
+            else:
+                self._free_req_resources(req)
             new_finished_reqs.add(req)
         return sum(counts)
 
@@ -859,6 +875,20 @@ class Scheduler(SchedulerIOMixin):
         )
         return msg, len(committed)
 
+    def _in_open_tool_call(self, generated_text: str) -> bool:
+        """True if ``generated_text`` currently sits inside an unclosed tool-call block so
+        user stop strings do not prematurely truncate structured tool arguments (infernix 28478842)."""
+        for opener, closer in (
+            ("<tool_call>", "</tool_call>"),
+            ("<function=", "</function>"),
+            ("<｜DSML｜function_calls>", "</｜DSML｜function_calls>"),
+            ("<｜DSML｜ calls>", "</｜DSML｜ calls>"),
+            ("<minimax:tool_call>", "</minimax:tool_call>"),
+        ):
+            if generated_text.count(opener) > generated_text.count(closer):
+                return True
+        return False
+
     def _match_stop_str(self, req: Req) -> str | None:
         """First stop string present in this request's generated tail, else None. Decodes
         only a short suffix (bounded by the longest stop string's char length, so a stop of
@@ -870,10 +900,19 @@ class Scheduler(SchedulerIOMixin):
         max_chars = max(len(s) for s in stop_strs)
         tail_start = max(prompt_len, len(req.input_ids) - (max_chars + 1))
         tail = self.tokenizer.decode(req.input_ids[tail_start:].tolist())
+        matched = None
         for s in stop_strs:
             if s in tail:
-                return s
-        return None
+                matched = s
+                break
+        if matched is None:
+            return None
+        # Do not fire stop strings inside an open tool-call block when tool parsing is enabled.
+        if getattr(getattr(self, "config", None), "tool_call_parser", None):
+            gen_text = self.tokenizer.decode(req.input_ids[prompt_len:].tolist())
+            if self._in_open_tool_call(gen_text):
+                return None
+        return matched
 
     def _kv_usage_pages(self) -> tuple[int, int]:
         """(used_pages, total_pages) of the KV page pool.

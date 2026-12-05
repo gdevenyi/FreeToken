@@ -1149,6 +1149,7 @@ class Engine:
             if item.modality in self.config.served_modalities:
                 self.model.encode(item)
         torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
 
     @torch.inference_mode()
     def _run_mm_encoder(self, batch: Batch) -> None:
@@ -1159,16 +1160,20 @@ class Engine:
         planned = {row[1] for row in batch.mm_gather_plan}
         orphans = [item.hash for item in jobs if item.hash not in planned]
         assert not orphans, f"encoder jobs without gather rows: {orphans}"
+        encoded_any = False
         for item in jobs:
             if not cache.has(item.hash):
                 if item.precomputed_embeddings is not None:
                     emb = item.precomputed_embeddings.to(self.device, non_blocking=True)
                 else:
                     emb = self.model.encode(item)
+                    encoded_any = True
                 cache.put(item.hash, emb)
             # cached now; free the ~MiB feature buffer
             item.feature = None
             item.precomputed_embeddings = None
+        if encoded_any and self.device.type == "cuda":
+            torch.cuda.empty_cache()
         parts = []
         for uid, item_hash, lo, hi, _, _ in batch.mm_gather_plan:
             parts.append(cache.get_slice(item_hash, lo, hi, self.device))
@@ -2582,6 +2587,8 @@ class Engine:
             dummy_row.fill_(dummy_slot)
             if self.moe_offload_cache is not None:
                 self.moe_offload_cache.reset()
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
         if len(done) != len(warmup_lens):
             return
         ended.record(self.stream)

@@ -45,6 +45,26 @@ def _align_up(n: int, align: int) -> int:
     return ((n + align - 1) // align) * align
 
 
+def _thp_defrag_allows_madvise(
+    sysfs_path: str = "/sys/kernel/mm/transparent_hugepage/defrag",
+) -> bool:
+    """Return True only when Linux THP defrag fails fast (``[defer]`` or ``[never]``)
+    so ``MADV_HUGEPAGE`` will not stall large host-tier prefaults in synchronous kernel
+    compaction (basalt ba634d8c). ``FREETOKEN_THP_FORCE=1`` overrides."""
+    if os.environ.get("FREETOKEN_THP_FORCE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return True
+    try:
+        text = open(sysfs_path, encoding="utf-8").read()
+    except OSError:
+        return False
+    return "[defer]" in text or "[never]" in text
+
+
 def _coalesce_page_runs(src: list[int], dst: list[int]) -> list[tuple[int, int, int]]:
     """Merge consecutive ``(src[i], dst[i])`` pairs into ``(src_start, dst_start, length)`` runs."""
     if not src:
@@ -101,11 +121,15 @@ class _QSAHostArena:
             cursor += span
         asize = max(_BLK, _align_up(cursor, _BLK))
         self._buf = mmap.mmap(-1, asize)
-        madv_hp = getattr(mmap, "MADV_HUGEPAGE", 14)
-        try:
-            self._buf.madvise(madv_hp)
-        except OSError:
-            pass
+        # Only issue MADV_HUGEPAGE when Linux THP defrag will not stall page faults in
+        # synchronous compaction (basalt ba634d8c): defer/never fail fast to kcompactd;
+        # always/madvise/defer+madvise stall large fills on fragmented RAM.
+        if _thp_defrag_allows_madvise():
+            madv_hp = getattr(mmap, "MADV_HUGEPAGE", 14)
+            try:
+                self._buf.madvise(madv_hp)
+            except OSError:
+                pass
         self.addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
         # Prefault + zero before cudaHostRegister (pin-after-fill avoids double page-fault pass).
         torch.frombuffer(self._buf, dtype=torch.uint8, count=asize).zero_()
