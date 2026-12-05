@@ -345,13 +345,13 @@ def _adjust_spec_config(config, override, windowed_kv: bool) -> None:
 def _validate_kv_format(config, model_config) -> None:
     pool_cls = resolve_pool_class(model_config)
     indexer_kv_dtype = getattr(config, "indexer_kv_dtype", "auto")
-    if indexer_kv_dtype not in ("auto", "bf16", "fp8"):
+    if indexer_kv_dtype not in ("auto", "bfloat16", "fp8"):
         raise ValueError(
-            f"--indexer-kv-dtype must be auto, bf16 or fp8, got {indexer_kv_dtype!r}"
+            f"--indexer-kv-dtype must be auto, bfloat16 or fp8, got {indexer_kv_dtype!r}"
         )
-    if indexer_kv_dtype == "bf16" and config.dtype != torch.bfloat16:
+    if indexer_kv_dtype == "bfloat16" and config.dtype != torch.bfloat16:
         raise ValueError(
-            f"--indexer-kv-dtype bf16 needs --dtype bfloat16, got {config.dtype}"
+            f"--indexer-kv-dtype bfloat16 needs --dtype bfloat16, got {config.dtype}"
         )
     if indexer_kv_dtype != "auto" and pool_cls is not QSAKVCache:
         raise ValueError(
@@ -856,7 +856,11 @@ class Engine:
 
             if host_slots or kv_host_pages:
                 per_slot = linear_state_host_bytes_per_req(
-                    linear_group, config.tp_info.size, self.dtype, config.slot_states
+                    linear_group,
+                    config.tp_info.size,
+                    self.dtype,
+                    config.slot_states,
+                    ssm_dtype=config.ssm_state_dtype,
                 )
                 # every rank decides on the same MemAvailable: the least of the ranks, read after the weights
                 # (the pinned expert banks are out of it) and before any rank pinned its bank
@@ -890,6 +894,7 @@ class Engine:
                     slot_states=config.slot_states,
                     host_slots=host_slots,
                     engine_stream=self.stream,
+                    ssm_dtype=config.ssm_state_dtype,
                 )
             self.ctx.linear_state_pool = self.linear_state_pool
         else:

@@ -5,24 +5,12 @@ import math
 import torch
 
 from freetoken.distributed import get_tp_info
-from freetoken.env import ENV
 from freetoken.models.config import (
     LinearGatedDeltaGroupConfig,
     SlotStateSpec,
     SlotVerify,
 )
 from freetoken.utils import div_even
-
-_SSM_DTYPES = {
-    "float32": torch.float32,
-    "bfloat16": torch.bfloat16,
-    "float16": torch.float16,
-}
-
-
-def ssm_state_dtype() -> torch.dtype:
-    """Recurrent (SSM) state dtype, from FREETOKEN_MAMBA_SSM_DTYPE (default fp32)."""
-    return _SSM_DTYPES.get(str(ENV.MAMBA_SSM_DTYPE).lower(), torch.float32)
 
 
 def _linear_local_dims(
@@ -61,6 +49,7 @@ class LinearStatePool:
         slot_states: tuple[SlotStateSpec, ...] = (),
         host_slots: int = 0,
         engine_stream: torch.cuda.Stream | None = None,
+        ssm_dtype: torch.dtype = torch.float32,
     ) -> None:
         if tp_size is None:
             tp_size = get_tp_info().size
@@ -80,8 +69,6 @@ class LinearStatePool:
             dtype=dtype,
             device=device,
         )
-        # SSM recurrent state. fp32 by default (matches HF mamba_ssm_dtype); the dtype is
-        # overridable via FREETOKEN_MAMBA_SSM_DTYPE (see ssm_state_dtype).
         self.recurrent_states = torch.zeros(
             (
                 n_layers,
@@ -90,7 +77,7 @@ class LinearStatePool:
                 group.key_head_dim,
                 group.value_head_dim,
             ),
-            dtype=ssm_state_dtype(),
+            dtype=ssm_dtype,
             device=device,
         )
         self._local_index = {layer_id: i for i, layer_id in enumerate(group.layer_ids)}
@@ -612,6 +599,7 @@ def linear_state_bytes_per_req(
     tp_size: int,
     dtype: torch.dtype,
     slot_states: tuple[SlotStateSpec, ...] = (),
+    ssm_dtype: torch.dtype = torch.float32,
 ) -> int:
     """Linear-state bytes for one request across all linear layers (TP-local), plus any
     declared slot_states."""
@@ -620,7 +608,7 @@ def linear_state_bytes_per_req(
     conv_elems = local_conv_dim * (group.conv_kernel_dim - 1)
     rec_elems = local_v_heads * group.key_head_dim * group.value_head_dim
     conv_bytes = conv_elems * dtype.itemsize  # conv state in model dtype
-    rec_bytes = rec_elems * ssm_state_dtype().itemsize  # recurrent state (default fp32)
+    rec_bytes = rec_elems * ssm_dtype.itemsize
     total = n_layers * (conv_bytes + rec_bytes)
 
     for spec in slot_states:
@@ -634,6 +622,7 @@ def linear_state_host_bytes_per_req(
     tp_size: int,
     dtype: torch.dtype,
     slot_states: tuple[SlotStateSpec, ...] = (),
+    ssm_dtype: torch.dtype = torch.float32,
 ) -> int:
     """Host-bank bytes for one GDN snapshot slot (uses `WHT128-Q8_0` size when `FREETOKEN_GDN_HOST_Q8=1`)."""
     from freetoken.kernel.triton.gdn_wht_q8 import (
@@ -646,7 +635,7 @@ def linear_state_host_bytes_per_req(
     conv_elems = local_conv_dim * (group.conv_kernel_dim - 1)
     rec_elems = local_v_heads * group.key_head_dim * group.value_head_dim
     conv_bytes = n_layers * conv_elems * dtype.itemsize
-    rec_dtype = ssm_state_dtype()
+    rec_dtype = ssm_dtype
     if gdn_host_q8_enabled() and can_wht128_q8(
         (n_layers, local_v_heads, group.key_head_dim, group.value_head_dim), rec_dtype
     ):
@@ -710,7 +699,11 @@ def state_pool_bytes(config, num_slots: int | None = None) -> int:
         return 0
     slots = num_slots if num_slots is not None else _linear_pool_num_slots(config)
     per_req = linear_state_bytes_per_req(
-        linear_group, config.tp_info.size, config.dtype, slot_states
+        linear_group,
+        config.tp_info.size,
+        config.dtype,
+        slot_states,
+        config.ssm_state_dtype,
     )
     return per_req * slots + verify_scratch_bytes(
         config, getattr(config, "decode_rows_per_req", 1)
