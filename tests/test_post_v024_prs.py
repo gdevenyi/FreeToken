@@ -460,9 +460,9 @@ def test_non_finite_sampling_fields_return_422_json(field, value, with_anthropic
         config=SimpleNamespace(model_path="test"),
     )
     app = FastAPI()
-    register_openai_routes(app, lambda: state, lambda: {})
+    register_openai_routes(app, lambda: state, dict)
     if with_anthropic:
-        register_anthropic_routes(app, lambda: state, lambda: {})
+        register_anthropic_routes(app, lambda: state, dict)
 
     resp = TestClient(app, raise_server_exceptions=False).post(
         "/v1/chat/completions",
@@ -668,3 +668,185 @@ def test_qsa_mqa_paged_rows_strided_grid_matches_default(monkeypatch):
     written = torch.arange(columns, device=dev) < vis_def.unsqueeze(1)
     assert not logits_str[written].isnan().any()
     assert torch.equal(logits_def[written], logits_str[written])
+
+
+# --------------------------------------------------------------------------- #
+# PR #998 (adapted): side-stream CUDA graph overlap & TP=2 single-allreduce
+# --------------------------------------------------------------------------- #
+def test_side_stream_kill_switch(monkeypatch):
+    from freetoken.models.qwen4_exp.moe import side_stream_enabled
+
+    monkeypatch.delenv("FREETOKEN_SIDE_STREAM", raising=False)
+    assert side_stream_enabled() is True
+    monkeypatch.setenv("FREETOKEN_SIDE_STREAM", "0")
+    assert side_stream_enabled() is False
+    monkeypatch.setenv("FREETOKEN_SIDE_STREAM", "1")
+    assert side_stream_enabled() is True
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_side_stream_moe_tp2_single_allreduce_graph_parity(monkeypatch):
+    from freetoken import core
+    from freetoken.layers import LinearRowParallel
+    from freetoken.layers.moe import OffloadMoELayer
+    from freetoken.models.qwen4_exp import moe as moe_mod
+    from freetoken.models.qwen4_exp.moe import (
+        Qwen4ExpMoE,
+        side_stream,
+        warm_side_stream,
+    )
+
+    monkeypatch.delenv("FREETOKEN_SIDE_STREAM", raising=False)
+    dev = torch.device("cuda")
+    warm_side_stream(dev)
+    gen = torch.Generator(device=dev).manual_seed(42)
+
+    t, h, inter = 4, 64, 32
+    w_gu = (torch.randn(2 * inter, h, device=dev, generator=gen) * 0.1).to(
+        torch.bfloat16
+    )
+    w_dn = (torch.randn(h, inter, device=dev, generator=gen) * 0.1).to(torch.bfloat16)
+    w_gate = (torch.randn(1, h, device=dev, generator=gen) * 0.1).to(torch.bfloat16)
+    w_rt = (torch.randn(h, h, device=dev, generator=gen) * 0.1).to(torch.bfloat16)
+
+    class _FakeDown(LinearRowParallel):
+        def __init__(self):
+            self.quant_method = SimpleNamespace(apply=lambda _layer, x: x @ w_dn.t())
+
+    class _FakeOffload(OffloadMoELayer):
+        def __init__(self):
+            pass
+
+        def decode_forward(self, hidden_states, router_logits):
+            out = hidden_states @ w_rt.t() + router_logits.sum(dim=-1, keepdim=True)
+            # Mutate input in place to verify routed_input.clone() protects the side stream.
+            hidden_states.fill_(999.0)
+            return out
+
+    ar_streams: list[int] = []
+
+    class _SpyComm:
+        def all_reduce(self, x):
+            ar_streams.append(torch.cuda.current_stream(dev).cuda_stream)
+            return x * 2.0
+
+    op = object.__new__(Qwen4ExpMoE)
+    op._tp_size = 2
+    op._comm = _SpyComm()
+    op._fp32_router = False
+    op.gate = SimpleNamespace(forward=lambda x: x[:, :4])
+    op.shared_expert_gate = SimpleNamespace(weight=w_gate)
+    op.shared_expert = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(forward=lambda x: x @ w_gu.t()),
+        down_proj=_FakeDown(),
+    )
+    op.experts = _FakeOffload()
+
+    ctx = core.Context(page_size=64)
+    ctx._batch = SimpleNamespace(is_prefill=False)
+    monkeypatch.setattr(core, "_GLOBAL_CTX", ctx)
+    x_in = (torch.randn(t, h, device=dev, generator=gen) * 0.5).to(torch.bfloat16)
+    eager = op.forward_parts(x_in.clone())
+
+    buf_x = x_in.clone()
+    ar_streams.clear()
+    cap_stream = torch.cuda.Stream(device=dev)
+    side = side_stream(dev)
+    with torch.cuda.stream(cap_stream):
+        _ = op.forward_parts(buf_x.clone())
+    cap_stream.synchronize()
+    ar_streams.clear()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=cap_stream):
+        buf_y = op.forward_parts(buf_x)
+    # Exactly one all_reduce, and it ran on the capture (main) stream, never on side.
+    assert ar_streams == [cap_stream.cuda_stream]
+    assert cap_stream.cuda_stream != side.cuda_stream
+
+    buf_x.copy_(x_in)
+    g.replay()
+    torch.cuda.synchronize(dev)
+    assert torch.allclose(buf_y, eager, atol=1e-2, rtol=1e-2)
+    # Input buffer must stay uncorrupted after graph replay (routed mutated its clone only).
+    assert torch.equal(buf_x, x_in)
+    assert moe_mod.side_stream(dev) is side
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_side_stream_qsa_select_attend_graph_parity(monkeypatch):
+    from freetoken import core
+    from freetoken.models.qwen4_exp.attention import Qwen4ExpAttention
+    from freetoken.models.qwen4_exp.moe import side_stream, warm_side_stream
+
+    monkeypatch.delenv("FREETOKEN_SIDE_STREAM", raising=False)
+    dev = torch.device("cuda")
+    warm_side_stream(dev)
+    gen = torch.Generator(device=dev).manual_seed(7)
+
+    t, nq, nkv, hd = 4, 2, 1, 16
+    qkv_out = (nq * 2 + nkv * 2) * hd
+    w_qkv = (torch.randn(qkv_out, 32, device=dev, generator=gen) * 0.1).to(
+        torch.bfloat16
+    )
+    w_o = (torch.randn(32, nq * hd, device=dev, generator=gen) * 0.1).to(torch.bfloat16)
+
+    seen_streams: dict[str, int] = {}
+
+    class _FakeBackend:
+        supports_fused_output_gate = True
+
+        def qsa_select(self, index, layer_id, batch):
+            seen_streams["select"] = torch.cuda.current_stream(dev).cuda_stream
+            return (index * 2.0).to(torch.int32)
+
+        def qsa_attend(self, q, k, v, indices, layer_id, batch, *, output_gate=None):
+            seen_streams["attend"] = torch.cuda.current_stream(dev).cuda_stream
+            assert output_gate is not None
+            return (q + indices.to(q.dtype).unsqueeze(-1)) * torch.sigmoid(output_gate)
+
+        def qsa_forward(self, q, k, v, index, layer_id, batch, *, output_gate=None):
+            idx = self.qsa_select(index, layer_id, batch)
+            return self.qsa_attend(
+                q, k, v, idx, layer_id, batch, output_gate=output_gate
+            )
+
+    attn = object.__new__(Qwen4ExpAttention)
+    attn.layer_id = 3
+    attn._local_num_q = nq
+    attn._local_num_kv = nkv
+    attn.head_dim = hd
+    attn._local_qo_dim = nq * hd
+    attn._local_kv_dim = nkv * hd
+    attn._qkv_split = [nq * hd * 2, nkv * hd, nkv * hd]
+    attn.qkv_proj = SimpleNamespace(forward=lambda x: x @ w_qkv.t())
+    attn.o_proj = SimpleNamespace(forward=lambda x: x @ w_o.t())
+    attn.q_norm = SimpleNamespace(forward_inplace=lambda x: x)
+    attn.k_norm = SimpleNamespace(forward_inplace=lambda x: x)
+    attn.rotary = SimpleNamespace(forward=lambda pos, q, k: (q, k))
+    attn.indexer = SimpleNamespace(forward=lambda x: x[:, :nq])
+
+    batch = SimpleNamespace(get_attn_positions=lambda: torch.arange(t, device=dev))
+    ctx = core.Context(page_size=64)
+    ctx.attn_backend = _FakeBackend()
+    monkeypatch.setattr(core, "_GLOBAL_CTX", ctx)
+    x = (torch.randn(t, 32, device=dev, generator=gen) * 0.5).to(torch.bfloat16)
+    eager = attn.forward(x, batch)
+
+    buf_x = x.clone()
+    cap_stream = torch.cuda.Stream(device=dev)
+    with torch.cuda.stream(cap_stream):
+        _ = attn.forward(buf_x, batch)
+    cap_stream.synchronize()
+    seen_streams.clear()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=cap_stream):
+        buf_y = attn.forward(buf_x, batch)
+    assert seen_streams["select"] == side_stream(dev).cuda_stream
+    assert seen_streams["attend"] == cap_stream.cuda_stream
+
+    buf_x.copy_(x)
+    g.replay()
+    torch.cuda.synchronize(dev)
+    assert torch.allclose(buf_y, eager, atol=1e-2, rtol=1e-2)

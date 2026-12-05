@@ -284,6 +284,10 @@ class GraphRunner:
             return True
 
         _maybe_arm_l2_window(pool)
+        if self.device.type == "cuda":
+            from freetoken.models.qwen4_exp.moe import warm_side_stream
+
+            warm_side_stream(self.device)
         try:
             for bs in pbar:
                 free_memory = get_free_memory(self.device)

@@ -4,7 +4,8 @@ Serves ``AttnType.QSA`` over ``kvcache/qsa_pool.py``: paged GQA K/V for the 12 f
 layers, a compressed index-key slab holding one key per ``index_ratio`` tokens, and a
 per-request pending ring for the group a forward leaves open. The 36 GDN layers never reach
 this backend, and the model has no dense attention layer, so :meth:`forward` is not served --
-the only entry point is :meth:`qsa_forward` (``models/qwen4_exp/attention.py``).
+the only entry point is :meth:`qsa_forward`, or inside a captured graph :meth:`qsa_select`
+(index cache only) followed by :meth:`qsa_attend` (K/V store + sparse attention).
 
 One QSA layer's forward, all ragged over ``[T, ...]`` metadata:
 
@@ -366,12 +367,20 @@ class QSASparseAttnBackend(BaseAttnBackend):
         *,
         output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
+        indices = self.qsa_select(index, layer_id, batch)
+        return self.qsa_attend(
+            q, k, v, indices, layer_id, batch, output_gate=output_gate
+        )
 
+    def qsa_select(self, index, layer_id: int, batch: Batch) -> torch.Tensor:
+        """Update the index cache with this forward's keys and return each row's selected token indices.
+
+        Reads and writes the index cache, the per-forward plan and (mrope) the stored rope positions,
+        never the K/V pool, so it may run on a side stream beside the q/k/v projection.
+        """
         md = batch.attn_metadata
         assert isinstance(md, QSASparseMetadata)
         slot = self._idx_slot[layer_id]
-        self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
         if md.block_table is None:
             self._snapshot_decode(md, batch)
         if slot == 0 or md.cmp_rows is None:
@@ -381,7 +390,25 @@ class QSASparseAttnBackend(BaseAttnBackend):
             self._plan_index_writes(md, batch)
 
         self._update_index_cache(index, md, slot)
-        indices = self._select(index, md, slot)
+        return self._select(index, md, slot)
+
+    def qsa_attend(
+        self,
+        q: torch.Tensor,  # [T, HQ, D]
+        k: torch.Tensor,  # [T, KVH * D]
+        v: torch.Tensor,  # [T, KVH * D]
+        indices: torch.Tensor,
+        layer_id: int,
+        batch: Batch,
+        *,
+        output_gate: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Store this forward's K/V and attend each row over its selected tokens."""
+        from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
+
+        md = batch.attn_metadata
+        assert isinstance(md, QSASparseMetadata)
+        self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
         k_cache = self.kvcache.k_cache(layer_id)
         v_cache = self.kvcache.v_cache(layer_id)
         if self._fi_attend is not None and output_gate is not None:

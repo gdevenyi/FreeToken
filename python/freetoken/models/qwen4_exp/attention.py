@@ -35,6 +35,7 @@ from freetoken.models.config import fp8_dense_scale
 from freetoken.utils import div_even, nvtx_annotate
 
 from .config import use_fp8_dense, use_int8_dense
+from .moe import side_stream, side_stream_enabled
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
@@ -86,6 +87,24 @@ class QSAAttentionBackend(Protocol):
         layer_id: int,
         batch: Batch,
     ) -> torch.Tensor: ...
+
+    def qsa_select(
+        self, index: QSAIndexerInputs, layer_id: int, batch: Batch
+    ) -> torch.Tensor:
+        """The token indices ``qsa_forward`` attends over; reads and writes the index cache only."""
+        ...
+
+    def qsa_attend(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        indices: torch.Tensor,
+        layer_id: int,
+        batch: Batch,
+    ) -> torch.Tensor:
+        """``qsa_forward`` over indices from ``qsa_select``."""
+        ...
 
 
 class Qwen4ExpIndexer(BaseOP):
@@ -210,8 +229,9 @@ class Qwen4ExpAttention(BaseOP):
         )
         self.indexer = Qwen4ExpIndexer(config, layer_id, prefix=f"{prefix}.indexer")
 
-    @nvtx_annotate("QSA")
-    def forward(self, x: torch.Tensor, batch: Batch) -> torch.Tensor:
+    def _qkv(
+        self, x: torch.Tensor, batch: Batch
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         qg, k, v = self.qkv_proj.forward(x).split(self._qkv_split, dim=-1)
         qg = qg.view(-1, self._local_num_q, self.head_dim * 2)
         q = qg[..., : self.head_dim].contiguous()
@@ -224,30 +244,74 @@ class Qwen4ExpAttention(BaseOP):
             q.view(-1, self._local_qo_dim),
             k.view(-1, self._local_kv_dim),
         )
-        index = self.indexer.forward(x)
+        return q, k, v, qg
+
+    @nvtx_annotate("QSA")
+    def forward(self, x: torch.Tensor, batch: Batch) -> torch.Tensor:
         backend = get_global_ctx().attn_backend
-        if getattr(backend, "supports_fused_output_gate", False):
-            gate = qg[..., self.head_dim :].contiguous()
-            gated = backend.qsa_forward(
-                q.view(-1, self._local_num_q, self.head_dim),
-                k,
-                v,
-                index,
-                self.layer_id,
-                batch,
-                output_gate=gate,
-            ).reshape(-1, self._local_qo_dim)
+        fused_gate = getattr(backend, "supports_fused_output_gate", False)
+        if (
+            x.is_cuda
+            and side_stream_enabled()
+            and torch.cuda.is_current_stream_capturing()
+            and hasattr(backend, "qsa_select")
+        ):
+            # the indexer reads only x and the index cache, so it runs beside the q/k/v projection
+            main, side = torch.cuda.current_stream(), side_stream(x.device)
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                indices = backend.qsa_select(
+                    self.indexer.forward(x), self.layer_id, batch
+                )
+            q, k, v, qg = self._qkv(x, batch)
+            main.wait_stream(side)
+            if fused_gate:
+                gate = qg[..., self.head_dim :].contiguous()
+                gated = backend.qsa_attend(
+                    q.view(-1, self._local_num_q, self.head_dim),
+                    k,
+                    v,
+                    indices,
+                    self.layer_id,
+                    batch,
+                    output_gate=gate,
+                ).reshape(-1, self._local_qo_dim)
+            else:
+                gate = qg[..., self.head_dim :].reshape(-1, self._local_qo_dim)
+                o = backend.qsa_attend(
+                    q.view(-1, self._local_num_q, self.head_dim),
+                    k,
+                    v,
+                    indices,
+                    self.layer_id,
+                    batch,
+                )
+                gated = o.reshape(-1, self._local_qo_dim) * torch.sigmoid(gate)
         else:
-            gate = qg[..., self.head_dim :].reshape(-1, self._local_qo_dim)
-            o = backend.qsa_forward(
-                q.view(-1, self._local_num_q, self.head_dim),
-                k,
-                v,
-                index,
-                self.layer_id,
-                batch,
-            )
-            gated = o.reshape(-1, self._local_qo_dim) * torch.sigmoid(gate)
+            q, k, v, qg = self._qkv(x, batch)
+            index = self.indexer.forward(x)
+            if fused_gate:
+                gate = qg[..., self.head_dim :].contiguous()
+                gated = backend.qsa_forward(
+                    q.view(-1, self._local_num_q, self.head_dim),
+                    k,
+                    v,
+                    index,
+                    self.layer_id,
+                    batch,
+                    output_gate=gate,
+                ).reshape(-1, self._local_qo_dim)
+            else:
+                gate = qg[..., self.head_dim :].reshape(-1, self._local_qo_dim)
+                o = backend.qsa_forward(
+                    q.view(-1, self._local_num_q, self.head_dim),
+                    k,
+                    v,
+                    index,
+                    self.layer_id,
+                    batch,
+                )
+                gated = o.reshape(-1, self._local_qo_dim) * torch.sigmoid(gate)
         return self.o_proj.forward(gated)
 
     @nvtx_annotate("QSA_KV_ONLY")
