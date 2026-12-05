@@ -337,9 +337,9 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
                 max_graph_rows=engine_config.max_running_req * rows
                 if rows > 1
                 else max(256, engine_config.cuda_graph_max_bs or 0),
-                # an eager decode or verify step stages max_running_req * rows tokens, which can exceed a prefill chunk
+                # an eager decode or verify step stages max_running_req * rows tokens, which can exceed a prefill forward
                 max_eager_tokens=max(
-                    engine_config.max_extend_tokens,
+                    engine_config.max_forward_len,
                     engine_config.max_running_req * rows,
                 ),
             )

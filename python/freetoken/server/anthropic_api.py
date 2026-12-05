@@ -58,6 +58,7 @@ from .generation import (
     render_messages,
     resolve_sampling,
     submit_generation,
+    timings_block,
     with_keepalive,
 )
 from .openai_api import (
@@ -107,6 +108,10 @@ def register_anthropic_routes(
     get_state: Callable[[], Any],
     get_model_sampling: Callable[[], dict[str, Any]],
 ) -> None:
+    validation_handler = app.exception_handlers.get(
+        RequestValidationError, request_validation_exception_handler
+    )
+
     @app.post("/v1/messages")
     async def v1_messages(req: AnthropicMessagesRequest, request: Request):
         log_request("/v1/messages", req, request)
@@ -136,7 +141,7 @@ def register_anthropic_routes(
             return _anthropic_error_response(
                 400, "invalid_request_error", _validation_error_message(exc)
             )
-        return await request_validation_exception_handler(request, exc)
+        return await validation_handler(request, exc)
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_error(request: Request, exc: StarletteHTTPException):
@@ -216,6 +221,7 @@ async def handle_anthropic_messages(
             req.model,
             uid,
             cache_report=cache_report,
+            state=state,
         )
         if request is not None:
             events = state.stream_with_cancellation(events, request, uid)
@@ -242,7 +248,10 @@ async def handle_anthropic_messages(
     response = anthropic_full_response(
         result, req.model, uid, cache_report=cache_report
     )
-    return JSONResponse(content=_dump_anthropic_message(response))
+    payload = _dump_anthropic_message(response)
+    if (timings := timings_block(state, result.timings)) is not None:
+        payload["timings"] = timings
+    return JSONResponse(content=payload)
 
 
 async def handle_anthropic_count_tokens(req: AnthropicCountTokensRequest, state: Any):
@@ -939,7 +948,11 @@ def _anthropic_usage(
 
 
 async def anthropic_event_stream(
-    events: AsyncIterator[Any], model: str, uid: int, cache_report: bool = False
+    events: AsyncIterator[Any],
+    model: str,
+    uid: int,
+    cache_report: bool = False,
+    state: Any = None,
 ) -> AsyncIterator[str]:
     """Format the protocol-neutral GenEvent stream into Anthropic SSE events.
 
@@ -1166,6 +1179,7 @@ async def anthropic_event_stream(
                             ev.cached_tokens,
                             cache_report,
                         ),
+                        timings=timings_block(state, ev.timings),
                     )
                 )
                 yield _event(AnthropicStreamEvent(type="message_stop"))

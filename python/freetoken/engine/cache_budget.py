@@ -102,7 +102,7 @@ def plan_cache_budget(
         + max(kv_reserve_pages, 2) * cache_per_page
         > budget_bytes
     ):
-        overlap, lo = False, num_experts
+        overlap, lo = False, max(num_experts, min(min_slots, hi))
     # MoE-priority: reserve KV first, then experts greedily take the remaining budget.
     raw = (budget_bytes - kv_reserve_bytes) // per_expert_bytes
     moe_cache_size = max(lo, min(raw, hi))

@@ -62,6 +62,8 @@ class PrefillAdder:
     reserved_swa: int = 0
     # slots a decode step may hold past a request's own length; reserved with it
     token_headroom: int = 0
+    # a rest of at most this many tokens past the budget goes into a request's last chunk instead of a chunk of its own
+    tail_tokens: int = 0
     # a logprob read (max_tokens=1 + logprobs) neither resumes from nor feeds the prefix cache
     isolate_logprob_reads: bool = False
     # P3: cap total host-KV tokens restored in one pass while decodes are active (0 = unlimited)
@@ -216,6 +218,10 @@ class PrefillAdder:
     ) -> Req | None:
         remain_len = pending_req.input_len - cached_len
         chunk_size = min(self.token_budget, remain_len)
+        if 0 < remain_len - chunk_size <= self.tail_tokens:
+            # a forward of its own for the rest costs about a whole eager pass; the budget left is <= 0 after this, so
+            # the pass holds at most tail_tokens past it (SchedulerConfig.max_forward_len counts them)
+            chunk_size = remain_len
         if self.cache_manager.swa_paged:
             # Cap this chunk by the swa the pool can back this pass. swa is allocated per token in
             # allocate_paged, and token_budget (max_extend_tokens, default 8192) won't chunk a
@@ -434,6 +440,8 @@ class PrefillManager:
     encoder_cache: EncoderCache | None = None
     keep_images_whole: bool = False
     token_headroom: int = 0
+    # PrefillAdder.tail_tokens, set by the scheduler
+    tail_tokens: int = 0
     # a logprob read prefills in a pass of its own (see PrefillAdder for the cache side)
     isolate_logprob_reads: bool = False
     kv_host_restore_tokens: int = 131072
@@ -506,6 +514,7 @@ class PrefillManager:
             encoder_cache=self.encoder_cache,
             keep_images_whole=self.keep_images_whole,
             token_headroom=self.token_headroom,
+            tail_tokens=self.tail_tokens,
             isolate_logprob_reads=self.isolate_logprob_reads,
             restore_token_budget=restore_budget,
         )

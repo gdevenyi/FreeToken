@@ -1,0 +1,475 @@
+"""Regression tests for post-v0.2.4 upstream PRs (#922, #926, #986, #940, #966, #881, #862)
+and deploy-next adaptations (cache_budget min_slots floor, send_new_request BaseException cleanup)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from freetoken.core import SamplingParams
+from freetoken.engine.cache_budget import plan_cache_budget
+from freetoken.engine.config import prefill_tail
+from freetoken.message import TokenizeMsg, UserReply
+from freetoken.scheduler.config import SchedulerConfig
+from freetoken.scheduler.scheduler import _prefill_tail_tokens
+from freetoken.server import anthropic_api as A
+from freetoken.server import request_ring
+from freetoken.server.anthropic_api import register_anthropic_routes
+from freetoken.server.function_call_parser import FunctionCallParser
+from freetoken.server.generation import (
+    ContentDelta,
+    GenDone,
+    GenSpec,
+    generate_events,
+    generate_full,
+    send_new_request,
+)
+from freetoken.server.openai_api import register_openai_routes
+from freetoken.tokenizer.pieces import _PIECE_PATTERNS, encode_pieces, piece_encoder
+from freetoken.tokenizer.tokenize import TokenizeManager, resolve_thinking_mode
+
+
+# --------------------------------------------------------------------------- #
+# Local fix from #905 review: min_slots preserved when overlap drops
+# --------------------------------------------------------------------------- #
+def test_cache_budget_preserves_min_slots_when_overlap_drops():
+    moe_slots, num_pages, overlap = plan_cache_budget(
+        budget_bytes=12 * 1024,
+        per_expert_bytes=1024,
+        total_experts=32,
+        num_experts=8,
+        cache_per_page=1024,
+        page_size=16,
+        kv_reserve_pages=2,
+        prefill_overlap=True,
+        min_slots=10,
+    )
+    assert overlap is False
+    assert moe_slots == 10
+    assert num_pages == 2
+
+
+# --------------------------------------------------------------------------- #
+# PR #922: prefill tail absorption & max_forward_len
+# --------------------------------------------------------------------------- #
+def test_prefill_tail_and_max_forward_len():
+    assert [prefill_tail(n) for n in (64, 4096, 8192, 32768)] == [0, 32, 63, 63]
+    cfg = object.__new__(SchedulerConfig)
+    for chunk in (64, 4096, 8192):
+        object.__setattr__(cfg, "max_extend_tokens", chunk)
+        assert cfg.prefill_tail_tokens == prefill_tail(chunk)
+        assert cfg.max_forward_len == chunk + prefill_tail(chunk)
+
+    assert (
+        _prefill_tail_tokens(
+            SimpleNamespace(prefill_tail_tokens=63),
+            SimpleNamespace(prefill_chunk_budget=None, swa_paged=False),
+        )
+        == 63
+    )
+    assert (
+        _prefill_tail_tokens(
+            SimpleNamespace(prefill_tail_tokens=63),
+            SimpleNamespace(prefill_chunk_budget=4096, swa_paged=False),
+        )
+        == 0
+    )
+    assert (
+        _prefill_tail_tokens(
+            SimpleNamespace(prefill_tail_tokens=63),
+            SimpleNamespace(prefill_chunk_budget=None, swa_paged=True),
+        )
+        == 0
+    )
+
+
+def test_gdn_prefill_workspace_uses_max_forward_len():
+    from freetoken.kvcache.linear_state_pool import gdn_prefill_workspace_bytes
+    from freetoken.models.config import LinearGatedDeltaGroupConfig
+
+    group = LinearGatedDeltaGroupConfig(
+        layer_ids=(0,),
+        num_key_heads=4,
+        num_value_heads=8,
+        key_head_dim=128,
+        value_head_dim=128,
+        conv_kernel_dim=4,
+    )
+    mc = SimpleNamespace(linear_attention_group=lambda: group)
+    cfg_plain = SimpleNamespace(
+        model_config=mc,
+        max_extend_tokens=8192,
+        max_forward_len=8192,
+        max_seq_len=32768,
+        tp_info=SimpleNamespace(size=1),
+        dtype=torch.bfloat16,
+    )
+    cfg_tail = SimpleNamespace(
+        model_config=mc,
+        max_extend_tokens=8192,
+        max_forward_len=8255,
+        max_seq_len=32768,
+        tp_info=SimpleNamespace(size=1),
+        dtype=torch.bfloat16,
+    )
+    assert gdn_prefill_workspace_bytes(cfg_tail) > gdn_prefill_workspace_bytes(
+        cfg_plain
+    )
+
+
+# --------------------------------------------------------------------------- #
+# PR #926: parallel long-prompt tokenization in pieces
+# --------------------------------------------------------------------------- #
+def _build_qwen_split_tokenizer():
+    from tokenizers import (
+        Regex,
+        Tokenizer,
+        models,
+        normalizers,
+        pre_tokenizers,
+        trainers,
+    )
+    from transformers import PreTrainedTokenizerFast
+
+    pattern = max(_PIECE_PATTERNS, key=len)  # Qwen3.6 / Qwen3.8 pattern
+    tok = Tokenizer(models.BPE())
+    tok.normalizer = normalizers.NFC()
+    tok.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(pattern), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    corpus = [
+        "one line\nTwo lines\nthree 'quoted' lines\n  indented\n123 numbers",
+        "the quick brown fox jumps over the lazy dog's back\n",
+    ] * 8
+    trainer = trainers.BpeTrainer(
+        vocab_size=500,
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+        show_progress=False,
+    )
+    tok.train_from_iterator(corpus, trainer)
+    tok.add_special_tokens(["<|im_start|>", "<|im_end|>"])
+    fast = PreTrainedTokenizerFast(tokenizer_object=tok)
+    fast.chat_template = (
+        "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}"
+        "<|im_start|>assistant\n"
+    )
+    return fast
+
+
+def test_pieces_parallel_encode_exact_and_honors_add_special(monkeypatch):
+
+    tokenizer = _build_qwen_split_tokenizer()
+    backend = piece_encoder(tokenizer)
+    assert backend is not None
+
+    long_body = "\n".join(
+        f"Line {i}: the quick brown fox jumps over the lazy dog's back."
+        for i in range(120)
+    )
+    prompt = f"<|im_start|>user\n{long_body}<|im_end|>\n<|im_start|>assistant\n"
+    ids = encode_pieces(backend, prompt)
+    assert ids is not None and ids.dtype == torch.int32
+    assert ids.tolist() == tokenizer.encode(prompt, add_special_tokens=False)
+
+    manager = TokenizeManager(tokenizer)
+    batches: list[int] = []
+    orig_encode_batch = manager._pieces.encode_batch
+    monkeypatch.setattr(
+        manager,
+        "_pieces",
+        type(
+            "Spy",
+            (),
+            {
+                "encode_batch": lambda self, texts, **kw: (
+                    batches.append(len(texts)) or orig_encode_batch(texts, **kw)
+                )
+            },
+        )(),
+    )
+    # Templated chat prompt (add_special=False) uses parallel pieces
+    (out_chat,) = manager.tokenize(
+        [
+            TokenizeMsg(
+                uid=1,
+                text=[{"role": "user", "content": long_body}],
+                sampling_params=SamplingParams(),
+            )
+        ]
+    )
+    assert batches and batches[0] > 1
+    assert out_chat.input_ids.tolist() == tokenizer.encode(
+        prompt, add_special_tokens=False
+    )
+
+    # Raw string with explicit add_special_tokens=False also uses parallel pieces
+    batches.clear()
+    (out_raw_nospec,) = manager.tokenize(
+        [
+            TokenizeMsg(
+                uid=2,
+                text=long_body,
+                sampling_params=SamplingParams(),
+                add_special_tokens=False,
+            )
+        ]
+    )
+    assert batches and batches[0] > 1
+    assert out_raw_nospec.input_ids.tolist() == tokenizer.encode(
+        long_body, add_special_tokens=False
+    )
+
+    # Raw string with add_special_tokens=True stays on whole-text encode
+    batches.clear()
+    (out_raw_spec,) = manager.tokenize(
+        [
+            TokenizeMsg(
+                uid=3,
+                text=long_body,
+                sampling_params=SamplingParams(),
+                add_special_tokens=True,
+            )
+        ]
+    )
+    assert not batches
+    assert out_raw_spec.input_ids.tolist() == tokenizer.encode(
+        long_body, add_special_tokens=True
+    )
+
+
+# --------------------------------------------------------------------------- #
+# PR #986: thinking_mode dialect translation + broken template guard
+# --------------------------------------------------------------------------- #
+class _ValidatingThinkingTokenizer:
+    def __init__(self, *, always_fail: bool = False) -> None:
+        self.chat_template = "declares thinking_mode"
+        self._always_fail = always_fail
+
+    def apply_chat_template(self, messages, **kwargs):
+        if self._always_fail:
+            raise ValueError("unrelated template error")
+        mode = kwargs.get("thinking_mode")
+        if mode is None:
+            mode = "thinking" if kwargs.get("enable_thinking") else "chat"
+        if mode not in ("chat", "thinking"):
+            raise ValueError(f"Invalid thinking_mode `{mode}`")
+        return f"mode={mode}"
+
+
+def test_thinking_mode_dialect_translation_and_broken_template_guard():
+    assert resolve_thinking_mode({"thinking_mode": "enabled"}, None) == "thinking"
+    assert resolve_thinking_mode({"thinking_mode": "disabled"}, None) == "chat"
+
+    mgr = TokenizeManager(_ValidatingThinkingTokenizer())
+    msg_on = TokenizeMsg(
+        uid=1,
+        text=[{"role": "user", "content": "hi"}],
+        sampling_params=SamplingParams(),
+        chat_template_kwargs={"enable_thinking": True, "thinking_mode": "enabled"},
+    )
+    msg_off = TokenizeMsg(
+        uid=2,
+        text=[{"role": "user", "content": "hi"}],
+        sampling_params=SamplingParams(),
+        chat_template_kwargs={"enable_thinking": False, "thinking_mode": "disabled"},
+    )
+    assert mgr.render_prompt(msg_on) == "mode=thinking"
+    assert mgr.render_prompt(msg_off) == "mode=chat"
+    assert mgr._template_rejects_thinking_dialect() is True
+
+    broken = TokenizeManager(_ValidatingThinkingTokenizer(always_fail=True))
+    assert broken._template_rejects_thinking_dialect() is False
+
+
+# --------------------------------------------------------------------------- #
+# PR #940 & #918 guard: cached_tokens in request_ring + BaseException cleanup
+# --------------------------------------------------------------------------- #
+class _FakeGenState:
+    def __init__(self, replies):
+        self._replies = list(replies)
+        self.config = SimpleNamespace(
+            reasoning_parser=None,
+            tool_call_parser="qwen3_coder",
+            enable_timings_report=False,
+        )
+
+    async def wait_for_ack(self, uid):
+        for r in self._replies:
+            yield r
+
+
+def test_request_ring_records_cached_tokens_stream_and_nonstream():
+    request_ring.reset()
+    spec = GenSpec(
+        messages=[{"role": "user", "content": "hi"}], sampling_params=SamplingParams()
+    )
+    replies = [
+        UserReply(
+            uid=1,
+            incremental_output="ok",
+            finished=True,
+            prompt_tokens_delta=100,
+            completion_tokens_delta=5,
+            cached_tokens=80,
+            finish_reason="stop",
+        )
+    ]
+    asyncio.run(
+        generate_full(1, spec, _FakeGenState(replies), source="/v1/chat/completions")
+    )
+    rows, _ = request_ring.ring.since(0, 10)
+    assert rows[-1]["cached_tokens"] == 80
+
+    async def _drain():
+        async for _ in generate_events(
+            2, spec, _FakeGenState(replies), source="/v1/messages"
+        ):
+            pass
+
+    asyncio.run(_drain())
+    rows, _ = request_ring.ring.since(0, 10)
+    assert rows[-1]["cached_tokens"] == 80
+
+
+def test_send_new_request_cleans_up_on_base_exception():
+    forgotten: list[int] = []
+
+    class _BoomState:
+        async def send_one(self, msg):
+            raise asyncio.CancelledError()
+
+        def forget_unsent_user(self, uid):
+            forgotten.append(uid)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            send_new_request(
+                _BoomState(),
+                77,
+                TokenizeMsg(uid=77, text="hi", sampling_params=SamplingParams()),
+            )
+        )
+    assert forgotten == [77]
+
+
+# --------------------------------------------------------------------------- #
+# PR #966: Anthropic timings block (stream + non-stream preserving nullable stop)
+# --------------------------------------------------------------------------- #
+def test_anthropic_timings_stream_and_nonstream():
+    raw_timings = {
+        "queue_ms": 1.0,
+        "cache_n": 2,
+        "prompt_n": 5,
+        "prompt_ms": 100.0,
+        "predicted_n": 3,
+        "predicted_ms": 150.0,
+        "draft_n": 0,
+        "draft_n_accepted": 0,
+    }
+    state = SimpleNamespace(config=SimpleNamespace(enable_timings_report=True))
+
+    async def _aiter(items):
+        for it in items:
+            yield it
+
+    async def _collect():
+        frames = []
+        async for frame in A.anthropic_event_stream(
+            _aiter([ContentDelta("hi"), GenDone("stop", 4, 2, timings=raw_timings)]),
+            "claude-x",
+            1,
+            state=state,
+        ):
+            etype = data = None
+            for line in frame.split("\n"):
+                if line.startswith("event: "):
+                    etype = line[7:]
+                elif line.startswith("data: "):
+                    data = json.loads(line[6:])
+            frames.append((etype, data))
+        return frames
+
+    collected = asyncio.run(_collect())
+    md = next(d for et, d in collected if et == "message_delta")
+    assert md["timings"]["predicted_n"] == 3
+    assert md["delta"]["stop_sequence"] is None
+
+
+# --------------------------------------------------------------------------- #
+# PR #881: literal "null" / "NULL" preserved on explicit string tool params
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "parser_name, template",
+    [
+        (
+            "qwen3_coder",
+            "<tool_call><function=get_weather><parameter=city>{value}</parameter></function></tool_call>",
+        ),
+        (
+            "glm47",
+            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>{value}</arg_value></tool_call>",
+        ),
+        (
+            "minimax",
+            '<minimax:tool_call><invoke name="get_weather"><parameter name="city">{value}</parameter></invoke></minimax:tool_call>',
+        ),
+    ],
+)
+def test_tool_param_string_null_and_nullable_string(parser_name, template):
+    def _parse(schema, value):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {"city": schema}},
+                },
+            }
+        ]
+        res = FunctionCallParser(tools, tool_call_parser=parser_name).parse_non_stream(
+            template.format(value=value)
+        )
+        return json.loads("".join(c.parameters for c in res.calls))["city"]
+
+    assert _parse({"type": "string"}, "null") == "null"
+    assert _parse({"type": "string"}, "NULL") == "NULL"
+    assert _parse({"type": ["string", "null"]}, "null") is None
+    assert _parse({"type": ["string", "null"]}, "NULL") == "NULL"
+    assert _parse({}, "null") is None
+
+
+# --------------------------------------------------------------------------- #
+# PR #862: non-finite floats return HTTP 422 JSON (never HTTP 500)
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "field", ["temperature", "top_p", "presence_penalty", "frequency_penalty"]
+)
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1e9999"])
+@pytest.mark.parametrize("with_anthropic", [False, True])
+def test_non_finite_sampling_fields_return_422_json(field, value, with_anthropic):
+    state = SimpleNamespace(
+        maintenance_state="serving",
+        config=SimpleNamespace(model_path="test"),
+    )
+    app = FastAPI()
+    register_openai_routes(app, lambda: state, lambda: {})
+    if with_anthropic:
+        register_anthropic_routes(app, lambda: state, lambda: {})
+
+    resp = TestClient(app, raise_server_exceptions=False).post(
+        "/v1/chat/completions",
+        content=f'{{"model": "m", "messages": [{{"role": "user", "content": "hi"}}], "{field}": {value}}}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 422
+    err = resp.json()["detail"][0]
+    assert err["loc"] == ["body", field]
+    assert err["type"] == "finite_number"

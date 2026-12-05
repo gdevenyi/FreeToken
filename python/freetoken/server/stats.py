@@ -57,6 +57,7 @@ class StatsTracker:
 
     def on_unsent(self, uid: int) -> None:
         self._inflight.discard(uid)
+        self._aborting.discard(uid)
 
     def observe(self, reply: Any, now: float | None = None) -> None:
         t = time.monotonic() if now is None else now
@@ -66,7 +67,9 @@ class StatsTracker:
         if getattr(reply, "prompt_tokens_delta", 0) > 0:
             self._prefill.append((t, reply.prompt_tokens_delta))
             self.prompt_tokens_total += reply.prompt_tokens_delta
-        if getattr(reply, "kv_total_pages", 0) > 0:  # ignore 0/0 (prompt reply, owned-KV)
+        if (
+            getattr(reply, "kv_total_pages", 0) > 0
+        ):  # ignore 0/0 (prompt reply, owned-KV)
             self.kv_used_pages = reply.kv_used_pages
             self.kv_total_pages = reply.kv_total_pages
         if getattr(reply, "mamba_total_slots", 0) > 0:  # hybrid (GDN) only
@@ -141,19 +144,28 @@ def build_stats(state: Any, p95_ms: int, ttft_mean_ms: int) -> dict:
     uptime_s = max(0, int(time.monotonic() - ready_at)) if ready_at is not None else 0
     pools = getattr(state, "cache_pools", None) or {}
     kv = (
-        {"used_pages": tr.kv_used_pages, "total_pages": tr.kv_total_pages,
-         "page_size": pools.get("page_size") or getattr(config, "page_size", 1)}
-        if tr.kv_total_pages > 0 else None
+        {
+            "used_pages": tr.kv_used_pages,
+            "total_pages": tr.kv_total_pages,
+            "page_size": pools.get("page_size") or getattr(config, "page_size", 1),
+        }
+        if tr.kv_total_pages > 0
+        else None
     )
     mamba = (
         {"used_slots": tr.mamba_used_slots, "total_slots": tr.mamba_total_slots}
-        if tr.mamba_total_slots > 0 else None
+        if tr.mamba_total_slots > 0
+        else None
     )
     sps = _swa_page_size(config)
     swa = (
-        {"used_pages": tr.swa_used_tokens // sps, "total_pages": tr.swa_total_tokens // sps,
-         "page_size": sps}
-        if tr.swa_total_tokens > 0 else None
+        {
+            "used_pages": tr.swa_used_tokens // sps,
+            "total_pages": tr.swa_total_tokens // sps,
+            "page_size": sps,
+        }
+        if tr.swa_total_tokens > 0
+        else None
     )
     return {
         "instance_id": getattr(state, "instance_id", None),
@@ -194,26 +206,83 @@ def prometheus_text(doc: dict) -> str:
     model_id = str(model.get("id") or model.get("name") or "").replace('"', "'")
     lines.append("# HELP freetoken_info Server identity.")
     lines.append("# TYPE freetoken_info gauge")
-    lines.append(f'freetoken_info{{instance_id="{doc.get("instance_id")}",model="{model_id}"}} 1')
-    gauge("freetoken_uptime_seconds", doc.get("uptime_s"), "Seconds since the server became ready.")
+    lines.append(
+        f'freetoken_info{{instance_id="{doc.get("instance_id")}",model="{model_id}"}} 1'
+    )
+    gauge(
+        "freetoken_uptime_seconds",
+        doc.get("uptime_s"),
+        "Seconds since the server became ready.",
+    )
     req = doc.get("requests") or {}
     gauge("freetoken_requests_active", req.get("active"), "Requests in flight.")
-    gauge("freetoken_requests_completed_total", req.get("completed"), "Requests completed.", "counter")
-    gauge("freetoken_request_latency_p95_milliseconds", req.get("p95_ms"), "p95 request latency over the recent window.")
-    gauge("freetoken_ttft_mean_milliseconds", req.get("ttft_mean_ms"), "Mean time to first token over the recent window.")
-    gauge("freetoken_prompt_tokens_total", req.get("prompt_tokens_total"), "Prompt tokens processed.", "counter")
-    gauge("freetoken_completion_tokens_total", req.get("completion_tokens_total"), "Tokens generated.", "counter")
+    gauge(
+        "freetoken_requests_completed_total",
+        req.get("completed"),
+        "Requests completed.",
+        "counter",
+    )
+    gauge(
+        "freetoken_request_latency_p95_milliseconds",
+        req.get("p95_ms"),
+        "p95 request latency over the recent window.",
+    )
+    gauge(
+        "freetoken_ttft_mean_milliseconds",
+        req.get("ttft_mean_ms"),
+        "Mean time to first token over the recent window.",
+    )
+    gauge(
+        "freetoken_prompt_tokens_total",
+        req.get("prompt_tokens_total"),
+        "Prompt tokens processed.",
+        "counter",
+    )
+    gauge(
+        "freetoken_completion_tokens_total",
+        req.get("completion_tokens_total"),
+        "Tokens generated.",
+        "counter",
+    )
     tp = doc.get("throughput") or {}
-    gauge("freetoken_decode_tokens_per_second", tp.get("decode_tps"), "Decode throughput, sliding window.")
-    gauge("freetoken_prefill_tokens_per_second", tp.get("prefill_tps"), "Prefill throughput, sliding window.")
+    gauge(
+        "freetoken_decode_tokens_per_second",
+        tp.get("decode_tps"),
+        "Decode throughput, sliding window.",
+    )
+    gauge(
+        "freetoken_prefill_tokens_per_second",
+        tp.get("prefill_tps"),
+        "Prefill throughput, sliding window.",
+    )
     for pool in ("kv", "swa"):
         p = doc.get(pool)
         if p:
-            gauge(f"freetoken_{pool}_pages_used", p.get("used_pages"), f"{pool} pages in use.")
-            gauge(f"freetoken_{pool}_pages_total", p.get("total_pages"), f"{pool} pages in the pool.")
+            gauge(
+                f"freetoken_{pool}_pages_used",
+                p.get("used_pages"),
+                f"{pool} pages in use.",
+            )
+            gauge(
+                f"freetoken_{pool}_pages_total",
+                p.get("total_pages"),
+                f"{pool} pages in the pool.",
+            )
     mamba = doc.get("mamba")
     if mamba:
-        gauge("freetoken_mamba_slots_used", mamba.get("used_slots"), "GDN state slots in use.")
-        gauge("freetoken_mamba_slots_total", mamba.get("total_slots"), "GDN state slots in the pool.")
-    gauge("freetoken_vram_bytes", doc.get("vram_bytes"), "GPU memory in use by the engine.")
+        gauge(
+            "freetoken_mamba_slots_used",
+            mamba.get("used_slots"),
+            "GDN state slots in use.",
+        )
+        gauge(
+            "freetoken_mamba_slots_total",
+            mamba.get("total_slots"),
+            "GDN state slots in the pool.",
+        )
+    gauge(
+        "freetoken_vram_bytes",
+        doc.get("vram_bytes"),
+        "GPU memory in use by the engine.",
+    )
     return "\n".join(lines) + "\n"

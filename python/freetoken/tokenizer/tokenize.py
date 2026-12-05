@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import threading
+from collections.abc import Callable
 from copy import deepcopy
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     from freetoken.mm.processor import MMProcessor
 
 from .effort import (
+    THINKING_ON_KWARGS,
     EffortProfile,
     ThinkingProfile,
     probe_effort_profile,
@@ -30,6 +32,7 @@ from .inline_system import (
     normalize_inline_system,
     probe_inline_system,
 )
+from .pieces import encode_pieces, piece_encoder, warm
 
 logger = init_logger(__name__)
 
@@ -49,6 +52,8 @@ def resolve_thinking_mode(
     """
     ctk = chat_template_kwargs or {}
     mode = str(ctk.get("thinking_mode") or "chat")
+    # Accept both spellings: minimax-m3's dialect and the chat/thinking one dsv4 validates.
+    mode = _THINKING_MODE_DIALECT.get(mode, mode)
     if tools or ctk.get("enable_thinking") or ctk.get("thinking"):
         mode = "thinking"
     if mode not in ("chat", "thinking"):
@@ -57,6 +62,33 @@ def resolve_thinking_mode(
 
 
 _EFFORT_PROBE_MESSAGES = [{"role": "user", "content": "ping"}]
+
+#: Broadcast ``thinking_mode`` values (the minimax-m3 dialect) and the chat/thinking
+#: spelling that templates validating ``thinking_mode`` read instead (dsv4).
+_THINKING_MODE_DIALECT = {"enabled": "thinking", "disabled": "chat"}
+
+
+def _translate_thinking_mode(chat_template_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Translate a broadcast ``thinking_mode`` into the chat/thinking spelling."""
+    mode = chat_template_kwargs.get("thinking_mode")
+    mapped = _THINKING_MODE_DIALECT.get(mode) if isinstance(mode, str) else None
+    if mapped is None:
+        return chat_template_kwargs
+    return {**chat_template_kwargs, "thinking_mode": mapped}
+
+
+def _wants_chat_thinking_dialect(render: Callable[[dict[str, Any]], Any]) -> bool:
+    """Whether a template rejects the broadcast ``thinking_mode`` dialect and accepts
+    the translated chat/thinking spelling instead."""
+    try:
+        render(dict(THINKING_ON_KWARGS))
+    except Exception:  # noqa: BLE001 -- rejection is the signal; confirm translated spelling works
+        try:
+            render(_translate_thinking_mode(dict(THINKING_ON_KWARGS)))
+        except Exception:  # noqa: BLE001 -- unrelated template failure; do not translate
+            return False
+        return True
+    return False
 
 
 def join_system_contents(messages: list[dict[str, Any]]) -> str:
@@ -183,9 +215,18 @@ class TokenizeManager:
         self._effort_profile: EffortProfile | None = None
         self._thinking_profile: ThinkingProfile | None = None
         self._effort_lock = threading.Lock()
+        self._thinking_dialect_lock = threading.Lock()
+        self._chat_thinking_dialect: bool | None = None
         self._logged_effort_maps: set[tuple[Any, str | int | None]] = set()
         self._inline_system_lock = threading.Lock()
         self._inline_system_modes: dict[str, str] = {}
+        # a long prompt without auto-added special tokens is encoded in pieces in parallel where bit-exact
+        self._pieces = piece_encoder(tokenizer)
+
+    def warm(self) -> None:
+        """Start the pieces encode's thread pool, so that the first long prompt does not."""
+        if self._pieces is not None:
+            warm(self._pieces)
 
     def tokenize(self, msgs: list[TokenizeMsg]) -> list[UserMsg]:
         results: list[UserMsg] = []
@@ -231,11 +272,17 @@ class TokenizeManager:
                     bos = getattr(self.tokenizer, "bos_token", None)
                     if isinstance(bos, str) and bos and prompt.startswith(bos):
                         add_special = False
-            input_ids: torch.Tensor = (  # type: ignore
-                self.tokenizer.encode(
+            input_ids = (
+                encode_pieces(self._pieces, prompt)
+                if not add_special
+                and isinstance(prompt, str)
+                and self._pieces is not None
+                else None
+            )
+            if input_ids is None:
+                input_ids = self.tokenizer.encode(  # type: ignore
                     prompt, return_tensors="pt", add_special_tokens=add_special
                 )
-            )
             input_ids = input_ids.view(-1).to(torch.int32)
             if msg.images:
                 if self.mm_processor is None:
@@ -269,6 +316,8 @@ class TokenizeManager:
         if not isinstance(msg.text, list):
             return msg.text
         kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
+        if self._template_rejects_thinking_dialect():
+            kwargs = _translate_thinking_mode(kwargs)
         if kwargs.get("enable_thinking") is False:
             kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
         raw_messages = msg.text
@@ -402,7 +451,28 @@ class TokenizeManager:
     def _probe_render(
         self, kwargs: dict[str, Any], tools: list[dict[str, Any]] | None
     ) -> str:
+        # Same dialect translation as render_prompt, so the toggle profile probes the
+        # kwargs the template will actually see rather than the ones it rejects.
+        if self._template_rejects_thinking_dialect():
+            kwargs = _translate_thinking_mode(kwargs)
         return self._render(_EFFORT_PROBE_MESSAGES, tools, kwargs)
+
+    def _template_rejects_thinking_dialect(self) -> bool:
+        """Whether this checkpoint's template raises on the broadcast ``thinking_mode``
+        strings (dsv4) instead of ignoring them (M3, and templates without the knob).
+        Probed once per process; the raw ``_render`` path is used so the translation
+        below cannot mask the rejection it is meant to work around."""
+        with self._thinking_dialect_lock:
+            if self._chat_thinking_dialect is None:
+                self._chat_thinking_dialect = _wants_chat_thinking_dialect(
+                    lambda kwargs: self._render(_EFFORT_PROBE_MESSAGES, None, kwargs)
+                )
+                if self._chat_thinking_dialect:
+                    logger.info(
+                        "chat template rejects the broadcast thinking_mode dialect; "
+                        "translating to chat/thinking"
+                    )
+            return self._chat_thinking_dialect
 
     def _sanitize_effort(self, chat_template_kwargs: dict[str, Any]) -> dict[str, Any]:
         if "reasoning_effort" not in chat_template_kwargs:

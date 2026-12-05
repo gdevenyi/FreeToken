@@ -569,18 +569,20 @@ class BaseFormatDetector(ABC):
                 else value
             )
 
-        if value.lower() == "null":
-            return None
-
-        if param_name not in param_config:
-            return value
-
-        prop = param_config.get(param_name, {})
         param_type = (
             str(prop.get("type", "string")).strip().lower()
             if isinstance(prop, dict)
             else "string"
         )
+        if value.lower() == "null" and not (
+            isinstance(prop, dict)
+            and "type" in prop
+            and param_type in ("string", "str", "enum")
+        ):
+            return None
+
+        if param_name not in param_config:
+            return value
 
         if param_type in ("string", "str", "enum"):
             return value

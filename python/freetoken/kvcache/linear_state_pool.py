@@ -674,7 +674,10 @@ def gdn_prefill_workspace_bytes(config) -> int:
     if linear_group is None:
         return 0
     # EngineConfig has no max_extend_tokens (the served config is a SchedulerConfig subclass)
-    extent = min(getattr(config, "max_extend_tokens", 8192), config.max_seq_len)
+    extent = min(
+        getattr(config, "max_forward_len", getattr(config, "max_extend_tokens", 8192)),
+        config.max_seq_len,
+    )
     tp_size = getattr(getattr(config, "tp_info", None), "size", 1)
     _, _, local_v_heads, _ = _linear_local_dims(linear_group, tp_size)
     nt = -(-extent // _GDN_CHUNK_SIZE)

@@ -617,9 +617,12 @@ async def send_new_request(state: Any, uid: int, msg: TokenizeMsg) -> None:
     try:
         await state.send_one(msg)
     # RecursionError: serialize_type on client JSON nested too deep (measured at 500 lists)
-    except (OverflowError, UnicodeEncodeError, TypeError, RecursionError) as exc:
+    except (OverflowError, ValueError, TypeError, RecursionError) as exc:
         state.forget_unsent_user(uid)
         raise GenerationError(f"request cannot be encoded: {exc}") from exc
+    except BaseException:
+        state.forget_unsent_user(uid)
+        raise
 
 
 # uid restarts at 0 with every server process, but clients and proxies key their request logs on
@@ -889,6 +892,7 @@ def _record_generation(
     completion_tokens: int,
     error: str | None,
     first_token_at: float | None = None,
+    cached_tokens: int = 0,
 ) -> None:
     """Log one generation request into the request ring. Every protocol adapter converges here,
     so token totals are captured whatever endpoint served the request — unlike the HTTP
@@ -911,6 +915,7 @@ def _record_generation(
             else None,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
             stream=stream,
             error=error,
         )
@@ -931,6 +936,7 @@ async def generate_events(
     start = time.monotonic()
     prompt_tokens = 0
     completion_tokens = 0
+    cached_tokens = 0
     first_token_at: float | None = None
     error: str | None = None
     try:
@@ -940,6 +946,7 @@ async def generate_events(
             if isinstance(ev, GenDone):
                 prompt_tokens = ev.prompt_tokens
                 completion_tokens = ev.completion_tokens
+                cached_tokens = ev.cached_tokens
             elif first_token_at is None and not isinstance(ev, PromptAdmitted):
                 first_token_at = time.monotonic()
             yield ev
@@ -955,6 +962,7 @@ async def generate_events(
             completion_tokens=completion_tokens,
             error=error,
             first_token_at=first_token_at,
+            cached_tokens=cached_tokens,
         )
 
 
@@ -979,6 +987,7 @@ async def generate_full(
             start=start,
             prompt_tokens=result.prompt_tokens if result else 0,
             completion_tokens=result.completion_tokens if result else 0,
+            cached_tokens=result.cached_tokens if result else 0,
             error=error,
         )
 
