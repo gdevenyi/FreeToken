@@ -135,6 +135,7 @@ def stacked_expert_pieces(
     layers: Collection[int] | None = None,
 ) -> Iterator[Piece]:
     """Whole-layer ``experts.gate_up_proj`` / ``experts.down_proj`` tensors -> one piece per layer, for ``layers`` (bank layer ids, default all)."""
+    from freetoken.distributed import try_get_tp_info
     from freetoken.models.config import moe_ep_slice
 
     keep = None if layers is None else set(layers)
@@ -143,6 +144,8 @@ def stacked_expert_pieces(
     ep_size, ep_offset, local_experts = moe_ep_slice(
         num_experts, moe_ep=getattr(config, "moe_ep", None)
     )
+    tp = try_get_tp_info()
+    tp_shard = ep_size == 1 and tp is not None and tp.size > 1
     for name, tensor in tensors:
         info = packed_expert_source_info(name)
         if info is None:
@@ -169,6 +172,26 @@ def stacked_expert_pieces(
             )
         if ep_size > 1:
             tensor = tensor[ep_offset : ep_offset + local_experts].contiguous()
+        elif tp_shard:
+            assert tp is not None
+            if packed_name == "gate_up_proj":
+                inter = tensor.size(1) // 2
+                assert inter % tp.size == 0, (inter, tp.size)
+                n = inter // tp.size
+                lo = tp.rank * n
+                tensor = torch.cat(
+                    [
+                        tensor[:, lo : lo + n, :],
+                        tensor[:, inter + lo : inter + lo + n, :],
+                    ],
+                    dim=1,
+                ).contiguous()
+            else:
+                inter = tensor.size(2)
+                assert inter % tp.size == 0, (inter, tp.size)
+                n = inter // tp.size
+                lo = tp.rank * n
+                tensor = tensor[:, :, lo : lo + n].contiguous()
         piece = pending.setdefault(bank_layer, {})
         piece["gate_up" if packed_name == "gate_up_proj" else "down"] = tensor
         if len(piece) == 2:

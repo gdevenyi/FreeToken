@@ -34,12 +34,17 @@ class TritonFp8BlockMoEKernel(MoEKernel):
 
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
         reason = self._common_reject(
-            cfg, tp_ok=False, cpu_ok=True, plain_silu_only=False
+            cfg, tp_ok=True, cpu_ok=True, plain_silu_only=False
         )
         if reason:
             return reason
         if cfg.scheme is not None and fp8_block_size(cfg.scheme) != BLOCK:
             return f"fp8 block MoE kernel serves {BLOCK}x{BLOCK} expert blocks only"
+        if cfg.local_intermediate % BLOCK != 0 or cfg.hidden % BLOCK != 0:
+            return (
+                f"fp8 block MoE kernel needs local intermediate ({cfg.local_intermediate}) "
+                f"and hidden ({cfg.hidden}) divisible by {BLOCK}"
+            )
         reason = gated_epilogue_reason(cfg)
         if reason:
             return f"fp8 block MoE kernel: {reason}"
@@ -48,7 +53,7 @@ class TritonFp8BlockMoEKernel(MoEKernel):
         return None
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
-        i, h, b = cfg.intermediate, cfg.hidden, BLOCK
+        i, h, b = cfg.local_intermediate, cfg.hidden, BLOCK
         return {
             "gate_up": BankSpec((2 * i, h), FP8),
             "gate_up_scale": BankSpec(

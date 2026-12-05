@@ -294,9 +294,17 @@ class DFlashProposer(Proposer):
             if mp is not None:
                 size_bytes += mp[0].nbytes + mp[1].nbytes
         size = size_bytes / 2**20
+        qwen4_args = getattr(config.model_config, "qwen4_args", None)
+        if qwen4_args is None:
+            tap = ""
+        elif qwen4_args.dflash_tap_via_attn_mix:
+            tap = " through the next layer's attention mix"
+        else:
+            tap = " averaged over the residual streams"
         logger.info_rank0(
             f"speculative decoding: DFlash 2 draft {path} resident ({size:.0f} MiB, {c.num_layers} layers, "
-            f"window {c.window}, block {self.block}, top-{c.selector_top_k} selector, features of target layers {list(self.taps)})"
+            f"{'causal' if c.causal else 'non-causal'} block attention, window {c.window}, block {self.block}, "
+            f"top-{c.selector_top_k} selector, features of target layers {list(self.taps)}{tap})"
         )
         self._propose_host_bufs: (
             tuple[

@@ -36,16 +36,19 @@ def side_stream(device: torch.device) -> torch.cuda.Stream:
 
 
 def warm_side_stream(device: torch.device) -> None:
-    """Create the per-device side stream and initialize its cuBLAS handle eagerly before CUDA graph capture."""
+    """Create the per-device side stream and initialize its cuBLAS handle + bf16_linear split-K counter eagerly before CUDA graph capture."""
     if device.type != "cuda" or not side_stream_enabled():
         return
     idx = 0 if device.index is None else int(device.index)
     if idx in _warmed_devices:
         return
+    from freetoken.kernel.triton.bf16_linear import split_k_counter
+
     stream = side_stream(device)
     with torch.cuda.stream(stream):
         a = torch.zeros((16, 16), dtype=torch.bfloat16, device=device)
         _ = torch.mm(a, a)
+        _ = split_k_counter(device)
     stream.synchronize()
     _warmed_devices.add(idx)
 

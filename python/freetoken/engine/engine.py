@@ -1287,6 +1287,7 @@ class Engine:
                     config.tp_info.size,
                     self.dtype,
                     config.slot_states,
+                    ssm_dtype=getattr(config, "ssm_state_dtype", torch.float32),
                 )
             reserved = (
                 self._host_tables_bytes

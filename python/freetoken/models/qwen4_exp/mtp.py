@@ -306,14 +306,24 @@ class Qwen4ExpMTPDraft(BaseOP):
         ):
             raise ValueError(f"{path} has no mtp.* tensors")
 
-    def __init__(self, config: ModelConfig, target_model, quant=None) -> None:
+    def __init__(
+        self,
+        config: ModelConfig,
+        target_model,
+        quant=None,
+        *,
+        keep_attn_quant: bool = False,
+    ) -> None:
         draft = draft_config(config)
-        # a Strata pack or a llama.cpp nextn file carries its own ggml types
-        self.config = draft = (
-            draft
-            if quant is None
-            else dataclasses.replace(draft, quant=quant, attn_quant="none")
-        )
+        # a Strata pack or a packed llama.cpp nextn file carries its own ggml dense types;
+        # a float-dense sidecar emits dense tensors through dense_emitter and keeps attn_quant.
+        if quant is not None:
+            draft = (
+                dataclasses.replace(draft, quant=quant)
+                if keep_attn_quant
+                else dataclasses.replace(draft, quant=quant, attn_quant="none")
+            )
+        self.config = draft
         hidden = draft.hidden_size
         self.hc_count = draft.qwen4_args.hc_count
         self.fc_embedding = LinearReplicated(
@@ -392,7 +402,7 @@ class Qwen4ExpMTPDraft(BaseOP):
             else None
         )
         with torch.device("meta"), torch_dtype(dtype):
-            draft = cls(config, target_model, quant)
+            draft = cls(config, target_model, quant, keep_attn_quant=sidecar)
         expected = draft.state_dict()
         loaded = {}
         if sidecar:

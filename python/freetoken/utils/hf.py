@@ -53,9 +53,13 @@ def load_tokenizer(
         if override is not None:
             tokenizer.chat_template = _read_chat_template_override(override)
         return tokenizer
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_path, subfolder=tokenizer_subfolder(model_path)
-    )
+    sub = tokenizer_subfolder(model_path)
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(model_path, subfolder=sub)
+    except OSError:
+        if not sub:
+            raise
+        tokenizer = AutoTokenizer.from_pretrained(model_path)
     if override is not None:
         tokenizer.chat_template = _read_chat_template_override(override)
         return tokenizer
@@ -80,7 +84,14 @@ def tokenizer_subfolder(model_path: str) -> str:
         )
     except Exception:  # noqa: BLE001 -- a tokenizer-only dir or an unknown architecture reads the root
         return ""
-    return spec.tokenizer_subfolder or ""
+    sub = spec.tokenizer_subfolder or ""
+    if (
+        sub
+        and os.path.isdir(model_path)
+        and not os.path.isdir(os.path.join(model_path, sub))
+    ):
+        return ""
+    return sub
 
 
 def load_image_processor(model_path: str) -> Any:

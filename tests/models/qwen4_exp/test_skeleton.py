@@ -15,7 +15,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
-
 from freetoken.layers import BaseOP, LinearReplicated, iter_moe_layers
 from freetoken.models.config import ModelConfig
 from freetoken.models.qwen4_exp.config import parse_config
@@ -38,7 +37,13 @@ def _fill(op, gen: torch.Generator, scale: float = 0.05) -> None:
             tensor.zero_()
     for layer in iter_moe_layers(op):
         layer._expert_banks = {
-            role: torch.randn((layer.num_experts, *spec.shape), generator=gen, device=gen.device, dtype=spec.dtype) * scale
+            role: torch.randn(
+                (layer.num_experts, *spec.shape),
+                generator=gen,
+                device=gen.device,
+                dtype=spec.dtype,
+            )
+            * scale
             for role, spec in layer.quant_method.layout().items()
         }
 
@@ -146,9 +151,13 @@ def _hf_shift_right(tokens, shift, eos):
         return tokens
     batch, seq_len = tokens.shape
     positions = torch.arange(seq_len)
-    eos_positions = torch.where(tokens == eos, positions, torch.full_like(positions, -1))
+    eos_positions = torch.where(
+        tokens == eos, positions, torch.full_like(positions, -1)
+    )
     previous = torch.cummax(eos_positions, dim=1).values
-    previous = torch.cat([eos_positions.new_full((batch, 1), -1), previous[:, :-1]], dim=1)
+    previous = torch.cat(
+        [eos_positions.new_full((batch, 1), -1), previous[:, :-1]], dim=1
+    )
     in_segment = positions.unsqueeze(0) - (previous + 1)
     source = positions - shift
     shifted = tokens.gather(1, source.clamp_min(0).unsqueeze(0).expand(batch, -1))
@@ -159,7 +168,10 @@ def _hf_shift_right(tokens, shift, eos):
 def _hf_ngram_ids(tokens, context, args, multipliers, sizes, offsets):
     """HF Qwen4ExpTextNGramEmbedding id computation over a dense [B, L] batch."""
     history = torch.cat([context, tokens], dim=-1)
-    shifted = [_hf_shift_right(history, s, args.ngram_boundary_token_id) for s in range(args.ngram_size)]
+    shifted = [
+        _hf_shift_right(history, s, args.ngram_boundary_token_id)
+        for s in range(args.ngram_size)
+    ]
     blocks = []
     for ngram in range(2, args.ngram_size + 1):
         start = (ngram - 2) * args.heads_per_ngram
@@ -177,7 +189,9 @@ def _ragged(sequences, contexts, args, device="cpu"):
     lens = [len(s) for s in sequences]
     cu = torch.tensor([0, *lens], dtype=torch.int64).cumsum(0)
     return PLEMetadata(
-        input_ids=torch.tensor([t for s in sequences for t in s], dtype=torch.int64, device=device),
+        input_ids=torch.tensor(
+            [t for s in sequences for t in s], dtype=torch.int64, device=device
+        ),
         cu_seqlens=cu.to(device),
         seq_lens=tuple(lens),
         ngram_context=torch.tensor(contexts, dtype=torch.int64, device=device),
@@ -244,17 +258,27 @@ def test_ple_forward_matches_hf():
     meta = _ragged(sequences, contexts, args)
     total = sum(len(s) for s in sequences)
     R = torch.randn(total, args.ple_state_width)
-    states = torch.randn(len(sequences), args.ple_state_width, args.ple_conv_state_len) * 0.1
+    states = (
+        torch.randn(len(sequences), args.ple_state_width, args.ple_conv_state_len) * 0.1
+    )
     got = layer.forward(R, batch=None, meta=meta, conv_states=states.clone())
 
     offset = 0
     for i, (tokens, context) in enumerate(zip(sequences, contexts)):
         ids = _hf_ngram_ids(
-            torch.tensor([tokens]), torch.tensor([context]), args, multipliers, sizes, offsets
+            torch.tensor([tokens]),
+            torch.tensor([context]),
+            args,
+            multipliers,
+            sizes,
+            offsets,
         )[0]
         embed = layer.ple_embedding.table.weight[ids.reshape(-1)].view(len(tokens), -1)
         key = _group_norm(
-            F.linear(embed, layer.key_proj.weight), layer.norm_key.weight, config.rms_norm_eps, hc
+            F.linear(embed, layer.key_proj.weight),
+            layer.norm_key.weight,
+            config.rms_norm_eps,
+            hc,
         ).unflatten(-1, (hc, hidden))
         value = F.linear(embed, layer.value_proj.weight)
         rows = R[offset : offset + len(tokens)]
@@ -272,7 +296,9 @@ def test_ple_forward_matches_hf():
             for k in range(args.ple_conv_kernel_size)
         )
         ref = gated + F.silu(taps)
-        assert torch.allclose(got[offset : offset + len(tokens)], ref, rtol=1e-4, atol=1e-5)
+        assert torch.allclose(
+            got[offset : offset + len(tokens)], ref, rtol=1e-4, atol=1e-5
+        )
         offset += len(tokens)
 
 
@@ -297,7 +323,11 @@ def _plus_one_rmsnorm(x, weight, eps):
 def _hf_rope(x, positions, rotary_dim, base):
     """HF apply_rotary_pos_emb on [T, H, D], rotating only the first rotary_dim dims."""
     inv = 1.0 / (
-        base ** (torch.arange(0, rotary_dim, 2, device=x.device, dtype=torch.float32) / rotary_dim)
+        base
+        ** (
+            torch.arange(0, rotary_dim, 2, device=x.device, dtype=torch.float32)
+            / rotary_dim
+        )
     )
     freqs = positions.float().unsqueeze(-1) * inv
     cos = torch.cat([freqs.cos(), freqs.cos()], dim=-1).unsqueeze(1)
@@ -316,28 +346,44 @@ def _hf_attention(x, attn, config, positions):
     qg, k, v = qkv.split(attn._qkv_split, dim=-1)
     qg = qg.view(-1, num_q, dim * 2)
     q, gate = qg[..., :dim], qg[..., dim:].reshape(-1, num_q * dim)
-    q = _hf_rope(_plus_one_rmsnorm(q, attn.q_norm.weight, config.rms_norm_eps), positions,
-                 config.rotary_config.rotary_dim, config.rotary_config.base)
+    q = _hf_rope(
+        _plus_one_rmsnorm(q, attn.q_norm.weight, config.rms_norm_eps),
+        positions,
+        config.rotary_config.rotary_dim,
+        config.rotary_config.base,
+    )
     k = _hf_rope(
-        _plus_one_rmsnorm(k.view(-1, num_kv, dim), attn.k_norm.weight, config.rms_norm_eps),
-        positions, config.rotary_config.rotary_dim, config.rotary_config.base,
+        _plus_one_rmsnorm(
+            k.view(-1, num_kv, dim), attn.k_norm.weight, config.rms_norm_eps
+        ),
+        positions,
+        config.rotary_config.rotary_dim,
+        config.rotary_config.base,
     )
     v = v.view(-1, num_kv, dim)
     rep = num_q // num_kv
-    scores = torch.einsum("qhd,khd->hqk", q.float(), k.repeat_interleave(rep, 1).float())
+    scores = torch.einsum(
+        "qhd,khd->hqk", q.float(), k.repeat_interleave(rep, 1).float()
+    )
     scores = scores * dim**-0.5
     mask = torch.arange(x.shape[0], device=x.device) > positions.unsqueeze(-1)
     out = torch.einsum(
-        "hqk,khd->qhd", scores.masked_fill(mask, float("-inf")).softmax(-1),
+        "hqk,khd->qhd",
+        scores.masked_fill(mask, float("-inf")).softmax(-1),
         v.repeat_interleave(rep, 1).float(),
     ).to(x.dtype)
-    return F.linear(out.reshape(-1, num_q * dim) * torch.sigmoid(gate), attn.o_proj.weight)
+    return F.linear(
+        out.reshape(-1, num_q * dim) * torch.sigmoid(gate), attn.o_proj.weight
+    )
 
 
 @requires_cuda
 def test_qsa_layer_matches_hf_dense():
     """The QSA layer under the dense oracle backend equals HF attention, and freezes what the indexer hands the backend."""
-    from freetoken.models.qwen4_exp.attention import Qwen4ExpAttention, TorchDenseQSAReference
+    from freetoken.models.qwen4_exp.attention import (
+        Qwen4ExpAttention,
+        TorchDenseQSAReference,
+    )
     from freetoken.utils.torch_utils import torch_dtype
 
     torch.manual_seed(6)
@@ -348,14 +394,19 @@ def test_qsa_layer_matches_hf_dense():
     _fill(attn, torch.Generator(device=device).manual_seed(7))
 
     seq_len = 24
-    x = (torch.randn(seq_len, config.hidden_size, device=device, dtype=dtype) * 0.5)
+    x = torch.randn(seq_len, config.hidden_size, device=device, dtype=dtype) * 0.5
     positions = torch.arange(seq_len, device=device, dtype=torch.int64)
     req = SimpleNamespace(extend_len=seq_len, cached_len=0, table_idx=1)
     batch = SimpleNamespace(
-        padded_reqs=[req], reqs=[req], positions=positions, get_attn_positions=lambda: positions
+        padded_reqs=[req],
+        reqs=[req],
+        positions=positions,
+        get_attn_positions=lambda: positions,
     )
 
-    backend = TorchDenseQSAReference(config, num_slots=4, max_len=64, device=device, dtype=dtype)
+    backend = TorchDenseQSAReference(
+        config, num_slots=4, max_len=64, device=device, dtype=dtype
+    )
     _fresh_ctx(attn_backend=backend)
     ref = _hf_attention(x, attn, config, positions)
     got = attn.forward(x, batch)
@@ -366,7 +417,9 @@ def test_qsa_layer_matches_hf_dense():
     raw = F.linear(x, attn.indexer.index_qk_proj.weight)
     assert index.q.shape == (seq_len, args.index_n_heads, args.index_head_dim)
     assert index.k.shape == (seq_len, args.index_head_dim)
-    assert torch.equal(index.q.reshape(seq_len, -1), raw[:, : args.index_n_heads * args.index_head_dim])
+    assert torch.equal(
+        index.q.reshape(seq_len, -1), raw[:, : args.index_n_heads * args.index_head_dim]
+    )
     assert torch.equal(index.k, raw[:, args.index_n_heads * args.index_head_dim :])
     assert index.q_norm_weight.data_ptr() == attn.indexer.q_layernorm.weight.data_ptr()
 
@@ -375,7 +428,9 @@ class _StubLinearMixer(BaseOP):
     """Stands in for the GDN layer; same [T, hidden] -> [T, hidden] shape."""
 
     def __init__(self, config, layer_id, prefix=""):
-        self.out_proj = LinearReplicated(config.hidden_size, config.hidden_size, has_bias=False)
+        self.out_proj = LinearReplicated(
+            config.hidden_size, config.hidden_size, has_bias=False
+        )
 
     def forward(self, x):
         return self.out_proj.forward(x)
@@ -399,7 +454,9 @@ def test_shared_expert_gate_fusion_matches_eager():
     fused = moe.forward(x.clone())
     eager = Qwen3_5MoE.forward(moe, x.clone())
 
-    routed = moe.experts.forward(hidden_states=x.clone(), router_logits=moe.gate.forward(x))
+    routed = moe.experts.forward(
+        hidden_states=x.clone(), router_logits=moe.gate.forward(x)
+    )
     gate = torch.sigmoid(x.float() @ moe.shared_expert_gate.weight.float().view(-1))
     ref = routed.float() + gate.unsqueeze(1) * moe.shared_expert.forward(x).float()
 
@@ -414,7 +471,10 @@ def test_shared_expert_gate_fusion_matches_eager():
 @pytest.mark.parametrize("num_tokens,hidden", [(1, 2560), (7, 640)])
 def test_shared_gate_kernels_match_torch(num_tokens, hidden, dtype):
     """Shipping hidden size for the two shared-gate kernels, against the torch chain they replace."""
-    from freetoken.kernel.triton.moe_shared_gate import shared_gate_mul_add, shared_gate_sigmoid
+    from freetoken.kernel.triton.moe_shared_gate import (
+        shared_gate_mul_add,
+        shared_gate_sigmoid,
+    )
 
     gen = torch.Generator(device="cuda").manual_seed(hidden + num_tokens)
     kw = {"generator": gen, "device": "cuda", "dtype": dtype}
@@ -425,7 +485,10 @@ def test_shared_gate_kernels_match_torch(num_tokens, hidden, dtype):
 
     fused = shared_gate_mul_add(routed, shared, shared_gate_sigmoid(x, weight.view(-1)))
     eager = routed + shared * torch.sigmoid(F.linear(x, weight))
-    ref = routed.float() + shared.float() * torch.sigmoid(x.float() @ weight.float().view(-1))[:, None]
+    ref = (
+        routed.float()
+        + shared.float() * torch.sigmoid(x.float() @ weight.float().view(-1))[:, None]
+    )
 
     assert fused.dtype == dtype and fused.shape == routed.shape
     torch.testing.assert_close(fused, eager, rtol=2e-2, atol=2e-2)
@@ -433,8 +496,10 @@ def test_shared_gate_kernels_match_torch(num_tokens, hidden, dtype):
 
 
 @requires_cuda
-def test_decoder_stack_prefill_and_decode(monkeypatch):
-    """Ragged bs=3 prefill then a bs=3 decode step through the whole model with dummy weights."""
+@pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen4_moe"])
+def test_decoder_stack_prefill_and_decode(monkeypatch, model_type):
+    """Ragged bs=3 prefill then a bs=3 decode step through the whole model with dummy weights; the prefill's DFlash tap of layer 0 is layer 0's stream mean for Qwen3.8 and layer 1's attention mix (after its PLE) for Qwen4."""
+    from freetoken.env import ENV
     from freetoken.kvcache.linear_state_pool import LinearStatePool
     from freetoken.models.qwen4_exp import model as model_module
     from freetoken.models.qwen4_exp.attention import TorchDenseQSAReference
@@ -442,7 +507,10 @@ def test_decoder_stack_prefill_and_decode(monkeypatch):
     from freetoken.utils.torch_utils import torch_dtype
 
     torch.manual_seed(8)
-    config = _config()
+    monkeypatch.setattr(ENV.DFLASH_TAP_VIA_ATTN_MIX, "value", None)
+    hf = toy_hf_config()
+    hf.model_type = model_type
+    config = parse_config(hf)
     args = config.qwen4_args
     device, dtype = torch.device("cuda"), torch.bfloat16
     monkeypatch.setattr(model_module, "build_linear_mixer", _StubLinearMixer)
@@ -452,7 +520,12 @@ def test_decoder_stack_prefill_and_decode(monkeypatch):
     gen = torch.Generator(device=device).manual_seed(9)
     _fill(model, gen)
     multipliers, sizes, offsets = hash_constants(args)
-    table = torch.randn(4096, args.ngram_head_dim, generator=gen, device=device, dtype=dtype) * 0.05
+    table = (
+        torch.randn(
+            4096, args.ngram_head_dim, generator=gen, device=device, dtype=dtype
+        )
+        * 0.05
+    )
     for ple in model.model.ple_layers:
         ple.ple_embedding.layer_multipliers.copy_(multipliers)
         ple.ple_embedding.ngram_heads_vocab_sizes.copy_(sizes)
@@ -461,7 +534,10 @@ def test_decoder_stack_prefill_and_decode(monkeypatch):
 
     num_slots, max_len = 4, 64
     pool = LinearStatePool(
-        config.linear_attention_group(), num_slots, dtype, device,
+        config.linear_attention_group(),
+        num_slots,
+        dtype,
+        device,
         slot_states=config.slot_states,
     )
     prompts = [[3, 4, EOS, 5, 6, 8], [2, EOS, 11, 12], [9, 10, 11, 12, 13]]
@@ -471,36 +547,91 @@ def test_decoder_stack_prefill_and_decode(monkeypatch):
     )
     reqs = [
         SimpleNamespace(
-            extend_len=len(p), cached_len=0, table_idx=i + 1, linear_slot_idx=None,
+            extend_len=len(p),
+            cached_len=0,
+            table_idx=i + 1,
+            linear_slot_idx=None,
             input_ids=torch.tensor(p, dtype=torch.int64),
         )
         for i, p in enumerate(prompts)
     ]
     flat = [t for p in prompts for t in p]
     last = torch.tensor(
-        [sum(len(p) for p in prompts[: i + 1]) - 1 for i in range(len(prompts))], device=device
+        [sum(len(p) for p in prompts[: i + 1]) - 1 for i in range(len(prompts))],
+        device=device,
     )
     positions = torch.cat([torch.arange(len(p)) for p in prompts]).to(device)
+    seen, taps = {}, {}
+
+    def record(name, fn):
+        def wrapped(*args, **kwargs):
+            out = fn(*args, **kwargs)
+            seen.setdefault(name, out)
+            return out
+
+        return wrapped
+
+    layer0, layer1 = model.model.layers.op_list[:2]
+    monkeypatch.setattr(
+        layer0.mlp_hyper_connection,
+        "combine",
+        record("output", layer0.mlp_hyper_connection.combine),
+    )
+    monkeypatch.setattr(
+        layer1.attn_hyper_connection,
+        "mix",
+        record("mix", layer1.attn_hyper_connection.mix),
+    )
+    sink = SimpleNamespace(
+        wanted_layers=frozenset({0}),
+        final_hidden=lambda x: None,
+        layer_output=lambda i, x, residual=None, num_streams=1: taps.setdefault(
+            i, x.float().reshape(len(x), num_streams, -1).mean(1)
+        ),
+    )
     batch = SimpleNamespace(
-        padded_reqs=reqs, reqs=reqs, size=len(reqs), is_prefill=True, is_decode=False,
+        padded_reqs=reqs,
+        reqs=reqs,
+        size=len(reqs),
+        is_prefill=True,
+        is_decode=False,
         input_ids=torch.tensor(flat, dtype=torch.int64, device=device),
-        positions=positions, get_attn_positions=lambda: positions, mm_embeds=None, features=None,
+        positions=positions,
+        get_attn_positions=lambda: positions,
+        mm_embeds=None,
+        features=sink,
         attn_metadata=SimpleNamespace(get_last_indices=lambda bs: last[:bs]),
     )
     with ctx.forward_batch(batch):
         logits = model.forward()
     assert logits.shape == (len(prompts), config.vocab_size)
     assert torch.isfinite(logits.float()).all()
+    hc = args.hc_count
+    want = (
+        seen["mix"][0].float()
+        if model_type == "qwen4_moe"
+        else seen["output"].float().view(len(flat), hc, -1).mean(1)
+    )
+    assert torch.equal(taps[0], want)
 
     for r, p in zip(reqs, prompts):
         r.cached_len = len(p)
         r.extend_len = 1
         r.input_ids = torch.cat([r.input_ids, torch.tensor([14], dtype=torch.int64)])
-    decode_positions = torch.tensor([len(p) for p in prompts], dtype=torch.int64, device=device)
+    decode_positions = torch.tensor(
+        [len(p) for p in prompts], dtype=torch.int64, device=device
+    )
     decode = SimpleNamespace(
-        padded_reqs=reqs, reqs=reqs, size=len(reqs), is_prefill=False, is_decode=True,
+        padded_reqs=reqs,
+        reqs=reqs,
+        size=len(reqs),
+        is_prefill=False,
+        is_decode=True,
         input_ids=torch.tensor([14] * len(reqs), dtype=torch.int64, device=device),
-        positions=decode_positions, get_attn_positions=lambda: decode_positions, mm_embeds=None, features=None,
+        positions=decode_positions,
+        get_attn_positions=lambda: decode_positions,
+        mm_embeds=None,
+        features=None,
         attn_metadata=None,
     )
     with ctx.forward_batch(decode):

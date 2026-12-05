@@ -562,6 +562,7 @@ class DFlash2DraftModel(BaseOP):
                     c.window,
                     scale,
                     dflash_ring.workspace,
+                    c.causal,
                 )
             )
             o = layer.attention_conv.finish(o, conv, block)

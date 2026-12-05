@@ -35,6 +35,7 @@ from .ple import PLELayer
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
+    from freetoken.models.blocks import FeatureSink
     from freetoken.models.config import ModelConfig
 
 
@@ -103,13 +104,20 @@ class Qwen4ExpDecoderLayer(BaseOP):
 
     @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
     def forward(
-        self, hidden: torch.Tensor, batch: Batch, rn: torch.Tensor | None = None
+        self,
+        hidden: torch.Tensor,
+        batch: Batch,
+        rn: torch.Tensor | None = None,
+        features: FeatureSink | None = None,
     ):
         """Returns (R, mlp_out, inject) un-combined: the caller fuses the mlp combine with the
-        next consumer's norm (next layer's attn mix, or the final mixer)."""
+        next consumer's norm (next layer's attn mix, or the final mixer). ``features`` takes this
+        layer's attention mix as the tap of the layer before."""
         if self.ple is not None:
             hidden = hidden + self.ple.forward(hidden, batch)
         block_input, inject = self.attn_hyper_connection.mix(hidden, rn=rn)
+        if features is not None:
+            features.layer_output(self._layer_id - 1, block_input)
         if self._is_linear:
             block_output = self.linear_attn.forward(block_input)
         else:
@@ -124,6 +132,7 @@ class Qwen4ExpDecoderLayer(BaseOP):
 class Qwen4ExpModel(BaseOP):
     def __init__(self, config: ModelConfig, *, prefix: str = "model") -> None:
         self.hc_count = config.qwen4_args.hc_count
+        self.tap_via_attn_mix = config.qwen4_args.dflash_tap_via_attn_mix
         self.embed_tokens = VocabParallelEmbedding(
             num_embeddings=config.vocab_size,
             embedding_dim=config.hidden_size,
@@ -178,11 +187,14 @@ class Qwen4ExpModel(BaseOP):
             and bool(batch.reqs)
             and all(type(r).__name__ == "ChunkedReq" for r in batch.reqs)
             and last_idx not in wanted
+            and not (self.tap_via_attn_mix and (last_idx - 1) in wanted)
             and (features is None or not getattr(features, "needs_final_hidden", True))
             and not layers[last_idx]._is_linear
             and layers[last_idx].ple is None
             and hasattr(get_global_ctx().attn_backend, "qsa_store_kv_only")
         )
+        if self.tap_via_attn_mix:
+            assert last_idx not in wanted, "the last layer has no next layer to tap"
         # The last block of each layer combines through the layer boundary, fusing the
         # combine with the next consumer's hc_norm -- except before a PLE layer, whose
         # `hidden + ple(hidden)` happens after the boundary and changes what the norm sees.
@@ -191,7 +203,12 @@ class Qwen4ExpModel(BaseOP):
             if i == last_idx and kv_only_last:
                 layer.forward_kv_only(hidden, batch, rn=rn)
                 break
-            hidden, mlp_out, inject = layer.forward(hidden, batch, rn=rn)
+            tap_features = (
+                features if self.tap_via_attn_mix and (i - 1) in wanted else None
+            )
+            hidden, mlp_out, inject = layer.forward(
+                hidden, batch, rn=rn, features=tap_features
+            )
             nxt = layers[i + 1] if i + 1 < len(layers) else None
             if nxt is not None and nxt.ple is not None:
                 hidden = layer.mlp_hyper_connection.combine(
@@ -207,7 +224,7 @@ class Qwen4ExpModel(BaseOP):
                 hidden, rn = layer.mlp_hyper_connection.combine_norm(
                     hidden, mlp_out, inject, consumer
                 )
-            if i in wanted:
+            if not self.tap_via_attn_mix and i in wanted:
                 features.layer_output(i, hidden, num_streams=self.hc_count)
         if meta is not None and meta.is_verify:
             # the commit rolls the context by the accepted rows only
@@ -372,9 +389,8 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
                 engine_config.model_path, self._config.qwen4_args, **ple_kwargs
             )
         elif is_gguf_path(engine_config.model_path):
-            raise ValueError(
-                "--ple-backend pinned preloads safetensors PLE shards or a BF16 --ple-table; "
-                "a GGUF serves its own packed table with --ple-backend disk"
+            table = load_ple_table_gguf(
+                engine_config.model_path, self._config.qwen4_args, **ple_kwargs
             )
         else:
             table = load_ple_table(
