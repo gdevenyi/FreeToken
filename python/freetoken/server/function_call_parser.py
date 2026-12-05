@@ -183,11 +183,12 @@ def _parse_loose_json_value(value: str) -> Any:
     try:
         return _loads_finite_json(value)
     except (json.JSONDecodeError, TypeError, ValueError):
-        if value.lower() == "true":
+        low = value.strip().lower()
+        if low == "true":
             return True
-        if value.lower() == "false":
+        if low == "false":
             return False
-        if value.lower() == "null":
+        if low == "null":
             return None
         return value
 
@@ -595,7 +596,7 @@ class BaseFormatDetector(ABC):
             except (ValueError, TypeError):
                 return value
         elif param_type in ("boolean", "bool"):
-            return value.lower() == "true"
+            return value.strip().lower() == "true"
         elif param_type in ("object", "array"):
             try:
                 return _loads_finite_json(value)

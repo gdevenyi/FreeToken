@@ -403,6 +403,22 @@ def _has_active_grammar(req) -> bool:
     )
 
 
+def _clear_bitmask_token(
+    bitmask: torch.Tensor, row_idx: int, token_id: int | None, vocab_size: int
+) -> None:
+    """Clear a single token bit (e.g. banned ``<think>`` when thinking is off) in a host bitmask row."""
+    if token_id is None or not (0 <= token_id < vocab_size):
+        return
+    word = token_id >> 5
+    bit = 1 << (token_id & 31)
+    # Use int64 arithmetic before casting back to int32 to avoid sign-bit overflow on bit 31.
+    cur = int(bitmask[row_idx, word].item()) & 0xFFFFFFFF
+    nxt = cur & (~bit & 0xFFFFFFFF)
+    if nxt >= 0x80000000:
+        nxt -= 0x100000000
+    bitmask[row_idx, word] = nxt
+
+
 def _ends_with_ids(seq: list[int], suffix: tuple[int, ...]) -> bool:
     n = len(suffix)
     return n > 0 and len(seq) >= n and tuple(seq[-n:]) == suffix
@@ -412,19 +428,26 @@ def _ends_with_ids(seq: list[int], suffix: tuple[int, ...]) -> bool:
 class Sampler:
     device: torch.device
     vocab_size: int
-    _grammar_host_buf: torch.Tensor | None = field(default=None, init=False, repr=False)
+    # Double-buffered pinned host bitmask staging so step t's async H2D copy is never
+    # overwritten by step t+1's fill_(-1) before DMA finishes (flashinfer #7157).
+    _grammar_host_bufs: list[torch.Tensor | None] = field(
+        default_factory=lambda: [None, None], init=False, repr=False
+    )
+    _grammar_buf_idx: int = field(default=0, init=False, repr=False)
 
     def _get_grammar_host_buf(self, num_rows: int) -> torch.Tensor:
         from freetoken.grammar.bitmask import allocate_host_bitmask, bitmask_word_count
 
         words = bitmask_word_count(self.vocab_size)
-        buf = self._grammar_host_buf
+        slot = self._grammar_buf_idx
+        self._grammar_buf_idx = 1 - slot
+        buf = self._grammar_host_bufs[slot]
         if buf is None or buf.shape[0] < num_rows or buf.shape[1] != words:
             cap = max(num_rows, 16)
             buf = allocate_host_bitmask(
                 cap, self.vocab_size, pin_memory=(self.device.type == "cuda")
             )
-            self._grammar_host_buf = buf
+            self._grammar_host_bufs[slot] = buf
         view = buf[:num_rows]
         view.fill_(-1)
         return view
@@ -506,16 +529,22 @@ class Sampler:
 
         if not is_verify:
             g_entries = [
-                (local, req.grammar_matcher)
+                (local, req, req.grammar_matcher)
                 for local, (req, _) in enumerate(picked)
                 if _has_active_grammar(req)
             ]
             if g_entries:
                 host_bm = self._get_grammar_host_buf(len(g_entries))
-                for g_i, (_, matcher) in enumerate(g_entries):
+                for g_i, (_, req, matcher) in enumerate(g_entries):
                     matcher.fill_next_token_bitmask(host_bm, g_i)
+                    _clear_bitmask_token(
+                        host_bm,
+                        g_i,
+                        getattr(req, "grammar_ban_token_id", None),
+                        self.vocab_size,
+                    )
                 plan.grammar_rows = make_device_tensor(
-                    [local for local, _ in g_entries], torch.int64, self.device
+                    [local for local, _, _ in g_entries], torch.int64, self.device
                 )
                 plan.grammar_bitmask = (
                     host_bm.to(self.device, non_blocking=True)
@@ -624,12 +653,14 @@ class Sampler:
                 if (waiting and end_ids and getattr(req, "input_ids", None) is not None)
                 else []
             )
+            ban_id = getattr(req, "grammar_ban_token_id", None)
             spec_accepted = 0
             for slot in range(width):
                 row_slot = g_idx * width + slot
                 local_slot_rows.append(local_base + slot)
                 if not waiting and not getattr(matcher, "stop_token_accepted", False):
                     matcher.fill_next_token_bitmask(host_bm, row_slot)
+                    _clear_bitmask_token(host_bm, row_slot, ban_id, self.vocab_size)
                 if slot < k and drafts_cpu is not None:
                     d_tok = int(drafts_cpu[req_idx, slot].item())
                     if waiting:

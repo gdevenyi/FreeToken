@@ -30,6 +30,9 @@ class StructuredOutputSpec:
     # until this closing tag (e.g. "</think>") or token id is committed.
     defer_until_tag: str | None = None
     defer_until_token_id: int | None = None
+    # When thinking is explicitly disabled under a grammar, ban the opening think tag
+    # token (e.g. "<think>") so a lazy auto tool grammar cannot open a think block (basalt 60e7b913).
+    ban_tag: str | None = None
 
 
 @dataclass

@@ -131,7 +131,7 @@ def _validate_node(
             is_root
             and strict
             and target.get("type") != "object"
-            and "anyOf" not in target
+            and not any(k in target for k in ("anyOf", "oneOf", "allOf"))
         ):
             raise SchemaValidationError(
                 "Strict JSON Schema root must be an object (type: 'object')"
@@ -171,7 +171,7 @@ def _validate_node(
         is_obj_root = node_type == "object" or (
             isinstance(node_type, list) and "object" in node_type
         )
-        if not is_obj_root and "anyOf" not in node:
+        if not is_obj_root and not any(k in node for k in ("anyOf", "oneOf", "allOf")):
             raise SchemaValidationError(
                 "Strict JSON Schema root must have type 'object'"
             )
@@ -658,6 +658,13 @@ def build_structured_output_spec(
         spec = _wrap_optional_think(spec, opt_think)
     elif defer_tag is not None:
         spec.defer_until_tag = defer_tag
+    elif reasoning_parser and reasoning_parser in _REASONING_TAGS:
+        ctk = chat_template_kwargs or {}
+        if (
+            ctk.get("enable_thinking") is False
+            or ctk.get("thinking_mode") == "disabled"
+        ):
+            spec.ban_tag = _REASONING_TAGS[reasoning_parser][0]
 
     from freetoken.grammar.backend import validate_structured_output_spec
 

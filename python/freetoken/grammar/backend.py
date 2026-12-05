@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import importlib.util
 import json
+import sys
 import threading
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -117,23 +118,59 @@ _PARSER_XML_STYLE: dict[str, str] = {
 }
 
 
+def _hoist_defs(params: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Extract top-level ``$defs`` / ``definitions`` from a tool parameter schema so they
+    can be hoisted to the root of a wrapper ``call_schema`` without dangling ``#/$defs/...``
+    references (sglang #46810)."""
+    hoisted: dict[str, Any] = {}
+    if "$defs" not in params and "definitions" not in params:
+        return params, hoisted
+    cleaned = dict(params)
+    for key in ("$defs", "definitions"):
+        val = cleaned.pop(key, None)
+        if isinstance(val, dict) and val:
+            hoisted[key] = val
+    return cleaned, hoisted
+
+
 def _tool_tag_spec(
-    parser: str, tool: dict[str, Any], tokenizer: Any, st: Any
-) -> tuple[str, Any]:
+    parser: str,
+    tool: dict[str, Any],
+    tokenizer: Any,
+    st: Any,
+    *,
+    at_least_one: bool = True,
+) -> tuple[str | list[str], Any]:
     """Build ``(trigger_str, TagFormat)`` for one tool under ``parser``."""
     name = str(tool["name"])
     params = tool.get("parameters") or {"type": "object"}
 
     if parser == "qwen3_coder":
         opener, closer = "<tool_call>", "</tool_call>"
+        body_tail = [
+            st.JSONSchemaFormat(json_schema=params, style="qwen_xml"),
+            st.RegexFormat(pattern=r"[ \t\r\n]*"),
+            st.ConstStringFormat(value="</function>"),
+            st.RegexFormat(pattern=r"[ \t\r\n]*"),
+        ]
+        if not at_least_one:
+            # Auto mode: trigger only on `<tool_call>` followed by `<function=` so prose
+            # quoting a bare `<tool_call>` tag stays free text (basalt 6468fd38).
+            triggers = ["<tool_call>\n<function=", "<tool_call><function="]
+            tags = [
+                st.TagFormat(
+                    begin=f"{trig}{name}>\n",
+                    content=st.SequenceFormat(elements=body_tail),
+                    end=_tag_boundary(tokenizer, closer, st),
+                )
+                for trig in triggers
+            ]
+            return triggers, tags
         content = st.SequenceFormat(
             elements=[
                 st.RegexFormat(pattern=r"[ \t\r\n]*"),
                 st.ConstStringFormat(value=f"<function={name}>\n"),
-                st.JSONSchemaFormat(json_schema=params, style="qwen_xml"),
-                st.RegexFormat(pattern=r"[ \t\r\n]*"),
-                st.ConstStringFormat(value="</function>"),
-                st.RegexFormat(pattern=r"[ \t\r\n]*"),
+                *body_tail,
             ]
         )
         return opener, st.TagFormat(
@@ -247,9 +284,11 @@ def _tool_tag_spec(
 
     if parser == "llama3":
         opener = "<|python_tag|>"
+        clean_params, hoisted = _hoist_defs(params)
         call_schema = {
+            **hoisted,
             "type": "object",
-            "properties": {"name": {"const": name}, "arguments": params},
+            "properties": {"name": {"const": name}, "arguments": clean_params},
             "required": ["name", "arguments"],
             "additionalProperties": False,
         }
@@ -261,12 +300,14 @@ def _tool_tag_spec(
 
     if parser == "mistral":
         opener = "[TOOL_CALLS]"
+        clean_params, hoisted = _hoist_defs(params)
         call_schema = {
+            **hoisted,
             "type": "array",
             "minItems": 1,
             "items": {
                 "type": "object",
-                "properties": {"name": {"const": name}, "arguments": params},
+                "properties": {"name": {"const": name}, "arguments": clean_params},
                 "required": ["name", "arguments"],
                 "additionalProperties": False,
             },
@@ -284,9 +325,11 @@ def _tool_tag_spec(
 
     # Default JSON tool call envelope: qwen / qwen25 / ricursive / generic
     opener, closer = "<tool_call>", "</tool_call>"
+    clean_params, hoisted = _hoist_defs(params)
     call_schema = {
+        **hoisted,
         "type": "object",
-        "properties": {"name": {"const": name}, "arguments": params},
+        "properties": {"name": {"const": name}, "arguments": clean_params},
         "required": ["name", "arguments"],
         "additionalProperties": False,
     }
@@ -363,10 +406,16 @@ def _build_xgrammar_format(
         tags = []
         triggers: list[str] = []
         for tool in tools:
-            trig, tag_fmt = _tool_tag_spec(parser, tool, tokenizer, st)
-            tags.append(tag_fmt)
-            if trig not in triggers:
-                triggers.append(trig)
+            trig, tag_fmt = _tool_tag_spec(
+                parser, tool, tokenizer, st, at_least_one=at_least_one
+            )
+            if isinstance(tag_fmt, list):
+                tags.extend(tag_fmt)
+            else:
+                tags.append(tag_fmt)
+            for t in trig if isinstance(trig, list) else [trig]:
+                if t not in triggers:
+                    triggers.append(t)
 
         if at_least_one:
             # Forced tool_choice ("required" / "any" / named): must emit valid tool call(s)
@@ -527,19 +576,32 @@ class _LLGuidanceMatcher(GrammarMatcher):
         self._inner = inner
         self._llt = llt
         self.vocab_size = vocab_size
+        self._stop_token_accepted = bool(inner.is_stopped())
+
+    @property
+    def stop_token_accepted(self) -> bool:
+        return self._stop_token_accepted or bool(self._inner.is_stopped())
 
     def fill_next_token_bitmask(self, bitmask: torch.Tensor, row_idx: int) -> None:
+        if self.stop_token_accepted:
+            return
         self._llt.fill_next_token_bitmask(self._inner, bitmask, index=row_idx)
 
     def accept_token(self, token_id: int) -> bool:
-        return int(self._inner.try_consume_tokens([int(token_id)])) == 1
+        if self.stop_token_accepted:
+            return False
+        ok = int(self._inner.try_consume_tokens([int(token_id)])) == 1
+        if ok:
+            self._stop_token_accepted = bool(self._inner.is_stopped())
+        return ok
 
     def rollback(self, num_tokens: int) -> None:
         if num_tokens > 0:
             self._inner.rollback(int(num_tokens))
+            self._stop_token_accepted = bool(self._inner.is_stopped())
 
     def is_terminated(self) -> bool:
-        return bool(self._inner.is_stopped())
+        return self.stop_token_accepted
 
 
 class LLGuidanceBackend(GrammarBackend):
@@ -594,8 +656,24 @@ class LLGuidanceBackend(GrammarBackend):
 # --------------------------------------------------------------------------- #
 
 
+def _compiled_size_bytes(compiled: Any) -> int:
+    """Estimate host RAM footprint of a compiled grammar for byte-bounded LRU eviction."""
+    mem = getattr(compiled, "memory_size_bytes", None)
+    if callable(mem):
+        try:
+            return max(0, int(mem()))
+        except Exception:  # noqa: BLE001
+            pass
+    elif isinstance(mem, int):
+        return max(0, mem)
+    if isinstance(compiled, str):
+        return len(compiled.encode("utf-8"))
+    return max(0, sys.getsizeof(compiled))
+
+
 class GrammarCompiler:
-    """Thread-safe LRU-cached grammar compiler with background compilation executor."""
+    """Thread-safe LRU-cached grammar compiler with background compilation executor,
+    concurrent in-flight deduplication, and host-RAM byte ceiling."""
 
     def __init__(
         self,
@@ -605,6 +683,7 @@ class GrammarCompiler:
         *,
         backend: GrammarBackend | None = None,
         cache_size: int = 512,
+        cache_max_bytes: int = 256 << 20,
         max_workers: int = 2,
     ) -> None:
         if backend is None:
@@ -619,7 +698,11 @@ class GrammarCompiler:
                 )
         self.backend = backend
         self._cache_size = max(1, int(cache_size))
+        self._cache_max_bytes = max(1, int(cache_max_bytes))
         self._cache: OrderedDict[tuple[str, str, bool], Any] = OrderedDict()
+        self._entry_bytes: dict[tuple[str, str, bool], int] = {}
+        self._cache_bytes: int = 0
+        self._in_flight: dict[tuple[str, str, bool], Future[Any]] = {}
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, int(max_workers)), thread_name_prefix="ft-grammar"
@@ -628,6 +711,20 @@ class GrammarCompiler:
     @staticmethod
     def _cache_key(spec: StructuredOutputSpec) -> tuple[str, str, bool]:
         return (spec.kind, spec.payload, bool(spec.strict))
+
+    def _put_cached(self, key: tuple[str, str, bool], compiled: Any) -> None:
+        nbytes = _compiled_size_bytes(compiled)
+        old_bytes = self._entry_bytes.pop(key, 0)
+        self._cache_bytes -= old_bytes
+        self._cache[key] = compiled
+        self._entry_bytes[key] = nbytes
+        self._cache_bytes += nbytes
+        self._cache.move_to_end(key)
+        while len(self._cache) > self._cache_size or (
+            len(self._cache) > 1 and self._cache_bytes > self._cache_max_bytes
+        ):
+            evicted_key, _ = self._cache.popitem(last=False)
+            self._cache_bytes -= self._entry_bytes.pop(evicted_key, 0)
 
     def compile(self, spec: StructuredOutputSpec) -> Any:
         key = self._cache_key(spec)
@@ -638,10 +735,7 @@ class GrammarCompiler:
                 return hit
         compiled = self.backend.compile(spec)
         with self._lock:
-            self._cache[key] = compiled
-            self._cache.move_to_end(key)
-            while len(self._cache) > self._cache_size:
-                self._cache.popitem(last=False)
+            self._put_cached(key, compiled)
         return compiled
 
     def compile_async(self, spec: StructuredOutputSpec) -> Future[Any]:
@@ -653,7 +747,19 @@ class GrammarCompiler:
                 fut: Future[Any] = Future()
                 fut.set_result(hit)
                 return fut
-        return self._executor.submit(self.compile, spec)
+            existing = self._in_flight.get(key)
+            if existing is not None and not existing.cancelled():
+                return existing
+            fut = self._executor.submit(self.compile, spec)
+            self._in_flight[key] = fut
+
+            def _clear(done_fut: Future[Any]) -> None:
+                with self._lock:
+                    if self._in_flight.get(key) is done_fut:
+                        self._in_flight.pop(key, None)
+
+            fut.add_done_callback(_clear)
+            return fut
 
     def create_matcher(
         self, compiled: Any, *, max_rollback_tokens: int = 32
