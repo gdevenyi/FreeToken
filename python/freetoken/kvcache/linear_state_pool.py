@@ -706,7 +706,7 @@ def state_pool_bytes(config, num_slots: int | None = None) -> int:
         config.tp_info.size,
         config.dtype,
         slot_states,
-        config.ssm_state_dtype,
+        getattr(config, "ssm_state_dtype", torch.float32),
     )
     return per_req * slots + verify_scratch_bytes(
         config, getattr(config, "decode_rows_per_req", 1)

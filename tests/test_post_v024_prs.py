@@ -47,6 +47,7 @@ def test_cache_budget_preserves_min_slots_when_overlap_drops():
         page_size=16,
         kv_reserve_pages=2,
         prefill_overlap=True,
+        max_slots=32,
         min_slots=10,
     )
     assert overlap is False
@@ -93,12 +94,14 @@ def test_gdn_prefill_workspace_uses_max_forward_len():
     from freetoken.models.config import LinearGatedDeltaGroupConfig
 
     group = LinearGatedDeltaGroupConfig(
+        name="gdn",
         layer_ids=(0,),
         num_key_heads=4,
         num_value_heads=8,
         key_head_dim=128,
         value_head_dim=128,
         conv_kernel_dim=4,
+        output_gate="silu",
     )
     mc = SimpleNamespace(linear_attention_group=lambda: group)
     cfg_plain = SimpleNamespace(
@@ -196,18 +199,15 @@ def test_pieces_parallel_encode_exact_and_honors_add_special(monkeypatch):
         )(),
     )
     # Templated chat prompt (add_special=False) uses parallel pieces
-    (out_chat,) = manager.tokenize(
-        [
-            TokenizeMsg(
-                uid=1,
-                text=[{"role": "user", "content": long_body}],
-                sampling_params=SamplingParams(),
-            )
-        ]
+    msg_chat = TokenizeMsg(
+        uid=1,
+        text=[{"role": "user", "content": long_body}],
+        sampling_params=SamplingParams(),
     )
+    (out_chat,) = manager.tokenize([msg_chat])
     assert batches and batches[0] > 1
     assert out_chat.input_ids.tolist() == tokenizer.encode(
-        prompt, add_special_tokens=False
+        manager.render_prompt(msg_chat), add_special_tokens=False
     )
 
     # Raw string with explicit add_special_tokens=False also uses parallel pieces
@@ -325,7 +325,7 @@ def test_request_ring_records_cached_tokens_stream_and_nonstream():
     asyncio.run(
         generate_full(1, spec, _FakeGenState(replies), source="/v1/chat/completions")
     )
-    rows, _ = request_ring.ring.since(0, 10)
+    rows, _ = request_ring.requests_since(0, 10)
     assert rows[-1]["cached_tokens"] == 80
 
     async def _drain():
@@ -335,7 +335,7 @@ def test_request_ring_records_cached_tokens_stream_and_nonstream():
             pass
 
     asyncio.run(_drain())
-    rows, _ = request_ring.ring.since(0, 10)
+    rows, _ = request_ring.requests_since(0, 10)
     assert rows[-1]["cached_tokens"] == 80
 
 
