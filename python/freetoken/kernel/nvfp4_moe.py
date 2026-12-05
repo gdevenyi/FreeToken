@@ -73,16 +73,34 @@ def decode_gemm(
     total_routes = M * top_k
     grid = (total_routes, triton.cdiv(N, _DECODE_BLOCK_N))
     _decode_nvfp4_moe_kernel[grid](
-        a, packed, scale, glob, c, topk_weights, topk_ids,
+        a,
+        packed,
+        scale,
+        glob,
+        c,
+        topk_weights,
+        topk_ids,
         _e2m1_lut(a.device.index),
-        total_routes, N, K,
-        a.stride(0), a.stride(1),
-        packed.stride(0), packed.stride(1), packed.stride(2),
-        scale.stride(0), scale.stride(1), scale.stride(2),
-        glob.stride(0), glob.stride(1),
-        c.stride(0), c.stride(1), c.stride(2),
-        topk_weights.stride(0), topk_weights.stride(1),
-        topk_ids.stride(0), topk_ids.stride(1),
+        total_routes,
+        N,
+        K,
+        a.stride(0),
+        a.stride(1),
+        packed.stride(0),
+        packed.stride(1),
+        packed.stride(2),
+        scale.stride(0),
+        scale.stride(1),
+        scale.stride(2),
+        glob.stride(0),
+        glob.stride(1),
+        c.stride(0),
+        c.stride(1),
+        c.stride(2),
+        topk_weights.stride(0),
+        topk_weights.stride(1),
+        topk_ids.stride(0),
+        topk_ids.stride(1),
         BLOCK_SIZE_N=_DECODE_BLOCK_N,
         BLOCK_SIZE_KB=_DECODE_BLOCK_KB,
         TOP_K=top_k,
@@ -120,19 +138,39 @@ def decode_gemm_marlin(
     # int64 activation loads need contiguous 16-bit rows that start 16-byte aligned
     a_wide = (
         a.dtype in (torch.bfloat16, torch.float16)
-        and a.stride(1) == 1 and a.stride(0) % 8 == 0 and a.data_ptr() % 16 == 0
+        and a.stride(1) == 1
+        and a.stride(0) % 8 == 0
+        and a.data_ptr() % 16 == 0
     )
     grid = (total_routes, triton.cdiv(N, block_n))
     _decode_nvfp4_marlin_kernel[grid](
-        a, packed_i32, scale, glob, c, topk_weights, topk_ids,
-        total_routes, N, K,
-        a.stride(0), a.stride(1),
-        packed_i32.stride(0), packed_i32.stride(1), packed_i32.stride(2),
-        scale.stride(0), scale.stride(1), scale.stride(2),
-        glob.stride(0), glob.stride(1),
-        c.stride(0), c.stride(1), c.stride(2),
-        topk_weights.stride(0), topk_weights.stride(1),
-        topk_ids.stride(0), topk_ids.stride(1),
+        a,
+        packed_i32,
+        scale,
+        glob,
+        c,
+        topk_weights,
+        topk_ids,
+        total_routes,
+        N,
+        K,
+        a.stride(0),
+        a.stride(1),
+        packed_i32.stride(0),
+        packed_i32.stride(1),
+        packed_i32.stride(2),
+        scale.stride(0),
+        scale.stride(1),
+        scale.stride(2),
+        glob.stride(0),
+        glob.stride(1),
+        c.stride(0),
+        c.stride(1),
+        c.stride(2),
+        topk_weights.stride(0),
+        topk_weights.stride(1),
+        topk_ids.stride(0),
+        topk_ids.stride(1),
         BLOCK_SIZE_N=block_n,
         BLOCK_SIZE_KW=block_kw,
         UNROLL=unroll,
@@ -152,10 +190,10 @@ def decode_gemm_marlin(
 # RTX A, RTX Ada Generation, RTX PRO Blackwell, A10, A40, L4, L40S 1024 / 256 = 4; A100 2048 / 128 = 16; H100 4096 / 256 = 16; H20 148 / 44 TFLOP/s = 3.4.
 # Measured (cuBLAS bf16 / Triton fp32 FMA): RTX PRO 6000 4.5, RTX 5090 2.3, RTX 4090 1.9, RTX 3080 Ti 1.6.
 _PRO_GPU_RE = re.compile(
-    r"RTX\s*A\d{3,4}"                        # RTX A400 .. A6000
+    r"RTX\s*A\d{3,4}"  # RTX A400 .. A6000
     r"|RTX\s*\d{3,4}E?\s*(SFF\s*)?-?\s*Ada"  # RTX 500 .. 6000 Ada Generation
-    r"|RTX\s*PRO\s*\d{3,4}"                  # RTX PRO 500 .. 6000 Blackwell
-    r"|RTX\s*\d{4}D\b"                       # RTX 6000D
+    r"|RTX\s*PRO\s*\d{3,4}"  # RTX PRO 500 .. 6000 Blackwell
+    r"|RTX\s*\d{4}D\b"  # RTX 6000D
     r"|Quadro|TITAN"
     r"|^(NVIDIA\s+)?(GRID\s+)?(A2|A10[GM]?|A16|A40|L2|L20|L4|L40S?)\b",
     re.I,
@@ -171,13 +209,26 @@ def _tensor_rho(name: str, major: int, minor: int) -> float:
         return 4.0
     if _GEFORCE_GPU_RE.search(name):
         return 2.0
-    logger.warning("unknown GPU %r: NVFP4 MoE prefill assumes full-rate fp32-accumulate tensor cores", name)
+    logger.warning(
+        "unknown GPU %r: NVFP4 MoE prefill assumes full-rate fp32-accumulate tensor cores",
+        name,
+    )
     return 4.0
 
 
 # BLOCK_SIZE_M -> (BLOCK_SIZE_N, BLOCK_SIZE_KB, num_stages)
-_PREFILL_TILES_H100 = {16: (64, 64, 3), 32: (64, 32, 3), 64: (64, 32, 3), 128: (64, 32, 3)}
-_PREFILL_TILES_RTX_PRO = {16: (64, 64, 4), 32: (128, 64, 3), 64: (128, 64, 2), 128: (64, 32, 2)}
+_PREFILL_TILES_H100 = {
+    16: (64, 64, 3),
+    32: (64, 32, 3),
+    64: (64, 32, 3),
+    128: (64, 32, 3),
+}
+_PREFILL_TILES_RTX_PRO = {
+    16: (64, 64, 4),
+    32: (128, 64, 3),
+    64: (128, 64, 2),
+    128: (64, 32, 2),
+}
 _PREFILL_TILES_GEFORCE = {16: (64, 64, 4), 32: (128, 64, 2), 64: (128, 32, 2)}
 
 
@@ -185,7 +236,9 @@ _PREFILL_TILES_GEFORCE = {16: (64, 64, 4), 32: (128, 64, 2), 64: (128, 32, 2)}
 class _PrefillTuning:
     """Triton prefill GEMM tuning of one GPU class."""
 
-    steps: Tuple[float, float, float]  # tokens per expert where BLOCK_SIZE_M becomes 32, 64, 128
+    steps: Tuple[
+        float, float, float
+    ]  # tokens per expert where BLOCK_SIZE_M becomes 32, 64, 128
     tiles: Dict[int, Tuple[int, int, int]]
     pair_decode_below: float = 0.0  # tokens per expert under which FAST_DECODE stays 0
     small_tile_decode: int = 2  # FAST_DECODE of BLOCK_SIZE_M <= 32
@@ -212,11 +265,17 @@ _PREFILL_TUNING = {
     ("wide", None): _TUNING_H100,
     ("pro", (8, 6)): _TUNING_RTX_PRO,
     ("pro", (8, 9)): replace(_TUNING_RTX_PRO, **_SM89_DECODE),
-    ("pro", (9, 0)): replace(_TUNING_RTX_PRO, tiles=_PREFILL_TILES_H100, **_SM90_DECODE),
+    ("pro", (9, 0)): replace(
+        _TUNING_RTX_PRO, tiles=_PREFILL_TILES_H100, **_SM90_DECODE
+    ),
     ("pro", (12, 0)): _TUNING_RTX_PRO,
     ("pro", None): replace(_TUNING_RTX_PRO, tiles=_PREFILL_TILES_H100),
-    ("geforce", (8, 6)): replace(_TUNING_GEFORCE, steps=(16, 100, _INF), **_GEFORCE_SCALE_WORDS),
-    ("geforce", (8, 9)): replace(_TUNING_GEFORCE, **_SM89_DECODE, **_GEFORCE_SCALE_WORDS),
+    ("geforce", (8, 6)): replace(
+        _TUNING_GEFORCE, steps=(16, 100, _INF), **_GEFORCE_SCALE_WORDS
+    ),
+    ("geforce", (8, 9)): replace(
+        _TUNING_GEFORCE, **_SM89_DECODE, **_GEFORCE_SCALE_WORDS
+    ),
     ("geforce", (12, 0)): _TUNING_GEFORCE,
     ("geforce", None): replace(_TUNING_GEFORCE, tiles=_PREFILL_TILES_H100),
 }
@@ -228,16 +287,29 @@ _PREFILL_BLOCK_M_STEPS_GLUON = ((3.0, (16, 36, 96)),)
 _GLUON_PREFILL_TILES = {128: (64, 96, 96), 256: (32, 88, 72)}
 
 
-def _gluon_prefill_config(N: int, block_m: int, mul_routed_weight: bool) -> Dict[str, Any]:
+def _gluon_prefill_config(
+    N: int, block_m: int, mul_routed_weight: bool
+) -> Dict[str, Any]:
     # BLOCK_SIZE_M 64 tiles are short (few tokens per expert, often short K): persistent CTAs overlap one tile's epilogue and ring fill with the next tile, and a third x / decoded-weight stage absorbs DRAM latency
     persistent = block_m == 64
     # a 256-row tile halves the token loads per weight byte, but a partial last tile still decodes all 256 rows
     # the persistent epilogue keeps one 64-bit address per element in registers, which spills with the routed-weight loads
     block_n = 256 if N % 256 == 0 and not (persistent and mul_routed_weight) else 128
     block_k, load_regs, decode_regs = _GLUON_PREFILL_TILES[block_n]
-    return dict(BLOCK_SIZE_M=block_m, BLOCK_SIZE_N=block_n, BLOCK_SIZE_K=block_k, GROUP_SIZE_M=8,
-                STAGES=3 if persistent else 2, W_STAGES=4, PERSISTENT=persistent, DECODE_WARPS=4, MMA_WARPS_N=4,
-                LOAD_REGS=load_regs, DECODE_REGS=decode_regs, num_warps=8)
+    return dict(
+        BLOCK_SIZE_M=block_m,
+        BLOCK_SIZE_N=block_n,
+        BLOCK_SIZE_K=block_k,
+        GROUP_SIZE_M=8,
+        STAGES=3 if persistent else 2,
+        W_STAGES=4,
+        PERSISTENT=persistent,
+        DECODE_WARPS=4,
+        MMA_WARPS_N=4,
+        LOAD_REGS=load_regs,
+        DECODE_REGS=decode_regs,
+        num_warps=8,
+    )
 
 
 @functools.lru_cache(maxsize=None)
@@ -245,11 +317,16 @@ def _gluon_prefill(device_index: int):
     """The Gluon module whose prefill GEMM replaces the Triton kernel on this GPU, or None."""
     from freetoken.kernel import gluon
 
-    if torch.cuda.get_device_capability(device_index) != (12, 0) or not gluon.available():
+    cc = torch.cuda.get_device_capability(device_index)
+    if cc not in ((12, 0), (8, 9)) or not gluon.available():
         return None
-    from freetoken.kernel.gluon.nvfp4.moe import sm120
+    if cc == (12, 0):
+        from freetoken.kernel.gluon.nvfp4.moe import sm120
 
-    return sm120
+        return sm120
+    from freetoken.kernel.gluon.nvfp4.moe import sm89
+
+    return sm89
 
 
 @functools.lru_cache(maxsize=None)
@@ -272,9 +349,13 @@ def _prefill_tuning(device_index: int) -> _PrefillTuning:
 @functools.lru_cache(maxsize=None)
 def _prefill_block_m_steps(device_index: int) -> Tuple[float, float, float]:
     steps = _prefill_tuning(device_index).steps
-    if _gluon_prefill(device_index) is not None:
+    if _gluon_prefill(device_index) is not None and torch.cuda.get_device_capability(
+        device_index
+    ) == (12, 0):
         rho = _device_rho(device_index)
-        steps = next((s for min_rho, s in _PREFILL_BLOCK_M_STEPS_GLUON if rho >= min_rho), steps)
+        steps = next(
+            (s for min_rho, s in _PREFILL_BLOCK_M_STEPS_GLUON if rho >= min_rho), steps
+        )
     return steps
 
 
@@ -283,18 +364,34 @@ def _tma_device(device_index: int) -> bool:
     return not is_rocm() and torch.cuda.get_device_capability(device_index) == (12, 0)
 
 
-def _prefill_use_tma(packed: torch.Tensor, scale: torch.Tensor, K: int, device_index: int) -> bool:
+def _prefill_use_tma(
+    packed: torch.Tensor, scale: torch.Tensor, K: int, device_index: int
+) -> bool:
     # a TMA box row is >= 16 bytes and every global stride a multiple of 16 bytes, so K // 16 scale bytes need K % 256 == 0;
     # the TMA scale path reads the scales as fp8, so the forced e4m3 emulation stays on pointer loads
-    return (_tma_device(device_index) and e4m3_native() and K % 256 == 0
-            and packed.is_contiguous() and scale.is_contiguous()
-            and packed.data_ptr() % 16 == 0 and scale.data_ptr() % 16 == 0)
+    return (
+        _tma_device(device_index)
+        and e4m3_native()
+        and K % 256 == 0
+        and packed.is_contiguous()
+        and scale.is_contiguous()
+        and packed.data_ptr() % 16 == 0
+        and scale.data_ptr() % 16 == 0
+    )
 
 
-def _prefill_use_scale_words(scale: torch.Tensor, K: int, cfg: Dict[str, Any], device_index: int) -> bool:
+def _prefill_use_scale_words(
+    scale: torch.Tensor, K: int, cfg: Dict[str, Any], device_index: int
+) -> bool:
     # K // 16 scale bytes per row split into whole int32 words, and a K step reads at least one word
-    return (_prefill_tuning(device_index).scale_words and cfg["BLOCK_SIZE_M"] == 64 and cfg["BLOCK_SIZE_KB"] >= 32
-            and K % 64 == 0 and scale.is_contiguous() and scale.data_ptr() % 4 == 0)
+    return (
+        _prefill_tuning(device_index).scale_words
+        and cfg["BLOCK_SIZE_M"] == 64
+        and cfg["BLOCK_SIZE_KB"] >= 32
+        and K % 64 == 0
+        and scale.is_contiguous()
+        and scale.data_ptr() % 4 == 0
+    )
 
 
 def _prefill_fast_decode(block_m: int, per_expert: float, device_index: int) -> int:
@@ -308,18 +405,36 @@ def _prefill_fast_decode(block_m: int, per_expert: float, device_index: int) -> 
     return tuning.small_tile_decode if block_m <= 32 else tuning.large_tile_decode
 
 
-def prefill_config(M: int, top_k: int, num_experts: int, device_index: int) -> Dict[str, int]:
+def prefill_config(
+    M: int, top_k: int, num_experts: int, device_index: int
+) -> Dict[str, int]:
     # moe_align_block_size pads each expert's token count to a multiple of BLOCK_SIZE_M, so triton.autotune cannot pick it.
     to32, to64, to128 = _prefill_block_m_steps(device_index)
     per_expert = M * top_k / num_experts
-    block_m = 128 if per_expert >= to128 else 64 if per_expert >= to64 else 32 if per_expert >= to32 else 16
+    block_m = (
+        128
+        if per_expert >= to128
+        else 64
+        if per_expert >= to64
+        else 32
+        if per_expert >= to32
+        else 16
+    )
     block_n, block_kb, stages = _prefill_tuning(device_index).tiles[block_m]
-    return dict(BLOCK_SIZE_M=block_m, BLOCK_SIZE_N=block_n, BLOCK_SIZE_KB=block_kb,
-                GROUP_SIZE_M=8, num_warps=4, num_stages=stages,
-                FAST_DECODE=_prefill_fast_decode(block_m, per_expert, device_index))
+    return dict(
+        BLOCK_SIZE_M=block_m,
+        BLOCK_SIZE_N=block_n,
+        BLOCK_SIZE_KB=block_kb,
+        GROUP_SIZE_M=8,
+        num_warps=4,
+        num_stages=stages,
+        FAST_DECODE=_prefill_fast_decode(block_m, per_expert, device_index),
+    )
 
 
-def prefill_bucket_lens(lo: int, hi: int, top_k: int, num_experts: int, device_index: int) -> list[int]:
+def prefill_bucket_lens(
+    lo: int, hi: int, top_k: int, num_experts: int, device_index: int
+) -> list[int]:
     """One M in ``[lo, hi]`` per distinct prefill_config: the first M of each bucket, and ``hi`` for the last one."""
     lens: list[int] = []
     last = None
@@ -347,10 +462,38 @@ def prefill_gemm(
     cfg: Dict[str, Any],
 ) -> None:
     gluon = _gluon_prefill(a.device.index)
-    if gluon is not None and cfg["BLOCK_SIZE_M"] >= 64 and gluon.supports(a, packed, scale, c):
-        gluon.prefill_gemm(a, packed, scale, glob, c, topk_weights_flat, sorted_ids, expert_ids, num_tokens_post_padded,
-                           num_valid_tokens, kernel_top_k, mul_routed_weight,
-                           _gluon_prefill_config(packed.shape[1], cfg["BLOCK_SIZE_M"], mul_routed_weight))
+    if (
+        gluon is not None
+        and cfg["BLOCK_SIZE_M"] >= 64
+        and gluon.supports(a, packed, scale, c)
+    ):
+        gcfg = (
+            gluon.prefill_config(
+                packed.shape[1],
+                packed.shape[2] * 2,
+                cfg["BLOCK_SIZE_M"],
+                mul_routed_weight,
+            )
+            if hasattr(gluon, "prefill_config")
+            else _gluon_prefill_config(
+                packed.shape[1], cfg["BLOCK_SIZE_M"], mul_routed_weight
+            )
+        )
+        gluon.prefill_gemm(
+            a,
+            packed,
+            scale,
+            glob,
+            c,
+            topk_weights_flat,
+            sorted_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            num_valid_tokens,
+            kernel_top_k,
+            mul_routed_weight,
+            gcfg,
+        )
         return
     N = packed.shape[1]
     K = packed.shape[2] * 2
@@ -368,7 +511,11 @@ def prefill_gemm(
     use_tma = _prefill_use_tma(packed, scale, K, a.device.index)
     # the 16-byte scale box costs registers that the BLOCK_SIZE_M >= 64 tiles do not have
     tma_scales = cfg["BLOCK_SIZE_M"] <= 32
-    scale_words = not use_tma and fast == 1 and _prefill_use_scale_words(scale, K, cfg, a.device.index)
+    scale_words = (
+        not use_tma
+        and fast == 1
+        and _prefill_use_scale_words(scale, K, cfg, a.device.index)
+    )
     if scale_words:
         scale = scale.view(torch.int32)
         if K >= _LONG_K:
@@ -377,19 +524,41 @@ def prefill_gemm(
     if use_tma:
         rows = packed.shape[0] * N
         box_k = cfg["BLOCK_SIZE_KB"] // 4 if fast == 1 else cfg["BLOCK_SIZE_KB"]
-        w_desc = TensorDescriptor.from_tensor(packed.view(rows, packed.shape[2]), [cfg["BLOCK_SIZE_N"], box_k])
+        w_desc = TensorDescriptor.from_tensor(
+            packed.view(rows, packed.shape[2]), [cfg["BLOCK_SIZE_N"], box_k]
+        )
         if tma_scales:
-            s_desc = TensorDescriptor.from_tensor(scale.view(rows, K // 16), [cfg["BLOCK_SIZE_N"], 16])
+            s_desc = TensorDescriptor.from_tensor(
+                scale.view(rows, K // 16), [cfg["BLOCK_SIZE_N"], 16]
+            )
     _prefill_nvfp4_moe_kernel[grid](
-        a, packed, scale, glob, c, topk_weights_flat, sorted_ids, expert_ids,
+        a,
+        packed,
+        scale,
+        glob,
+        c,
+        topk_weights_flat,
+        sorted_ids,
+        expert_ids,
         num_tokens_post_padded,
-        w_desc, s_desc,
-        N, K, EM, num_valid_tokens,
-        a.stride(0), a.stride(1),
-        packed.stride(0), packed.stride(1), packed.stride(2),
-        scale.stride(0), scale.stride(1), scale.stride(2),
-        glob.stride(0), glob.stride(1),
-        c.stride(1), c.stride(2),
+        w_desc,
+        s_desc,
+        N,
+        K,
+        EM,
+        num_valid_tokens,
+        a.stride(0),
+        a.stride(1),
+        packed.stride(0),
+        packed.stride(1),
+        packed.stride(2),
+        scale.stride(0),
+        scale.stride(1),
+        scale.stride(2),
+        glob.stride(0),
+        glob.stride(1),
+        c.stride(1),
+        c.stride(2),
         topk_weights_flat.stride(0),
         MUL_ROUTED_WEIGHT=mul_routed_weight,
         top_k=kernel_top_k,
@@ -407,7 +576,10 @@ def _w4a4_prefill(device_index: int):
     """The Gluon module of the W4A4 prefill GEMMs on this GPU, or None."""
     from freetoken.kernel import gluon
 
-    if torch.cuda.get_device_capability(device_index) != (12, 0) or not gluon.available():
+    if (
+        torch.cuda.get_device_capability(device_index) != (12, 0)
+        or not gluon.available()
+    ):
         return None
     from freetoken.kernel.gluon.nvfp4.moe import sm120_w4a4
 
@@ -429,44 +601,145 @@ _W4A4_BLOCK_M_STEPS = ((3.0, 128), (0.0, 64))
 def _w4a4_device(device_index: int) -> Tuple[float, int]:
     props = torch.cuda.get_device_properties(device_index)
     rho = _tensor_rho(props.name, props.major, props.minor)
-    return next(t for min_rho, t in _W4A4_BLOCK_M_STEPS if rho >= min_rho), props.L2_cache_size
+    return next(
+        t for min_rho, t in _W4A4_BLOCK_M_STEPS if rho >= min_rho
+    ), props.L2_cache_size
 
 
-def w4a4_prefill_config(M: int, top_k: int, num_experts: int, H: int, I: int, activation: str, dtype: torch.dtype,
-                        device_index: int) -> Dict[str, Any] | None:
+def w4a4_prefill_config(
+    M: int,
+    top_k: int,
+    num_experts: int,
+    H: int,
+    I: int,
+    activation: str,
+    dtype: torch.dtype,
+    device_index: int,
+) -> Dict[str, Any] | None:
     """Tiles of the W4A4 prefill GEMMs, or None where the W4A16 prefill runs instead."""
     w4a4 = _w4a4_prefill(device_index)
-    if w4a4 is None or dtype != torch.bfloat16 or activation not in w4a4.ACTIVATIONS or not w4a4.supports(H, I):
+    if (
+        w4a4 is None
+        or dtype != torch.bfloat16
+        or activation not in w4a4.ACTIVATIONS
+        or not w4a4.supports(H, I)
+    ):
         return None
     to128, l2_bytes = _w4a4_device(device_index)
     per_expert = M * top_k / num_experts
     if per_expert < _W4A4_MIN_TOKENS_PER_EXPERT:
         return None
     block_m = 128 if per_expert >= to128 else 64
-    common = dict(BLOCK_SIZE_M=block_m, GROUP_SIZE_M=8, MMA_WARPS_N=4, LOAD_WARPS=4, num_warps=8)
+    common = dict(
+        BLOCK_SIZE_M=block_m, GROUP_SIZE_M=8, MMA_WARPS_N=4, LOAD_WARPS=4, num_warps=8
+    )
     # the gated tile holds BN / 2 gate rows and their up rows, so I must split into whole half tiles
-    gate_up = dict(common, BLOCK_SIZE_N=256 if I % 128 == 0 else 128, BLOCK_SIZE_K=128 if H % 128 == 0 else 64,
-                   N_GROUP=0, STAGES=3, LOAD_REGS=88)
+    gate_up = dict(
+        common,
+        BLOCK_SIZE_N=256 if I % 128 == 0 else 128,
+        BLOCK_SIZE_K=128 if H % 128 == 0 else 64,
+        N_GROUP=0,
+        STAGES=3,
+        LOAD_REGS=88,
+    )
     if I < 1024:
         # short K: the persistent kernel overlaps a tile's atomics with the next mainloop; N strips keep the [M, H] output
         # in L2 once it outgrows half of it
-        down = dict(common, BLOCK_SIZE_N=256, BLOCK_SIZE_K=64, STAGES=4, N_GROUP=2 if M * H * 2 > l2_bytes // 2 else 0,
-                    LOAD_REGS=56, EPI_WARPS=4, EPI_REGS=72, PERSISTENT=True)
+        down = dict(
+            common,
+            BLOCK_SIZE_N=256,
+            BLOCK_SIZE_K=64,
+            STAGES=4,
+            N_GROUP=2 if M * H * 2 > l2_bytes // 2 else 0,
+            LOAD_REGS=56,
+            EPI_WARPS=4,
+            EPI_REGS=72,
+            PERSISTENT=True,
+        )
     else:
-        down = dict(common, BLOCK_SIZE_N=256 if H % 256 == 0 else 128, BLOCK_SIZE_K=128 if I % 128 == 0 else 64,
-                    N_GROUP=0, STAGES=3, LOAD_REGS=88, PERSISTENT=False)
+        down = dict(
+            common,
+            BLOCK_SIZE_N=256 if H % 256 == 0 else 128,
+            BLOCK_SIZE_K=128 if I % 128 == 0 else 64,
+            N_GROUP=0,
+            STAGES=3,
+            LOAD_REGS=88,
+            PERSISTENT=False,
+        )
     return dict(BLOCK_SIZE_M=block_m, gate_up=gate_up, down=down)
 
 
-def w4a4_gate_up_gemm(xq, xs, g_in, packed, scale, glob, q, qs, g_out, sorted_ids, expert_ids, num_tokens_post_padded,
-                      num_valid_tokens, top_k, activation, act_alpha, act_limit, cfg):
+def w4a4_gate_up_gemm(
+    xq,
+    xs,
+    g_in,
+    packed,
+    scale,
+    glob,
+    q,
+    qs,
+    g_out,
+    sorted_ids,
+    expert_ids,
+    num_tokens_post_padded,
+    num_valid_tokens,
+    top_k,
+    activation,
+    act_alpha,
+    act_limit,
+    cfg,
+):
     _w4a4_prefill(xq.device.index).gate_up_gemm(
-        xq, xs, g_in, packed, scale, glob, q, qs, g_out, sorted_ids, expert_ids, num_tokens_post_padded,
-        num_valid_tokens, top_k, activation, act_alpha, act_limit, cfg)
+        xq,
+        xs,
+        g_in,
+        packed,
+        scale,
+        glob,
+        q,
+        qs,
+        g_out,
+        sorted_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        num_valid_tokens,
+        top_k,
+        activation,
+        act_alpha,
+        act_limit,
+        cfg,
+    )
 
 
-def w4a4_down_gemm(xq, xs, g_in, packed, scale, glob, out, topk_weights_flat, sorted_ids, expert_ids,
-                   num_tokens_post_padded, num_valid_tokens, top_k, cfg):
+def w4a4_down_gemm(
+    xq,
+    xs,
+    g_in,
+    packed,
+    scale,
+    glob,
+    out,
+    topk_weights_flat,
+    sorted_ids,
+    expert_ids,
+    num_tokens_post_padded,
+    num_valid_tokens,
+    top_k,
+    cfg,
+):
     _w4a4_prefill(xq.device.index).down_gemm(
-        xq, xs, g_in, packed, scale, glob, out, topk_weights_flat, sorted_ids, expert_ids, num_tokens_post_padded,
-        num_valid_tokens, top_k, cfg)
+        xq,
+        xs,
+        g_in,
+        packed,
+        scale,
+        glob,
+        out,
+        topk_weights_flat,
+        sorted_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        num_valid_tokens,
+        top_k,
+        cfg,
+    )

@@ -15,7 +15,7 @@ import math
 import pytest
 import torch
 
-from .common import Fixture, requires_cuda, parsed_config
+from .common import Fixture, parsed_config, requires_cuda
 
 PAGE_SIZE = 64
 RATIO = 4
@@ -39,7 +39,9 @@ def _qsa_mqa_paged_reference(q, k_cache, page_table, token_to_req, visible_lengt
 
 
 def _qsa_relative_topk_reference(logits, row_starts, row_ends, topk):
-    output = torch.full((logits.shape[0], topk), -1, dtype=torch.int32, device=logits.device)
+    output = torch.full(
+        (logits.shape[0], topk), -1, dtype=torch.int32, device=logits.device
+    )
     for row in range(logits.shape[0]):
         start = int(row_starts[row].item())
         length = int((row_ends[row] - row_starts[row]).item())
@@ -91,7 +93,9 @@ class _Case:
         self.__dict__.update(fields)
 
 
-def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads: int = 4):
+def _paged_case(
+    length: int, bs: int, rows_per_req: int, seed: int, index_heads: int = 4
+):
     """Synthetic paged geometry: shuffled pages, the last ``rows_per_req`` queries per request."""
     device = torch.device("cuda")
     torch.manual_seed(seed)
@@ -99,10 +103,16 @@ def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads:
     pages_per_req = -(-length // PAGE_SIZE)
     total_pages = bs * pages_per_req
     block_table = (
-        torch.randperm(total_pages, device=device).reshape(bs, pages_per_req).to(torch.int32)
+        torch.randperm(total_pages, device=device)
+        .reshape(bs, pages_per_req)
+        .to(torch.int32)
     )
     q = torch.randn(
-        bs * rows_per_req, index_heads, INDEX_DIM, device=device, dtype=torch.bfloat16,
+        bs * rows_per_req,
+        index_heads,
+        INDEX_DIM,
+        device=device,
+        dtype=torch.bfloat16,
         generator=generator,
     )
     token_to_req = torch.repeat_interleave(
@@ -110,7 +120,9 @@ def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads:
     )
     query_positions = torch.cat(
         [
-            torch.arange(length - rows_per_req, length, device=device, dtype=torch.int32)
+            torch.arange(
+                length - rows_per_req, length, device=device, dtype=torch.int32
+            )
             for _ in range(bs)
         ]
     )
@@ -134,22 +146,54 @@ def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads:
 @pytest.mark.parametrize("length", [20000])
 @pytest.mark.parametrize("bs", [1])
 @pytest.mark.parametrize("torch_topk", [False, True])
-def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, torch_topk: bool):
-    from freetoken.kernel.triton.qsa import expand_qsa_block_indices, qsa_mqa_paged
+@pytest.mark.parametrize(
+    "programs_per_sm", [None, 1], ids=["default-grid", "strided-grid"]
+)
+def test_top_blocks_and_expansion_match_vllm_reference(
+    length: int, bs: int, torch_topk: bool, programs_per_sm, monkeypatch
+):
+    from freetoken.kernel.triton.qsa import (
+        expand_qsa_block_indices,
+        qsa_mqa_paged,
+        score,
+    )
+
+    if programs_per_sm is not None:
+        # fewer programs than column chunks, so each program strides over several
+        monkeypatch.setattr(score, "_PROGRAMS_PER_SM", programs_per_sm)
 
     config = parsed_config()
     fixture = Fixture(config, num_pages=4, max_running_req=2)
     case = _paged_case(length, bs, rows_per_req=4, seed=7 * length + bs)
     cache = torch.randn(
-        case.total_pages, CMP_PAGE, 1, INDEX_DIM, device=case.device,
-        dtype=torch.bfloat16, generator=case.generator,
+        case.total_pages,
+        CMP_PAGE,
+        1,
+        INDEX_DIM,
+        device=case.device,
+        dtype=torch.bfloat16,
+        generator=case.generator,
     )
     rows, columns = case.q.shape[0], case.pages_per_req * CMP_PAGE
-    logits = torch.empty(rows, columns, dtype=torch.float32, device=case.device)
+    # NaN, not empty: a freed block from an earlier case can hold the right scores for a column the kernel skipped
+    logits = torch.full(
+        (rows, columns), float("nan"), dtype=torch.float32, device=case.device
+    )
     visible = torch.empty(rows, dtype=torch.int32, device=case.device)
     qsa_mqa_paged(
-        case.q, cache, case.block_table, case.token_to_req, case.query_positions,
-        case.seq_lens, RATIO, logits, visible,
+        case.q,
+        cache,
+        case.block_table,
+        case.token_to_req,
+        case.query_positions,
+        case.seq_lens,
+        RATIO,
+        logits,
+        visible,
+    )
+    written = torch.arange(columns, device=case.device) < visible.unsqueeze(1)
+    assert not logits[written].isnan().any(), (
+        "the score kernel left visible columns unwritten"
     )
     blocks = torch.empty(rows, BUDGET // RATIO, dtype=torch.int32, device=case.device)
     reference_logits = _qsa_mqa_paged_reference(
@@ -166,10 +210,17 @@ def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, tor
     torch.testing.assert_close(blocks.sort(-1).values, expected_blocks.sort(-1).values)
 
     row_seq_lens = case.seq_lens.index_select(0, case.token_to_req.long())
-    indices = torch.empty(rows, BUDGET + RATIO - 1, dtype=torch.int32, device=case.device)
+    indices = torch.empty(
+        rows, BUDGET + RATIO - 1, dtype=torch.int32, device=case.device
+    )
     expand_qsa_block_indices(
-        expected_blocks, case.query_positions, case.seq_lens, case.token_to_req,
-        RATIO, BUDGET, indices,
+        expected_blocks,
+        case.query_positions,
+        case.seq_lens,
+        case.token_to_req,
+        RATIO,
+        BUDGET,
+        indices,
     )
     expected = _expand_qsa_indices_reference(
         expected_blocks, case.query_positions, row_seq_lens, RATIO, BUDGET
@@ -188,9 +239,9 @@ def test_compression_reads_both_sources(ring_capacity: int):
     pairs = [(0, p) for p in range(2, 9)] + [(1, p) for p in range(5, 11)]
 
     def key(request: int, position: int) -> torch.Tensor:
-        return (torch.arange(dim, dtype=torch.float32) + request * 1000 + position * 10).to(
-            torch.bfloat16
-        )
+        return (
+            torch.arange(dim, dtype=torch.float32) + request * 1000 + position * 10
+        ).to(torch.bfloat16)
 
     raw = torch.stack([key(*pair) for pair in pairs]).to(device)
     token_to_req = torch.tensor([r for r, _ in pairs], dtype=torch.int32, device=device)
@@ -210,7 +261,9 @@ def test_compression_reads_both_sources(ring_capacity: int):
     for row, (request, position) in enumerate(pairs):
         if (position + 1) % RATIO:
             continue
-        group = torch.stack([key(request, position - RATIO + 1 + k).float() for k in range(RATIO)])
+        group = torch.stack(
+            [key(request, position - RATIO + 1 + k).float() for k in range(RATIO)]
+        )
         expected = group.mean(0).to(torch.bfloat16).to(device)
         assert torch.equal(pooled[row], expected), (request, position)
         assert int(first[row]) == position - RATIO + 1
@@ -228,7 +281,8 @@ def test_compression_reads_both_sources(ring_capacity: int):
     for request, ring_slot in ((0, 2), (1, 0)):
         for position in [p for r, p in pairs if r == request][-ring_capacity:]:
             assert torch.equal(
-                ring[ring_slot, position % ring_capacity], key(request, position).to(device)
+                ring[ring_slot, position % ring_capacity],
+                key(request, position).to(device),
             )
 
 
@@ -242,9 +296,13 @@ TOPK_SHAPES = [(512, 512), (4096, 512)]
 def _torch_topk_blocks(logits, visible, width):
     """The torch.topk fallback of ``qsa_sparse._top_blocks``, kept here as the reference."""
     columns = logits.shape[1]
-    out = torch.full((logits.shape[0], width), -1, dtype=torch.int32, device=logits.device)
+    out = torch.full(
+        (logits.shape[0], width), -1, dtype=torch.int32, device=logits.device
+    )
     column = torch.arange(columns, device=logits.device)
-    masked = logits.masked_fill(column.unsqueeze(0) >= visible.unsqueeze(1), -float("inf"))
+    masked = logits.masked_fill(
+        column.unsqueeze(0) >= visible.unsqueeze(1), -float("inf")
+    )
     take = min(width, columns)
     values, chosen = torch.topk(masked, take, dim=-1)
     out[:, :take] = torch.where(values > -float("inf"), chosen.to(torch.int32), -1)
@@ -258,10 +316,17 @@ def _topk_case(n_blocks: int, bs: int, mode: str, seed: int):
     visible = torch.full((bs,), n_blocks, dtype=torch.int32, device=device)
     if mode == "ties":
         # Three distinct scores over every column: almost every selection sits on a tie.
-        logits = torch.randint(0, 3, (bs, n_blocks), device=device, generator=generator).float()
+        logits = torch.randint(
+            0, 3, (bs, n_blocks), device=device, generator=generator
+        ).float()
     if mode == "ragged":
         visible = torch.randint(
-            0, n_blocks + 1, (bs,), dtype=torch.int32, device=device, generator=generator
+            0,
+            n_blocks + 1,
+            (bs,),
+            dtype=torch.int32,
+            device=device,
+            generator=generator,
         )
     if mode == "dead":
         logits[:, ::5] = -float("inf")
@@ -275,7 +340,9 @@ def _topk_case(n_blocks: int, bs: int, mode: str, seed: int):
 def test_block_topk_matches_torch_topk(n_blocks: int, width: int, bs: int, mode: str):
     from freetoken.kernel.triton.qsa import qsa_block_topk
 
-    logits, visible = _topk_case(n_blocks, bs, mode, seed=31 * n_blocks + 7 * width + bs)
+    logits, visible = _topk_case(
+        n_blocks, bs, mode, seed=31 * n_blocks + 7 * width + bs
+    )
     blocks = torch.empty(bs, width, dtype=torch.int32, device=logits.device)
     qsa_block_topk(logits, visible, blocks)
     expected = _torch_topk_blocks(logits, visible, width)
@@ -310,7 +377,11 @@ def test_block_topk_replays_in_a_cuda_graph():
     with torch.cuda.graph(graph):
         qsa_block_topk(logits, visible, blocks)
 
-    for lengths in ([columns] * rows, [columns // 2, 900, 37, 0], [4095, 512, 511, 4096]):
+    for lengths in (
+        [columns] * rows,
+        [columns // 2, 900, 37, 0],
+        [4095, 512, 511, 4096],
+    ):
         logits.normal_()
         visible.copy_(torch.tensor(lengths, dtype=torch.int32, device=device))
         blocks.fill_(0)
@@ -348,17 +419,23 @@ def _policy_topk_blocks(logits, visible, width):
     """The kernel's documented order: highest score wins, lowest column breaks a tie."""
     columns = logits.shape[1]
     column = torch.arange(columns, device=logits.device)
-    masked = logits.masked_fill(column.unsqueeze(0) >= visible.unsqueeze(1), -float("inf"))
+    masked = logits.masked_fill(
+        column.unsqueeze(0) >= visible.unsqueeze(1), -float("inf")
+    )
     take = min(width, columns)
     order = masked.argsort(dim=-1, descending=True, stable=True)[:, :take]
-    out = torch.full((logits.shape[0], width), -1, dtype=torch.int32, device=logits.device)
+    out = torch.full(
+        (logits.shape[0], width), -1, dtype=torch.int32, device=logits.device
+    )
     out[:, :take] = torch.where(
         masked.gather(1, order) > -float("inf"), order.to(torch.int32), -1
     )
     return out
 
 
-def _split_topk_case(n_blocks: int, chunk: int, width: int, bs: int, mode: str, seed: int):
+def _split_topk_case(
+    n_blocks: int, chunk: int, width: int, bs: int, mode: str, seed: int
+):
     if mode != "boundary":
         return _topk_case(n_blocks, bs, mode, seed)
     # width - 212 columns beat the tie, so the 212 remaining winners start 100 columns below
@@ -377,11 +454,15 @@ def _split_topk_case(n_blocks: int, chunk: int, width: int, bs: int, mode: str, 
 @pytest.mark.parametrize("n_blocks,chunk", SPLIT_SHAPES)
 @pytest.mark.parametrize("bs", [4])
 @pytest.mark.parametrize("mode", ["random", "boundary", "ragged", "dead"])
-def test_block_topk_split_path_matches_torch_topk(n_blocks: int, chunk: int, bs: int, mode: str):
+def test_block_topk_split_path_matches_torch_topk(
+    n_blocks: int, chunk: int, bs: int, mode: str
+):
     from freetoken.kernel.triton.qsa import qsa_block_topk, qsa_block_topk_scratch_width
 
     width = 512
-    assert qsa_block_topk_scratch_width(n_blocks, width) > 0, "case must take the split path"
+    assert qsa_block_topk_scratch_width(n_blocks, width) > 0, (
+        "case must take the split path"
+    )
     assert _split_chunk(n_blocks, width) == chunk
     logits, visible = _split_topk_case(
         n_blocks, chunk, width, bs, mode, seed=n_blocks + bs + len(mode)
@@ -390,12 +471,14 @@ def test_block_topk_split_path_matches_torch_topk(n_blocks: int, chunk: int, bs:
     qsa_block_topk(logits, visible, blocks)
 
     torch.testing.assert_close(
-        blocks.sort(-1).values, _torch_topk_blocks(logits, visible, width).sort(-1).values
+        blocks.sort(-1).values,
+        _torch_topk_blocks(logits, visible, width).sort(-1).values,
     )
     # Tie determinism: the winners are the exact set the lowest-column-first policy names,
     # including the ties that straddle a chunk boundary.
     torch.testing.assert_close(
-        blocks.sort(-1).values, _policy_topk_blocks(logits, visible, width).sort(-1).values
+        blocks.sort(-1).values,
+        _policy_topk_blocks(logits, visible, width).sort(-1).values,
     )
     live = (blocks >= 0).sum(-1)
     ranks = torch.arange(width, device=blocks.device)
@@ -432,7 +515,11 @@ def test_block_topk_split_path_replays_in_a_cuda_graph(preallocated: bool):
     with torch.cuda.graph(graph):
         qsa_block_topk(logits, visible, blocks, scratch)
 
-    for lengths in ([columns] * rows, [4096, 40000, 0, 65535], [1, 4097, 8192, columns]):
+    for lengths in (
+        [columns] * rows,
+        [4096, 40000, 0, 65535],
+        [1, 4097, 8192, columns],
+    ):
         logits.normal_()
         visible.copy_(torch.tensor(lengths, dtype=torch.int32, device=device))
         blocks.fill_(0)
@@ -448,14 +535,19 @@ def test_block_topk_split_path_cost_tracks_live_blocks():
 
     # enough rows that the live splits fill the card, so their work outweighs the launch floor
     rows, columns, width = 8, 262144, 512
-    assert qsa_block_topk_scratch_width(columns, width) > 0, "case must take the split path"
+    assert qsa_block_topk_scratch_width(columns, width) > 0, (
+        "case must take the split path"
+    )
     chunk = _split_chunk(columns, width)
     device = torch.device("cuda")
     logits = torch.randn(rows, columns, device=device)
     visible = torch.full((rows,), columns, dtype=torch.int32, device=device)
     blocks = torch.empty(rows, width, dtype=torch.int32, device=device)
     scratch = torch.empty(
-        rows, qsa_block_topk_scratch_width(columns, width), dtype=torch.int32, device=device
+        rows,
+        qsa_block_topk_scratch_width(columns, width),
+        dtype=torch.int32,
+        device=device,
     )
 
     side = torch.cuda.Stream()
@@ -481,7 +573,9 @@ def test_block_topk_split_path_cost_tracks_live_blocks():
         return best
 
     full, short = replay_us(columns), replay_us(chunk)
-    assert full > 2.0 * short, f"{columns} live {full:.1f}us vs {chunk} live {short:.1f}us"
+    assert full > 2.0 * short, (
+        f"{columns} live {full:.1f}us vs {chunk} live {short:.1f}us"
+    )
 
 
 @requires_cuda
@@ -518,22 +612,46 @@ def test_sparse_attention_reads_quantized_kv(fmt_name: str):
     # rows of different magnitude, so a scale read from the wrong slot changes the result
     gain = torch.logspace(-1, 1, slots, device=device)[:, None]
     k = (torch.randn(slots, kv_heads * dim, device=device) * gain).to(torch.bfloat16)
-    v = (torch.randn(slots, kv_heads * dim, device=device) * gain.flip(0)).to(torch.bfloat16)
-    k_cache = torch.zeros(slots, kv_heads, dim, device=device, dtype=fmt.elem_store_dtype)
+    v = (torch.randn(slots, kv_heads * dim, device=device) * gain.flip(0)).to(
+        torch.bfloat16
+    )
+    k_cache = torch.zeros(
+        slots, kv_heads, dim, device=device, dtype=fmt.elem_store_dtype
+    )
     v_cache = torch.zeros_like(k_cache)
-    k_scale = torch.zeros(slots, kv_heads, 1, device=device, dtype=fmt.scale_store_dtype)
+    k_scale = torch.zeros(
+        slots, kv_heads, 1, device=device, dtype=fmt.scale_store_dtype
+    )
     v_scale = torch.zeros_like(k_scale)
-    store_kv_rows(fmt, k, v, torch.arange(slots, device=device, dtype=torch.int32), k_cache, v_cache, k_scale, v_scale)
+    store_kv_rows(
+        fmt,
+        k,
+        v,
+        torch.arange(slots, device=device, dtype=torch.int32),
+        k_cache,
+        v_cache,
+        k_scale,
+        v_scale,
+    )
 
     block_table = torch.randperm(pages, device=device).to(torch.int32).view(1, pages)
     token_to_req = torch.zeros(rows, device=device, dtype=torch.int32)
-    indices = torch.stack([torch.randperm(slots, device=device)[:topk] for _ in range(rows)]).to(torch.int32)
+    indices = torch.stack(
+        [torch.randperm(slots, device=device)[:topk] for _ in range(rows)]
+    ).to(torch.int32)
     indices[:, -5:] = -1
     q = torch.randn(rows, q_heads, dim, device=device, dtype=torch.bfloat16)
 
     out = qsa_sparse_paged_attention(
-        q, k_cache.view(pages, PAGE_SIZE, kv_heads, dim), v_cache.view(pages, PAGE_SIZE, kv_heads, dim),
-        indices, block_table, token_to_req, kv_format=fmt, k_scale=k_scale, v_scale=v_scale,
+        q,
+        k_cache.view(pages, PAGE_SIZE, kv_heads, dim),
+        v_cache.view(pages, PAGE_SIZE, kv_heads, dim),
+        indices,
+        block_table,
+        token_to_req,
+        kv_format=fmt,
+        k_scale=k_scale,
+        v_scale=v_scale,
     )
 
     def dequantize(codes, scale):
@@ -552,4 +670,6 @@ def test_sparse_attention_reads_quantized_kv(fmt_name: str):
             keys = k_ref[live, head // group]
             logits = (q[row, head].float() @ keys.T) * dim**-0.5
             expected[row, head] = logits.softmax(-1) @ v_ref[live, head // group]
-    torch.testing.assert_close(out.float(), expected, atol=2e-2 * expected.abs().max().item(), rtol=2e-2)
+    torch.testing.assert_close(
+        out.float(), expected, atol=2e-2 * expected.abs().max().item(), rtol=2e-2
+    )

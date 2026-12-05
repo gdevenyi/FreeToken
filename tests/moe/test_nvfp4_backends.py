@@ -36,11 +36,30 @@ H, I = 256, 128  # hidden, moe intermediate
 TOPK = 2
 
 _E2M1 = torch.tensor(
-    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+    [
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        3.0,
+        4.0,
+        6.0,
+        -0.0,
+        -0.5,
+        -1.0,
+        -1.5,
+        -2.0,
+        -3.0,
+        -4.0,
+        -6.0,
+    ]
 )
 
 
-def _dequant_ref(packed: torch.Tensor, scale: torch.Tensor, row_global: torch.Tensor) -> torch.Tensor:
+def _dequant_ref(
+    packed: torch.Tensor, scale: torch.Tensor, row_global: torch.Tensor
+) -> torch.Tensor:
     """[N, K//2] u8 + [N, K//16] e4m3 + [N] global -> [N, K] fp32 (low nibble first)."""
     n, k2 = packed.shape
     codes = torch.stack([packed & 0xF, packed >> 4], dim=-1).view(n, 2 * k2).long()
@@ -49,7 +68,9 @@ def _dequant_ref(packed: torch.Tensor, scale: torch.Tensor, row_global: torch.Te
     return w * s * row_global.float().unsqueeze(1)
 
 
-def _make_native_sources(device: torch.device, seed: int = 0) -> dict[str, list[torch.Tensor]]:
+def _make_native_sources(
+    device: torch.device, seed: int = 0
+) -> dict[str, list[torch.Tensor]]:
     """Random ModelOpt-style banks, CPU pinned, with one expert whose w1/w3 globals differ.
 
     One flat ``[L*E, ...]`` RNG draw (so seeding is unaffected) split into L
@@ -85,14 +106,18 @@ def _assert_close(out: torch.Tensor, ref: torch.Tensor) -> None:
     torch.testing.assert_close(out.float(), ref, rtol=3e-2, atol=tol)
 
 
-def _swigluoai_ref(h: torch.Tensor, alpha: float = 1.702, limit: float = 7.0) -> torch.Tensor:
+def _swigluoai_ref(
+    h: torch.Tensor, alpha: float = 1.702, limit: float = 7.0
+) -> torch.Tensor:
     """MiniMax-M3 / gpt-oss clamped swiglu over UNINTERLEAVED [gate; up] halves."""
     gate = h[:I].clamp(max=limit)
     up = h[I:].clamp(-limit, limit)
     return gate * torch.sigmoid(gate * alpha) * (up + 1.0)
 
 
-def _ref_moe(sources, layer_id, hidden, topk_weights, topk_ids, activation="silu") -> torch.Tensor:
+def _ref_moe(
+    sources, layer_id, hidden, topk_weights, topk_ids, activation="silu"
+) -> torch.Tensor:
     """Dequant + dense per-token reference for the gated MoE (silu or swigluoai)."""
     out = torch.zeros(hidden.shape, dtype=torch.float32, device=hidden.device)
     x = hidden.float()
@@ -122,25 +147,44 @@ def _bound_layer(kernel: str):
     """An NVFP4 offload layer with ``kernel`` bound, as the engine binds it."""
     from freetoken.distributed import set_tp_info, try_get_tp_info
     from freetoken.layers.moe import OffloadMoELayer
-    from freetoken.layers.quantization import QuantBackend, QuantConfig, set_quant_backend
+    from freetoken.layers.quantization import (
+        QuantBackend,
+        QuantConfig,
+        set_quant_backend,
+    )
 
     if try_get_tp_info() is None:
         set_tp_info(0, 1)
     set_quant_backend(QuantBackend.parse(f"moe.nvfp4={kernel}"))
-    quant = QuantConfig.from_hf({"quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4", "ignore": ["lm_head"]}})
-    return OffloadMoELayer(0, E, TOPK, H, I, quant_config=quant, prefix="model.layers.0.mlp.experts")
+    quant = QuantConfig.from_hf(
+        {
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "NVFP4",
+                "ignore": ["lm_head"],
+            }
+        }
+    )
+    return OffloadMoELayer(
+        0, E, TOPK, H, I, quant_config=quant, prefix="model.layers.0.mlp.experts"
+    )
 
 
 def _pieces(sources):
     for layer_id in range(L):
-        yield layer_id, 0, E, {
-            "gate_up": sources["gate_up_packed"][layer_id],
-            "gate_up_scale": sources["gate_up_scale"][layer_id],
-            "gate_up_global": sources["gate_up_global"][layer_id],
-            "down": sources["down_packed"][layer_id],
-            "down_scale": sources["down_scale"][layer_id],
-            "down_global": sources["down_global"][layer_id],
-        }
+        yield (
+            layer_id,
+            0,
+            E,
+            {
+                "gate_up": sources["gate_up_packed"][layer_id],
+                "gate_up_scale": sources["gate_up_scale"][layer_id],
+                "gate_up_global": sources["gate_up_global"][layer_id],
+                "down": sources["down_packed"][layer_id],
+                "down_scale": sources["down_scale"][layer_id],
+                "down_global": sources["down_global"][layer_id],
+            },
+        )
 
 
 def _packed_cache(device, kernel: str, *, seed=0, cache_size=S, prefill_overlap=False):
@@ -168,7 +212,9 @@ def _packed_cache(device, kernel: str, *, seed=0, cache_size=S, prefill_overlap=
 
 
 def _marlin_cache(device, *, cache_size=S, prefill_overlap=False):
-    return _packed_cache(device, "marlin", cache_size=cache_size, prefill_overlap=prefill_overlap)
+    return _packed_cache(
+        device, "marlin", cache_size=cache_size, prefill_overlap=prefill_overlap
+    )
 
 
 @cuda
@@ -192,8 +238,17 @@ def test_marlin_prefill_matches_dequant_reference():
     g1, g2 = cache.alphas_for_layer(0)
     gu_p, gu_s, dn_p, dn_s = cache.stage_views(0, 0)
     out = marlin_fused_experts(
-        hidden, gu_p, gu_s, g1, dn_p, dn_s, g2,
-        topk_weights, topk_ids, "silu", False,
+        hidden,
+        gu_p,
+        gu_s,
+        g1,
+        dn_p,
+        dn_s,
+        g2,
+        topk_weights,
+        topk_ids,
+        "silu",
+        False,
     )
     _assert_close(out, ref)
 
@@ -219,8 +274,17 @@ def test_marlin_decode_matches_dequant_reference_after_prefill_stomp():
         g1, g2 = cache.alphas_for_slots(layer_id)
         gu_p, gu_s, dn_p, dn_s = cache.pool_bank_views(layer_id)
         out = marlin_fused_experts(
-            hidden, gu_p, gu_s, g1, dn_p, dn_s, g2,
-            topk_weights, ids, "silu", False,
+            hidden,
+            gu_p,
+            gu_s,
+            g1,
+            dn_p,
+            dn_s,
+            g2,
+            topk_weights,
+            ids,
+            "silu",
+            False,
         )
         _assert_close(out, ref)
 
@@ -264,8 +328,17 @@ def test_marlin_overlap_prefill_matches_dequant_reference():
         g1, g2 = cache.alphas_for_layer(layer_id)
         ref = _ref_moe(ref_sources, layer_id, hidden, topk_weights, topk_ids)
         out = marlin_fused_experts(
-            hidden, gu_p, gu_s, g1, dn_p, dn_s, g2,
-            topk_weights, topk_ids, "silu", False,
+            hidden,
+            gu_p,
+            gu_s,
+            g1,
+            dn_p,
+            dn_s,
+            g2,
+            topk_weights,
+            topk_ids,
+            "silu",
+            False,
         )
         _assert_close(out, ref)
         cache.release_prefill_layer(layer_id)
@@ -278,13 +351,24 @@ def test_marlin_overlap_prefill_matches_dequant_reference():
     ids = torch.tensor([[3, 5]], dtype=torch.int32, device=device)
     ref = _ref_moe(ref_sources, 0, dec_hidden, dec_weights, ids)
     cache.ensure_experts(0, ids)
-    assert int(cache.num_indices.item()) == 2, "stale slot mappings survived the prefetch"
+    assert int(cache.num_indices.item()) == 2, (
+        "stale slot mappings survived the prefetch"
+    )
     cache.copy_missing()
     g1, g2 = cache.alphas_for_slots(0)
     gu_p, gu_s, dn_p, dn_s = cache.pool_bank_views(0)
     out = marlin_fused_experts(
-        dec_hidden, gu_p, gu_s, g1, dn_p, dn_s, g2,
-        dec_weights, ids, "silu", False,
+        dec_hidden,
+        gu_p,
+        gu_s,
+        g1,
+        dn_p,
+        dn_s,
+        g2,
+        dec_weights,
+        ids,
+        "silu",
+        False,
     )
     _assert_close(out, ref)
 
@@ -321,8 +405,18 @@ def test_triton_overlap_prefill_matches_dequant_reference():
         gu_p, gu_s, gu_g, dn_p, dn_s, dn_g = cache.wait_prefill_layer(layer_id)
         ref = _ref_moe(sources, layer_id, hidden, topk_weights, topk_ids)
         out = fused_experts_nvfp4(
-            hidden.clone(), gu_p, gu_s, gu_g, dn_p, dn_s, dn_g,
-            topk_weights, topk_ids, E, "silu", False,
+            hidden.clone(),
+            gu_p,
+            gu_s,
+            gu_g,
+            dn_p,
+            dn_s,
+            dn_g,
+            topk_weights,
+            topk_ids,
+            E,
+            "silu",
+            False,
         )
         _assert_close(out, ref)
         cache.release_prefill_layer(layer_id)
@@ -349,20 +443,36 @@ def test_triton_swigluoai_matches_dequant_reference():
     banks = [
         sources[name][layer_id].to(device)
         for name in (
-            "gate_up_packed", "gate_up_scale", "gate_up_global",
-            "down_packed", "down_scale", "down_global",
+            "gate_up_packed",
+            "gate_up_scale",
+            "gate_up_global",
+            "down_packed",
+            "down_scale",
+            "down_global",
         )
     ]
-    ref = _ref_moe(sources, layer_id, hidden, topk_weights, topk_ids, activation="swigluoai")
+    ref = _ref_moe(
+        sources, layer_id, hidden, topk_weights, topk_ids, activation="swigluoai"
+    )
     out = fused_experts_nvfp4(
-        hidden.clone(), *banks, topk_weights, topk_ids, E, "swigluoai", False, 1.702, 7.0
+        hidden.clone(),
+        *banks,
+        topk_weights,
+        topk_ids,
+        E,
+        "swigluoai",
+        False,
+        1.702,
+        7.0,
     )
     _assert_close(out, ref)
 
     dec_hidden = hidden[:1]
     dec_ids = topk_ids[:1]
     dec_weights = topk_weights[:1]
-    ref = _ref_moe(sources, layer_id, dec_hidden, dec_weights, dec_ids, activation="swigluoai")
+    ref = _ref_moe(
+        sources, layer_id, dec_hidden, dec_weights, dec_ids, activation="swigluoai"
+    )
     out = fused_experts_decode_nvfp4_marlin(
         dec_hidden, *banks, dec_weights, dec_ids, "swigluoai", False, 1.702, 7.0
     )
@@ -370,48 +480,131 @@ def test_triton_swigluoai_matches_dequant_reference():
 
 
 @cuda
-@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0), reason="needs sm_120")
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((12, 0), (8, 9)),
+    reason="needs sm_89 or sm_120",
+)
 @pytest.mark.parametrize("hidden_size,inter", [(256, 128), (384, 192)])
 @pytest.mark.parametrize("block_m", [64, 128])
-def test_triton_prefill_routes_to_gluon_on_sm120(monkeypatch, hidden_size, inter, block_m):
-    """Both prefill GEMMs go to the Gluon kernel and match the Triton kernel: persistent (BLOCK_SIZE_M 64) and not (128), 256- and 128-row tiles, K % 256 == 0 and not."""
+def test_triton_prefill_routes_to_gluon(monkeypatch, hidden_size, inter, block_m):
+    """Both prefill GEMMs go to the Gluon kernel and match the Triton kernel across BLOCK_SIZE_M 64 / 128 and K % 256 == 0 or not."""
     import freetoken.moe.fused_nvfp4 as fused_nvfp4
     from freetoken.kernel import gluon, nvfp4_moe
 
     if not gluon.available():
-        pytest.skip(f"Gluon is off or needs Triton {'.'.join(map(str, gluon.TRITON_VERSION))}")
-    from freetoken.kernel.gluon.nvfp4.moe import sm120
+        pytest.skip(
+            f"Gluon is off or needs Triton {'.'.join(map(str, gluon.TRITON_VERSION))}"
+        )
+    gluon_mod = nvfp4_moe._gluon_prefill(0)
+    assert gluon_mod is not None
 
-    # the GPU class picks BLOCK_SIZE_M from tokens per expert; pin it so every sm_120 class runs both kernel modes
+    # the GPU class picks BLOCK_SIZE_M from tokens per expert; pin it so every GPU class runs both kernel modes
     config = nvfp4_moe.prefill_config
-    monkeypatch.setattr(nvfp4_moe, "prefill_config", lambda *args: {**config(*args), "BLOCK_SIZE_M": block_m})
+    monkeypatch.setattr(
+        nvfp4_moe,
+        "prefill_config",
+        lambda *args: {**config(*args), "BLOCK_SIZE_M": block_m},
+    )
 
     device = torch.device("cuda")
     g = torch.Generator(device=device).manual_seed(0)
 
     def bank(n, k):
-        packed = torch.randint(0, 256, (E, n, k // 2), dtype=torch.uint8, device=device, generator=g)
-        scale = (torch.rand(E, n, k // 16, device=device, generator=g) + 0.25).to(torch.float8_e4m3fn)
+        packed = torch.randint(
+            0, 256, (E, n, k // 2), dtype=torch.uint8, device=device, generator=g
+        )
+        scale = (torch.rand(E, n, k // 16, device=device, generator=g) + 0.25).to(
+            torch.float8_e4m3fn
+        )
         return packed, scale, torch.rand(E, n, device=device, generator=g) + 0.5
 
     banks = (*bank(2 * inter, hidden_size), *bank(hidden_size, inter))
     M = 1024
-    hidden = torch.randn(M, hidden_size, dtype=torch.bfloat16, device=device, generator=g) / 4
-    topk_ids = torch.randint(0, E, (M, TOPK), dtype=torch.int32, device=device, generator=g)
+    hidden = (
+        torch.randn(M, hidden_size, dtype=torch.bfloat16, device=device, generator=g)
+        / 4
+    )
+    topk_ids = torch.randint(
+        0, E, (M, TOPK), dtype=torch.int32, device=device, generator=g
+    )
     topk_weights = torch.rand(M, TOPK, device=device, generator=g)
 
     calls = []
-    gluon_gemm = sm120.prefill_gemm
+    gluon_gemm = gluon_mod.prefill_gemm
 
     def counted(*args):
         calls.append(args)
         return gluon_gemm(*args)
 
-    monkeypatch.setattr(sm120, "prefill_gemm", counted)
-    out = fused_nvfp4.fused_experts_nvfp4(hidden.clone(), *banks, topk_weights, topk_ids, E)
+    monkeypatch.setattr(gluon_mod, "prefill_gemm", counted)
+    out = fused_nvfp4.fused_experts_nvfp4(
+        hidden.clone(), *banks, topk_weights, topk_ids, E
+    )
     assert len(calls) == 2
     monkeypatch.setattr(nvfp4_moe, "_gluon_prefill", lambda device_index: None)
     ref = fused_nvfp4.fused_experts_nvfp4(hidden, *banks, topk_weights, topk_ids, E)
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2 * float(ref.abs().max()))
+
+
+@cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((12, 0), (8, 9)),
+    reason="needs sm_89 or sm_120",
+)
+@pytest.mark.parametrize("all_inactive", [False, True])
+def test_gluon_prefill_handles_ep_inactive_routes(monkeypatch, all_inactive):
+    """EP=2 passes topk_ids == -1 with has_inactive=True; Gluon sm89/sm120 must match Triton cleanly."""
+    import freetoken.moe.fused_nvfp4 as fused_nvfp4
+    from freetoken.kernel import gluon, nvfp4_moe
+
+    if not gluon.available():
+        pytest.skip("Gluon unavailable")
+    config = nvfp4_moe.prefill_config
+    monkeypatch.setattr(
+        nvfp4_moe,
+        "prefill_config",
+        lambda *args: {**config(*args), "BLOCK_SIZE_M": 64},
+    )
+
+    device = torch.device("cuda")
+    g = torch.Generator(device=device).manual_seed(42)
+    hidden_size, inter, M = 256, 128, 512
+
+    def bank(n, k):
+        packed = torch.randint(
+            0, 256, (E, n, k // 2), dtype=torch.uint8, device=device, generator=g
+        )
+        scale = (torch.rand(E, n, k // 16, device=device, generator=g) + 0.25).to(
+            torch.float8_e4m3fn
+        )
+        return packed, scale, torch.rand(E, n, device=device, generator=g) + 0.5
+
+    banks = (*bank(2 * inter, hidden_size), *bank(hidden_size, inter))
+    hidden = (
+        torch.randn(M, hidden_size, dtype=torch.bfloat16, device=device, generator=g)
+        / 4
+    )
+    if all_inactive:
+        topk_ids = torch.full((M, TOPK), -1, dtype=torch.int32, device=device)
+    else:
+        topk_ids = torch.randint(
+            0, E, (M, TOPK), dtype=torch.int32, device=device, generator=g
+        )
+        topk_ids[topk_ids >= E // 2] = -1
+    topk_weights = torch.rand(M, TOPK, device=device, generator=g)
+
+    out = fused_nvfp4.fused_experts_nvfp4(
+        hidden.clone(), *banks, topk_weights, topk_ids, E, has_inactive=True
+    )
+    if all_inactive:
+        assert torch.count_nonzero(out) == 0
+        return
+    monkeypatch.setattr(nvfp4_moe, "_gluon_prefill", lambda device_index: None)
+    ref = fused_nvfp4.fused_experts_nvfp4(
+        hidden, *banks, topk_weights, topk_ids, E, has_inactive=True
+    )
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2 * float(ref.abs().max()))
 
 
@@ -422,7 +615,9 @@ def _round_e2m1(v: torch.Tensor) -> torch.Tensor:
     hi = torch.searchsorted(grid, a.contiguous()).clamp(max=7)
     lo = (hi - 1).clamp(min=0)
     d_lo, d_hi = a - grid[lo], grid[hi] - a
-    code = torch.where(d_lo < d_hi, lo, torch.where(d_hi < d_lo, hi, torch.where(lo % 2 == 0, lo, hi)))
+    code = torch.where(
+        d_lo < d_hi, lo, torch.where(d_hi < d_lo, hi, torch.where(lo % 2 == 0, lo, hi))
+    )
     return torch.copysign(grid[code], v)
 
 
@@ -431,27 +626,46 @@ def _nvfp4_qdq(x: torch.Tensor, g: float) -> torch.Tensor:
     xb = x.float().view(x.shape[0], -1, 16)
     # fp32 scalar math like the kernels: a one-ulp difference in 6 * g can flip an e4m3 block scale
     g = torch.tensor(g, dtype=torch.float32, device=x.device)
-    sf = ((xb.abs().amax(-1) / (6.0 * g)).to(torch.float8_e4m3fn).float() * g).unsqueeze(-1)
+    sf = (
+        (xb.abs().amax(-1) / (6.0 * g)).to(torch.float8_e4m3fn).float() * g
+    ).unsqueeze(-1)
     inv = torch.where(sf > 0, 1.0 / sf, torch.zeros_like(sf))
     return (_round_e2m1(xb * inv) * sf).view_as(x)
 
 
-def _gated_ref(h: torch.Tensor, activation: str, inter: int, alpha: float, limit: float) -> torch.Tensor:
+def _gated_ref(
+    h: torch.Tensor, activation: str, inter: int, alpha: float, limit: float
+) -> torch.Tensor:
     gate, up = h[:, :inter], h[:, inter:]
     if activation == "gelu_tanh":
         return torch.nn.functional.gelu(gate, approximate="tanh") * up
     if activation in ("swiglu_clamp", "swigluoai"):
         gate = gate.clamp(max=limit)
-        return gate * torch.sigmoid(alpha * gate) * (up.clamp(-limit, limit) + (activation == "swigluoai"))
+        return (
+            gate
+            * torch.sigmoid(alpha * gate)
+            * (up.clamp(-limit, limit) + (activation == "swigluoai"))
+        )
     return torch.nn.functional.silu(gate) * up
 
 
 @cuda
-@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0), reason="needs sm_120")
-@pytest.mark.parametrize("hidden_size,inter,activation,tokens", [
-    (256, 128, "silu", 256), (320, 192, "gelu_tanh", 1024), (512, 1024, "swiglu_clamp", 256), (256, 128, "swigluoai", 256),
-])
-def test_w4a4_prefill_matches_nvfp4_activation_reference(hidden_size, inter, activation, tokens):
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+    reason="needs sm_120",
+)
+@pytest.mark.parametrize(
+    "hidden_size,inter,activation,tokens",
+    [
+        (256, 128, "silu", 256),
+        (320, 192, "gelu_tanh", 1024),
+        (512, 1024, "swiglu_clamp", 256),
+        (256, 128, "swigluoai", 256),
+    ],
+)
+def test_w4a4_prefill_matches_nvfp4_activation_reference(
+    hidden_size, inter, activation, tokens
+):
     """The w4a4 kernel from checkpoint pieces to the prefill output, against a torch emulation of the same NVFP4 activation rounding.
 
     Covers 256- / 128-row gated tiles, K % 256 != 0 in both GEMMs, the persistent down GEMM (I < 1024) and the other one, BLOCK_SIZE_M 64 and 128.
@@ -465,18 +679,28 @@ def test_w4a4_prefill_matches_nvfp4_activation_reference(hidden_size, inter, act
     device = torch.device("cuda")
     if not nvfp4_moe.w4a4_available(device.index or 0):
         pytest.skip("the W4A4 Gluon kernels need Triton's Gluon on sm_120")
-    alpha, limit = (1.5, 2.0) if activation in ("swiglu_clamp", "swigluoai") else (1.0, None)
+    alpha, limit = (
+        (1.5, 2.0) if activation in ("swiglu_clamp", "swigluoai") else (1.0, None)
+    )
     g = torch.Generator(device=device).manual_seed(0)
 
     def bank(n, k):
-        packed = torch.randint(0, 256, (E, n, k // 2), dtype=torch.uint8, device=device, generator=g)
-        scale = (torch.rand(E, n, k // 16, device=device, generator=g) + 0.25).to(torch.float8_e4m3fn)
+        packed = torch.randint(
+            0, 256, (E, n, k // 2), dtype=torch.uint8, device=device, generator=g
+        )
+        scale = (torch.rand(E, n, k // 16, device=device, generator=g) + 0.25).to(
+            torch.float8_e4m3fn
+        )
         return packed, scale, torch.rand(E, n, device=device, generator=g) * 0.02 + 0.01
 
     gu, gus, gug = bank(2 * inter, hidden_size)
     dn, dns, dng = bank(hidden_size, inter)
-    hidden = torch.randn(tokens, hidden_size, dtype=torch.bfloat16, device=device, generator=g)
-    topk_ids = torch.randint(0, E, (tokens, TOPK), dtype=torch.int32, device=device, generator=g)
+    hidden = torch.randn(
+        tokens, hidden_size, dtype=torch.bfloat16, device=device, generator=g
+    )
+    topk_ids = torch.randint(
+        0, E, (tokens, TOPK), dtype=torch.int32, device=device, generator=g
+    )
     topk_weights = torch.rand(tokens, TOPK, device=device, generator=g)
 
     # static scales near a calibration's amax / (6 * 448), off by an irrational factor: with amax / 2688 itself many values sit exactly on an
@@ -486,27 +710,67 @@ def test_w4a4_prefill_matches_nvfp4_activation_reference(hidden_size, inter, act
     w_gu = torch.stack([_dequant_ref(gu[e], gus[e], gug[e]) for e in range(E)])
     w_dn = torch.stack([_dequant_ref(dn[e], dns[e], dng[e]) for e in range(E)])
     routes = topk_ids.reshape(-1).long()
-    h = torch.bmm(w_gu[routes], xq.repeat_interleave(TOPK, 0).unsqueeze(-1)).squeeze(-1).bfloat16().float()
+    h = (
+        torch.bmm(w_gu[routes], xq.repeat_interleave(TOPK, 0).unsqueeze(-1))
+        .squeeze(-1)
+        .bfloat16()
+        .float()
+    )
     act = _gated_ref(h, activation, inter, alpha, limit or 0.0).bfloat16().float()
     g2 = float(act.abs().max()) / 2688 * math.pi / 3
     ref = torch.bmm(w_dn[routes], _nvfp4_qdq(act, g2).unsqueeze(-1)).squeeze(-1)
     ref = (ref * topk_weights.reshape(-1, 1)).view(tokens, TOPK, hidden_size).sum(1)
 
     def input_scale(top):
-        return torch.full((E, 1), top, device=device).index_fill_(0, torch.tensor([1, 2], device=device), top / 2)
+        return torch.full((E, 1), top, device=device).index_fill_(
+            0, torch.tensor([1, 2], device=device), top / 2
+        )
 
-    pieces = {"gate_up": gu, "gate_up_scale": gus, "gate_up_global": gug, "down": dn, "down_scale": dns, "down_global": dng,
-              "gate_input": input_scale(g1), "up_input": input_scale(g1).roll(1, 0), "down_input": input_scale(g2)}
-    cfg = MoEConfig(num_experts=E, hidden=hidden_size, intermediate=inter, top_k=TOPK, activation=activation, alpha=alpha, limit=limit)
+    pieces = {
+        "gate_up": gu,
+        "gate_up_scale": gus,
+        "gate_up_global": gug,
+        "down": dn,
+        "down_scale": dns,
+        "down_global": dng,
+        "gate_input": input_scale(g1),
+        "up_input": input_scale(g1).roll(1, 0),
+        "down_input": input_scale(g2),
+    }
+    cfg = MoEConfig(
+        num_experts=E,
+        hidden=hidden_size,
+        intermediate=inter,
+        top_k=TOPK,
+        activation=activation,
+        alpha=alpha,
+        limit=limit,
+    )
     kernel = W4a4Nvfp4MoEKernel()
     layout = kernel.layout(cfg)
-    banks = {role: torch.empty((E, *spec.shape), dtype=spec.dtype, device=device) for role, spec in layout.items() if not spec.resident}
+    banks = {
+        role: torch.empty((E, *spec.shape), dtype=spec.dtype, device=device)
+        for role, spec in layout.items()
+        if not spec.resident
+    }
     alphas = kernel.pack(pieces, cfg, banks)
-    view = ExpertView(banks, n=E, alphas=(alphas["gate_up_alpha"], alphas["down_alpha"]))
-    layer = SimpleNamespace(activation=activation, alpha=alpha, limit=limit, apply_router_weight_on_input=False)
+    view = ExpertView(
+        banks, n=E, alphas=(alphas["gate_up_alpha"], alphas["down_alpha"])
+    )
+    layer = SimpleNamespace(
+        activation=activation,
+        alpha=alpha,
+        limit=limit,
+        apply_router_weight_on_input=False,
+    )
     out = kernel.apply(layer, hidden, topk_weights, topk_ids, view, is_prefill=True)
-    assert torch.equal(alphas["gate_up_alpha"], torch.maximum(pieces["gate_input"], pieces["up_input"]).squeeze(1))
-    torch.testing.assert_close(out.float(), ref, rtol=1e-2, atol=1e-2 * float(ref.abs().max()))
+    assert torch.equal(
+        alphas["gate_up_alpha"],
+        torch.maximum(pieces["gate_input"], pieces["up_input"]).squeeze(1),
+    )
+    torch.testing.assert_close(
+        out.float(), ref, rtol=1e-2, atol=1e-2 * float(ref.abs().max())
+    )
 
 
 def _triton_cache(device, *, cache_size=S, prefill_overlap=False):
@@ -577,8 +841,12 @@ def test_triton_decode_marlin_matches_baseline_kernel():
     cache.ensure_experts(0, ids)
     cache.copy_missing()
     banks = cache.pool_bank_views(0)
-    marlin = fused_experts_decode_nvfp4_marlin(hidden, *banks, topk_weights, ids, "silu", False)
-    base = fused_experts_decode_nvfp4_serial(hidden, *banks, topk_weights, ids, "silu", False)
+    marlin = fused_experts_decode_nvfp4_marlin(
+        hidden, *banks, topk_weights, ids, "silu", False
+    )
+    base = fused_experts_decode_nvfp4_serial(
+        hidden, *banks, topk_weights, ids, "silu", False
+    )
     torch.testing.assert_close(marlin.float(), base.float(), rtol=2e-3, atol=2e-3)
 
 
@@ -596,7 +864,9 @@ def _streamed_decode(device, hidden, topk_weights, topk_ids):
 
 @cuda
 @pytest.mark.parametrize(("cache_size", "query_width"), [(1100, None), (E, 3)])
-def test_triton_wide_decode_step_matches_the_streamed_layer_bit_for_bit(monkeypatch, cache_size, query_width):
+def test_triton_wide_decode_step_matches_the_streamed_layer_bit_for_bit(
+    monkeypatch, cache_size, query_width
+):
     """A decode step routing more often than one admission query compiles for loads its distinct
     experts a query at a time: the GEMV over the slots must equal the one over the streamed layer
     exactly, and the statistics must count the step once. The cache of one layer's experts,
@@ -610,7 +880,12 @@ def test_triton_wide_decode_step_matches_the_streamed_layer_bit_for_bit(monkeypa
     torch.manual_seed(16)
     M = 600
     hidden = torch.randn(M, H, dtype=torch.bfloat16, device=device) / 4
-    topk_ids = torch.rand(M, E, device=device).argsort(dim=1)[:, :TOPK].to(torch.int32).contiguous()
+    topk_ids = (
+        torch.rand(M, E, device=device)
+        .argsort(dim=1)[:, :TOPK]
+        .to(torch.int32)
+        .contiguous()
+    )
     topk_weights = torch.rand(M, TOPK, dtype=torch.float32, device=device)
     streamed = _streamed_decode(device, hidden, topk_weights, topk_ids)
 
@@ -618,14 +893,18 @@ def test_triton_wide_decode_step_matches_the_streamed_layer_bit_for_bit(monkeypa
     cache.collect_stats = True
     # earlier steps left the other layer's experts and one of this layer's resident, so slots are not expert ids
     for layer_id, resident in ((0, [7, 6]), (1, [2])):
-        cache.load_experts(layer_id, torch.tensor([resident], dtype=torch.int32, device=device))
+        cache.load_experts(
+            layer_id, torch.tensor([resident], dtype=torch.int32, device=device)
+        )
     stats = cache.lru_stats[1].clone()
     slots = cache.load_experts(1, topk_ids)
     decoded = fused_experts_decode_nvfp4_marlin(
         hidden, *cache.pool_bank_views(1), topk_weights, slots, "silu", False
     )
 
-    assert not torch.equal(slots, topk_ids), "the admission must have mapped expert ids to slots"
+    assert not torch.equal(slots, topk_ids), (
+        "the admission must have mapped expert ids to slots"
+    )
     assert torch.equal(decoded, streamed)
     # one step that met all E experts and missed every one but the resident expert 2
     assert (cache.lru_stats[1] - stats).tolist() == [E, E - 1, 1]
@@ -644,7 +923,12 @@ def test_triton_wide_decode_step_replays_as_a_cuda_graph(monkeypatch):
     torch.manual_seed(17)
     M = 8
     hidden = torch.randn(M, H, dtype=torch.bfloat16, device=device) / 4
-    topk_ids = torch.rand(M, E, device=device).argsort(dim=1)[:, :TOPK].to(torch.int32).contiguous()
+    topk_ids = (
+        torch.rand(M, E, device=device)
+        .argsort(dim=1)[:, :TOPK]
+        .to(torch.int32)
+        .contiguous()
+    )
     topk_weights = torch.rand(M, TOPK, dtype=torch.float32, device=device)
     streamed = _streamed_decode(device, hidden, topk_weights, topk_ids)
 
@@ -653,7 +937,9 @@ def test_triton_wide_decode_step_replays_as_a_cuda_graph(monkeypatch):
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         warm = cache.load_experts(1, topk_ids.clone())
-        fused_experts_decode_nvfp4_marlin(hidden, *cache.pool_bank_views(1), topk_weights, warm, "silu", False)
+        fused_experts_decode_nvfp4_marlin(
+            hidden, *cache.pool_bank_views(1), topk_weights, warm, "silu", False
+        )
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -672,7 +958,10 @@ def test_triton_wide_decode_step_replays_as_a_cuda_graph(monkeypatch):
 def test_b12x_decode_matches_dequant_reference():
     """sm_120 + CUDA>=13 only: the flashinfer b12x W4A16 fused MoE over the slot cache
     vs the dequant reference (skipped on hardware/toolkits where b12x cannot run)."""
-    from freetoken.layers.quantization.moe.nvfp4 import _b12x_unusable_reason, b12x_fused_experts
+    from freetoken.layers.quantization.moe.nvfp4 import (
+        _b12x_unusable_reason,
+        b12x_fused_experts,
+    )
 
     device = torch.device("cuda")
     reason = _b12x_unusable_reason(torch.cuda.get_device_capability(device))
@@ -703,7 +992,9 @@ def test_dummy_nvfp4_banks_match_the_triton_layout():
     from freetoken.moe.expert_banks import build_expert_banks
 
     layer = _bound_layer("triton")
-    banks = build_expert_banks(layer.quant_method, L, None, device=torch.device("cuda"), dummy=True)
+    banks = build_expert_banks(
+        layer.quant_method, L, None, device=torch.device("cuda"), dummy=True
+    )
     expected = {
         "gate_up": ((E, 2 * I, H // 2), torch.uint8),
         "gate_up_scale": ((E, 2 * I, H // 16), torch.float8_e4m3fn),
@@ -734,8 +1025,13 @@ def test_dummy_nvfp4_banks_marlin_pack_gathers_zero_copy():
     assert torch.isfinite(banks.down_alpha.float()).all()
 
     cache = OffloadMoeCache(
-        num_layers=L, num_experts=E, cache_size=S, device=device, quant_format=banks.quant_format,
-        layout=banks.layout, max_slots=layer.quant_method.kernel.max_slots,
+        num_layers=L,
+        num_experts=E,
+        cache_size=S,
+        device=device,
+        quant_format=banks.quant_format,
+        layout=banks.layout,
+        max_slots=layer.quant_method.kernel.max_slots,
     )
     cache.set_bank_sources(banks.sources)
     cache.set_alphas(banks.gate_up_alpha, banks.down_alpha)
@@ -743,7 +1039,9 @@ def test_dummy_nvfp4_banks_marlin_pack_gathers_zero_copy():
     cache.materialize_layer(0)
     cache.copy_missing()
     torch.cuda.synchronize()
-    assert torch.equal(cache.bank_caches["gate_up"][:E].cpu(), banks.sources["gate_up"][0])
+    assert torch.equal(
+        cache.bank_caches["gate_up"][:E].cpu(), banks.sources["gate_up"][0]
+    )
 
 
 @cuda

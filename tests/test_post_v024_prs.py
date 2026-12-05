@@ -473,3 +473,198 @@ def test_non_finite_sampling_fields_return_422_json(field, value, with_anthropic
     err = resp.json()["detail"][0]
     assert err["loc"] == ["body", field]
     assert err["type"] == "finite_number"
+
+
+# --------------------------------------------------------------------------- #
+# PR #925 (adapted): GDN in_proj_ba fold enables under INT8_DENSE + TP=2
+# --------------------------------------------------------------------------- #
+def test_gdn_ba_fold_gate_allows_int8_dense_and_tp2(monkeypatch):
+    from freetoken.layers.linear_attn import gdn
+    from freetoken.layers.quantization.linear.unquantized import TorchLinearKernel
+
+    monkeypatch.setattr(gdn, "_BA_IN_KERNEL", True)
+    op = object.__new__(gdn.GatedDeltaNet)
+    op._split_in_proj = False
+    op._dynamic_fp8 = False
+    op._int8_dense = True
+    op.num_v_heads = 48
+    op._local_num_v_heads = 24
+    # Pretend tensor is on CUDA? On CPU we expect ONLY the cpu-device rejection, NOT split/shape rejection!
+    op.in_proj_ba = SimpleNamespace(
+        weight=torch.zeros(48, 2560, dtype=torch.bfloat16),
+        bias=None,
+        quant_method=SimpleNamespace(kernel=TorchLinearKernel()),
+    )
+    op._ba_weight = False
+    op._ba_off = None
+    assert op._ba_weight_off(2560) == "the b|a weight is on cpu"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gdn_ba_fold_tp2_cuda_exact_and_graph():
+    from freetoken.kernel.fla import fused_sigmoid_gating_delta_rule_update as fused
+    from freetoken.layers.linear_attn import gdn
+    from freetoken.layers.quantization.linear.unquantized import TorchLinearKernel
+
+    dev = torch.device("cuda")
+    h, hv, dim, hidden, bs, steps = 8, 24, 128, 2560, 2, 5
+    tokens = bs * steps
+    gen = torch.Generator(device=dev).manual_seed(17)
+    x = (
+        torch.randint(-8, 9, (tokens, hidden), device=dev, generator=gen) * 2.0**-4
+    ).to(torch.bfloat16)
+    w = (
+        torch.randint(-8, 9, (2 * hv, hidden), device=dev, generator=gen) * 2.0**-6
+    ).to(torch.bfloat16)
+    ba_ref = (x.double() @ w.double().t()).float().to(torch.bfloat16)
+
+    op = object.__new__(gdn.GatedDeltaNet)
+    op._split_in_proj = False
+    op._dynamic_fp8 = False
+    op._int8_dense = True
+    op.num_v_heads = 48
+    op._local_num_v_heads = hv
+    op.in_proj_ba = SimpleNamespace(
+        weight=w,
+        bias=None,
+        quant_method=SimpleNamespace(kernel=TorchLinearKernel()),
+    )
+    op._ba_weight = False
+    op._ba_off = None
+    assert op._ba_weight_off(hidden) is None
+    assert op._ba_weight_in_kernel(x) is w
+
+    q = (torch.randn(1, tokens, h, dim, device=dev, generator=gen) * 0.5).to(
+        torch.bfloat16
+    )
+    k = (torch.randn(1, tokens, h, dim, device=dev, generator=gen) * 0.5).to(
+        torch.bfloat16
+    )
+    v = (torch.randn(1, tokens, hv, dim, device=dev, generator=gen) * 0.5).to(
+        torch.bfloat16
+    )
+    a_log = torch.randn(hv, device=dev, generator=gen) * 0.1
+    dt_bias = torch.randn(hv, device=dev, generator=gen) * 0.1
+    state0 = torch.randn(bs + 1, hv, dim, dim, device=dev, generator=gen) * 0.1
+    idx = torch.arange(bs, dtype=torch.int32, device=dev)
+    cu = torch.arange(bs + 1, dtype=torch.int32, device=dev) * steps
+
+    s_ref = state0.clone()
+    out_ref = fused(
+        A_log=a_log,
+        a=ba_ref[:, hv:],
+        dt_bias=dt_bias,
+        softplus_beta=1.0,
+        softplus_threshold=20.0,
+        q=q,
+        k=k,
+        v=v,
+        b=ba_ref[:, :hv],
+        initial_state_source=s_ref,
+        initial_state_indices=idx,
+        scale=dim**-0.5,
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu,
+        disable_state_update=True,
+    )
+    s_fold = state0.clone()
+    used = torch.empty(tokens, 2 * hv, dtype=torch.bfloat16, device=dev)
+    out_fold = fused(
+        A_log=a_log,
+        a=None,
+        dt_bias=dt_bias,
+        softplus_beta=1.0,
+        softplus_threshold=20.0,
+        q=q,
+        k=k,
+        v=v,
+        b=None,
+        initial_state_source=s_fold,
+        initial_state_indices=idx,
+        scale=dim**-0.5,
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu,
+        disable_state_update=True,
+        ba_fold=(x, w, used),
+    )
+    assert torch.equal(used, ba_ref)
+    assert torch.equal(out_fold, out_ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_qsa_mqa_paged_rows_strided_grid_matches_default(monkeypatch):
+    from freetoken.kernel.triton.qsa import (
+        qsa_mqa_paged_rows,
+        qsa_score_tile_map,
+        score,
+    )
+
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(99)
+    bs, rows_per_req, pages_per_req, cmp_page = 2, 5, 32, 16
+    rows = bs * rows_per_req
+    columns = pages_per_req * cmp_page
+    q = torch.randn(rows, 4, 128, dtype=torch.bfloat16, device=dev, generator=gen)
+    k_cache = torch.randn(
+        bs * pages_per_req,
+        cmp_page,
+        1,
+        128,
+        dtype=torch.bfloat16,
+        device=dev,
+        generator=gen,
+    )
+    page_table = torch.arange(bs * pages_per_req, dtype=torch.int32, device=dev).view(
+        bs, pages_per_req
+    )
+    token_to_req = torch.repeat_interleave(
+        torch.arange(bs, dtype=torch.int32, device=dev), rows_per_req
+    )
+    seq_lens = torch.tensor([1600, 1900], dtype=torch.int32, device=dev)
+    q_pos = torch.cat(
+        [
+            torch.arange(1595, 1600, dtype=torch.int32, device=dev),
+            torch.arange(1895, 1900, dtype=torch.int32, device=dev),
+        ]
+    )
+    qo_indptr = torch.tensor([0, rows_per_req, rows], dtype=torch.int32)
+    tmap = qsa_score_tile_map(qo_indptr, 0, rows, 16, dev)
+
+    logits_def = torch.full(
+        (rows, columns), float("nan"), dtype=torch.float32, device=dev
+    )
+    vis_def = torch.empty(rows, dtype=torch.int32, device=dev)
+    qsa_mqa_paged_rows(
+        q,
+        k_cache,
+        page_table,
+        tmap,
+        token_to_req,
+        q_pos,
+        seq_lens,
+        4,
+        logits_def,
+        vis_def,
+    )
+
+    monkeypatch.setattr(score, "_PROGRAMS_PER_SM", 1)
+    logits_str = torch.full(
+        (rows, columns), float("nan"), dtype=torch.float32, device=dev
+    )
+    vis_str = torch.empty(rows, dtype=torch.int32, device=dev)
+    qsa_mqa_paged_rows(
+        q,
+        k_cache,
+        page_table,
+        tmap,
+        token_to_req,
+        q_pos,
+        seq_lens,
+        4,
+        logits_str,
+        vis_str,
+    )
+    assert torch.equal(vis_def, vis_str)
+    written = torch.arange(columns, device=dev) < vis_def.unsqueeze(1)
+    assert not logits_str[written].isnan().any()
+    assert torch.equal(logits_def[written], logits_str[written])
