@@ -33,6 +33,7 @@ from .inline_system import (
     probe_inline_system,
 )
 from .pieces import encode_pieces, piece_encoder, warm
+from .qwen4_encoding import load_qwen4_encoder_if_needed
 
 logger = init_logger(__name__)
 
@@ -212,6 +213,11 @@ class TokenizeManager:
         self.tokenizer = tokenizer
         self.mm_processor = mm_processor  # None: the model takes no images
         self._dsv4_encoder = _load_dsv4_encoder_if_needed(tokenizer)
+        self._qwen4_encoder = (
+            None
+            if self._dsv4_encoder is not None
+            else load_qwen4_encoder_if_needed(tokenizer)
+        )
         self._effort_profile: EffortProfile | None = None
         self._thinking_profile: ThinkingProfile | None = None
         self._effort_lock = threading.Lock()
@@ -256,34 +262,46 @@ class TokenizeManager:
                     )
                 )
                 continue
-            prompt = self.render_prompt(msg)
-            # A jinja chat template owns every special token (HF's apply_chat_template
-            # tokenizes with add_special_tokens=False for the same reason): tokenizers
-            # that auto-add bos (muse-glimmer's, llama's) would otherwise double it --
-            # the template already rendered one. Raw-string prompts honor explicit
-            # add_special_tokens, or suppress BOS auto-insertion if prompt already starts with bos_token.
             explicit_special = getattr(msg, "add_special_tokens", None)
-            if explicit_special is not None:
-                add_special = bool(explicit_special)
-            else:
-                templated = isinstance(msg.text, list) and self._dsv4_encoder is None
-                add_special = not templated
-                if add_special and isinstance(prompt, str):
-                    bos = getattr(self.tokenizer, "bos_token", None)
-                    if isinstance(bos, str) and bos and prompt.startswith(bos):
-                        add_special = False
-            input_ids = (
-                encode_pieces(self._pieces, prompt)
-                if not add_special
-                and isinstance(prompt, str)
-                and self._pieces is not None
-                else None
-            )
-            if input_ids is None:
-                input_ids = self.tokenizer.encode(  # type: ignore
-                    prompt, return_tensors="pt", add_special_tokens=add_special
+            if (
+                self._qwen4_encoder is not None
+                and isinstance(msg.text, list)
+                and explicit_special is None
+            ):
+                messages, kwargs = self._prepare_chat_render(msg)
+                input_ids = self._qwen4_encoder.render_tokens(
+                    messages, msg.tools, kwargs
                 )
-            input_ids = input_ids.view(-1).to(torch.int32)
+            else:
+                prompt = self.render_prompt(msg)
+                # A jinja chat template owns every special token (HF's apply_chat_template
+                # tokenizes with add_special_tokens=False for the same reason): tokenizers
+                # that auto-add bos (muse-glimmer's, llama's) would otherwise double it --
+                # the template already rendered one. Raw-string prompts honor explicit
+                # add_special_tokens, or suppress BOS auto-insertion if prompt already starts with bos_token.
+                if explicit_special is not None:
+                    add_special = bool(explicit_special)
+                else:
+                    templated = (
+                        isinstance(msg.text, list) and self._dsv4_encoder is None
+                    )
+                    add_special = not templated
+                    if add_special and isinstance(prompt, str):
+                        bos = getattr(self.tokenizer, "bos_token", None)
+                        if isinstance(bos, str) and bos and prompt.startswith(bos):
+                            add_special = False
+                input_ids = (
+                    encode_pieces(self._pieces, prompt)
+                    if not add_special
+                    and isinstance(prompt, str)
+                    and self._pieces is not None
+                    else None
+                )
+                if input_ids is None:
+                    input_ids = self.tokenizer.encode(  # type: ignore
+                        prompt, return_tensors="pt", add_special_tokens=add_special
+                    )
+                input_ids = input_ids.view(-1).to(torch.int32)
             if msg.images:
                 if self.mm_processor is None:
                     raise ValueError("image input is not supported for this model")
@@ -308,13 +326,10 @@ class TokenizeManager:
                 )
         return results
 
-    def render_prompt(self, msg: TokenizeMsg) -> str:
-        """The template/encoder half of ``tokenize``, exposed so the frontend can
-        validate a request before committing an SSE stream. Sanitizes
-        ``reasoning_effort`` first: every render path (worker, frontend
-        validation, count_tokens) must quantize identically."""
-        if not isinstance(msg.text, list):
-            return msg.text
+    def _prepare_chat_render(
+        self, msg: TokenizeMsg
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        assert isinstance(msg.text, list)
         kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
         if self._template_rejects_thinking_dialect():
             kwargs = _translate_thinking_mode(kwargs)
@@ -342,12 +357,15 @@ class TokenizeManager:
             )
             if directive:
                 raw_messages = _inject_leading_directive(raw_messages, directive)
-        messages = _map_developer_role(
-            raw_messages,
-            getattr(self.tokenizer, "chat_template", None),
-            has_dsv4_encoder=self._dsv4_encoder is not None,
-            preserve_inline_system=msg.inline_system_policy is not None,
-        )
+        if self._qwen4_encoder is not None:
+            messages = raw_messages
+        else:
+            messages = _map_developer_role(
+                raw_messages,
+                getattr(self.tokenizer, "chat_template", None),
+                has_dsv4_encoder=self._dsv4_encoder is not None,
+                preserve_inline_system=msg.inline_system_policy is not None,
+            )
         if msg.inline_system_policy is not None:
             if msg.inline_system_policy not in ("auto", "preserve", "fold"):
                 raise ValueError(
@@ -358,6 +376,16 @@ class TokenizeManager:
                 if mode == "auto":
                     mode = self.inline_system_mode(msg.tools, kwargs)
                 messages = normalize_inline_system(messages, mode)
+        return messages, kwargs
+
+    def render_prompt(self, msg: TokenizeMsg) -> str:
+        """The template/encoder half of ``tokenize``, exposed so the frontend can
+        validate a request before committing an SSE stream. Sanitizes
+        ``reasoning_effort`` first: every render path (worker, frontend
+        validation, count_tokens) must quantize identically."""
+        if not isinstance(msg.text, list):
+            return msg.text
+        messages, kwargs = self._prepare_chat_render(msg)
         return self._render(messages, msg.tools, kwargs, images=msg.images)
 
     def inline_system_mode(
@@ -388,6 +416,10 @@ class TokenizeManager:
     ) -> str:
         """Raw render, no effort sanitation — the probe needs unsupported values
         to actually reach the template so rejection is observable."""
+        if self._qwen4_encoder is not None:
+            return self._qwen4_encoder.render_string(
+                messages, tools, chat_template_kwargs
+            )
         messages = _map_developer_role(
             messages,
             getattr(self.tokenizer, "chat_template", None),
@@ -478,6 +510,16 @@ class TokenizeManager:
         if "reasoning_effort" not in chat_template_kwargs:
             return chat_template_kwargs
         raw = chat_template_kwargs.get("reasoning_effort")
+        # Qwen4 natively accepts reasoning_effort="off" (and OpenAI's "none" synonym); preserve
+        # it instead of letting effort_profile drop it to the default "high" gear.
+        if (
+            self._qwen4_encoder is not None
+            and isinstance(raw, str)
+            and raw.strip().lower() in ("off", "none")
+        ):
+            if raw == "off":
+                return chat_template_kwargs
+            return {**chat_template_kwargs, "reasoning_effort": "off"}
         mapped = quantize_effort(raw, self.effort_profile())
         if mapped == raw:
             return chat_template_kwargs

@@ -3,16 +3,20 @@ from __future__ import annotations
 import json
 
 import pytest
-
-from freetoken.server.function_call_parser import FunctionCallParser, SUPPORTED_TOOL_CALL_PARSERS
-
+from freetoken.server.function_call_parser import (
+    SUPPORTED_TOOL_CALL_PARSERS,
+    FunctionCallParser,
+)
 
 TOOLS = [
     {
         "type": "function",
         "function": {
             "name": "get_weather",
-            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+            },
         },
     }
 ]
@@ -136,7 +140,9 @@ def test_parser_accepts_common_tagged_tool_call_shapes(text):
 def test_gemma4_parser_accepts_compact_tool_call_shape():
     parser = FunctionCallParser(TOOLS, tool_call_parser="gemma4")
 
-    result = parser.parse_non_stream('<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|>')
+    result = parser.parse_non_stream(
+        '<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|>'
+    )
 
     assert len(result.calls) == 1
     assert result.calls[0].name == "get_weather"
@@ -218,7 +224,7 @@ def test_gpt_oss_parser_accepts_namespaced_tool_name():
         ),
         (
             "minimax",
-            "<minimax:tool_call><invoke name=\"read\"><parameter name=\"filePath\">"
+            '<minimax:tool_call><invoke name="read"><parameter name="filePath">'
             "/tmp/test_calc.py</parameter></invoke></minimax:tool_call>",
             "read",
             {"filePath": "/tmp/test_calc.py"},
@@ -227,22 +233,22 @@ def test_gpt_oss_parser_accepts_namespaced_tool_name():
             "gpt_oss",
             "<|channel|>analysis<|message|>Need files.<|end|><|start|>assistant"
             "<|channel|>commentary to=functions.glob <|constrain|>json<|message|>"
-            "{\"pattern\":\"**/*.py\",\"path\":\"/tmp/ws\"}",
+            '{"pattern":"**/*.py","path":"/tmp/ws"}',
             "glob",
             {"pattern": "**/*.py", "path": "/tmp/ws"},
         ),
         (
             "deepseekv32",
-            "<｜DSML｜function_calls><｜DSML｜invoke name=\"read\">"
-            "<｜DSML｜parameter name=\"filePath\" string=\"true\">/tmp/test_calc.py</｜DSML｜parameter>"
+            '<｜DSML｜function_calls><｜DSML｜invoke name="read">'
+            '<｜DSML｜parameter name="filePath" string="true">/tmp/test_calc.py</｜DSML｜parameter>'
             "</｜DSML｜invoke></｜DSML｜function_calls>",
             "read",
             {"filePath": "/tmp/test_calc.py"},
         ),
         (
             "deepseekv32",
-            "<｜DSML｜tool_calls><｜DSML｜invoke name=\"read\">"
-            "<｜DSML｜parameter name=\"filePath\">/tmp/test_calc.py</｜DSML｜parameter>"
+            '<｜DSML｜tool_calls><｜DSML｜invoke name="read">'
+            '<｜DSML｜parameter name="filePath">/tmp/test_calc.py</｜DSML｜parameter>'
             "</｜DSML｜invoke></｜DSML｜tool_calls>",
             "read",
             {"filePath": "/tmp/test_calc.py"},
@@ -270,12 +276,16 @@ def test_parser_accepts_family_specific_tool_call_shapes(
         pytest.param({"type": "number"}, id="number"),
         pytest.param({"type": "array"}, id="array"),
         pytest.param({"type": "object"}, id="object"),
-        pytest.param({"anyOf": [{"type": "number"}, {"type": "string"}]}, id="number-or-string"),
+        pytest.param(
+            {"anyOf": [{"type": "number"}, {"type": "string"}]}, id="number-or-string"
+        ),
     ],
 )
 @pytest.mark.parametrize("raw", ["NaN", "Infinity", "-Infinity", "1e9999"])
 @pytest.mark.parametrize("streaming", [False, True])
-def test_non_finite_argument_text_stays_a_string(parser_name, param_schema, raw, streaming):
+def test_non_finite_argument_text_stays_a_string(
+    parser_name, param_schema, raw, streaming
+):
     tools = [
         {
             "type": "function",
@@ -291,30 +301,31 @@ def test_non_finite_argument_text_stays_a_string(parser_name, param_schema, raw,
     blocks = {
         "glm47": "<tool_call>get_weather<arg_key>x</arg_key><arg_value>VALUE</arg_value></tool_call>",
         "qwen3_coder": "<tool_call><function=get_weather><parameter=x>VALUE</parameter></function></tool_call>",
+        "qwen4": "<tool_call><function=get_weather><parameter=x>VALUE</parameter></function></tool_call>",
         "minimax": (
             '<minimax:tool_call><invoke name="get_weather"><parameter name="x">'
-            'VALUE</parameter></invoke></minimax:tool_call>'
+            "VALUE</parameter></invoke></minimax:tool_call>"
         ),
         "minimax_m3": (
             ']<]minimax[>[<tool_call>]<]minimax[>[<invoke name="get_weather">'
-            ']<]minimax[>[<x>VALUE]<]minimax[>[</x>'
-            ']<]minimax[>[</invoke>]<]minimax[>[</tool_call>'
+            "]<]minimax[>[<x>VALUE]<]minimax[>[</x>"
+            "]<]minimax[>[</invoke>]<]minimax[>[</tool_call>"
         ),
         "deepseekv32": (
             '<｜DSML｜function_calls><｜DSML｜invoke name="get_weather">'
             '<｜DSML｜parameter name="x" string="false">VALUE</｜DSML｜parameter>'
-            '</｜DSML｜invoke></｜DSML｜function_calls>'
+            "</｜DSML｜invoke></｜DSML｜function_calls>"
         ),
         "deepseekv41": (
             '<｜DSML｜ calls><｜DSML｜ invoke name="get_weather">'
             '<｜DSML｜ parameter name="x" string="false">VALUE</｜DSML｜ parameter>'
-            '</｜DSML｜ invoke></｜DSML｜ calls>'
+            "</｜DSML｜ invoke></｜DSML｜ calls>"
         ),
         "gemma4": "<|tool_call>call:get_weather{x:VALUE}<tool_call|>",
         "muse_glimmer": (
-            '<|start|>assistant to=get_weather<|message|><atem:function_calls>'
+            "<|start|>assistant to=get_weather<|message|><atem:function_calls>"
             '<atem:invoke name="get_weather"><atem:parameter name="x">VALUE</atem:parameter>'
-            '</atem:invoke></atem:function_calls><|eot|>'
+            "</atem:invoke></atem:function_calls><|eot|>"
         ),
     }
     json_call = json.dumps({"name": "get_weather", "arguments": {"x": raw}})
@@ -326,8 +337,8 @@ def test_non_finite_argument_text_stays_a_string(parser_name, param_schema, raw,
             "mistral": "[TOOL_CALLS] [" + json_call + "]",
             "llama3": "<|python_tag|>" + json_call,
             "gpt_oss": (
-                '<|start|>assistant<|channel|>commentary to=functions.get_weather '
-                '<|constrain|>json<|message|>' + json.dumps({"x": raw}) + '<|end|>'
+                "<|start|>assistant<|channel|>commentary to=functions.get_weather "
+                "<|constrain|>json<|message|>" + json.dumps({"x": raw}) + "<|end|>"
             ),
         }
     )
@@ -365,7 +376,10 @@ def test_non_finite_container_argument_stays_text(param_type, raw, streaming):
             "type": "function",
             "function": {
                 "name": "get_weather",
-                "parameters": {"type": "object", "properties": {"x": {"type": param_type}}},
+                "parameters": {
+                    "type": "object",
+                    "properties": {"x": {"type": param_type}},
+                },
             },
         }
     ]
@@ -388,10 +402,16 @@ def test_non_finite_container_argument_stays_text(param_type, raw, streaming):
 @pytest.mark.parametrize(
     ("parser_name", "template"),
     [
-        ("qwen25", '<tool_call>{"name":"get_weather","arguments":{"x":VALUE}}</tool_call>'),
+        (
+            "qwen25",
+            '<tool_call>{"name":"get_weather","arguments":{"x":VALUE}}</tool_call>',
+        ),
         ("mistral", '[TOOL_CALLS] [{"name":"get_weather","arguments":{"x":VALUE}}]'),
         ("llama3", '<|python_tag|>{"name":"get_weather","arguments":{"x":VALUE}}'),
-        ("gpt_oss", '<|channel|>commentary to=functions.get_weather<|message|>{"x":VALUE}<|end|>'),
+        (
+            "gpt_oss",
+            '<|channel|>commentary to=functions.get_weather<|message|>{"x":VALUE}<|end|>',
+        ),
     ],
 )
 @pytest.mark.parametrize("raw", ["NaN", "Infinity", "-Infinity", "1e9999"])
@@ -408,8 +428,10 @@ def test_non_finite_json_call_is_not_serialized(parser_name, template, raw, capl
 @pytest.mark.parametrize("parser_name", ["qwen25", "mistral", "llama3"])
 @pytest.mark.parametrize("raw", ["NaN", "Infinity", "-Infinity", "1e9999"])
 @pytest.mark.parametrize("split_argument", [False, True])
-def test_non_finite_json_stream_keeps_following_valid_call(parser_name, raw, split_argument, caplog):
-    bad = '{"name":"get_weather","arguments":{"x":' + raw + '}}'
+def test_non_finite_json_stream_keeps_following_valid_call(
+    parser_name, raw, split_argument, caplog
+):
+    bad = '{"name":"get_weather","arguments":{"x":' + raw + "}}"
     good = '{"name":"get_weather","arguments":{"city":"Paris"}}'
     text = {
         "qwen25": f"<tool_call>{bad}</tool_call><tool_call>{good}</tool_call>",
@@ -424,9 +446,15 @@ def test_non_finite_json_stream_keeps_following_valid_call(parser_name, raw, spl
 
     arguments = {}
     for call in calls:
-        arguments[call.tool_index] = arguments.get(call.tool_index, "") + call.parameters
-    assert json.loads(arguments[max(arguments)], parse_constant=pytest.fail) == {"city": "Paris"}
-    assert all("NaN" not in value and "Infinity" not in value for value in arguments.values())
+        arguments[call.tool_index] = (
+            arguments.get(call.tool_index, "") + call.parameters
+        )
+    assert json.loads(arguments[max(arguments)], parse_constant=pytest.fail) == {
+        "city": "Paris"
+    }
+    assert all(
+        "NaN" not in value and "Infinity" not in value for value in arguments.values()
+    )
     assert parser.finish_stream() == ""
     assert "function.arguments" in caplog.text
 
@@ -444,7 +472,10 @@ def _feed(parser, chunks):
     return texts, calls
 
 
-@pytest.mark.parametrize("parser_name", ["qwen25", "glm47", "gemma4", "minimax", "deepseekv32", "qwen3_coder"])
+@pytest.mark.parametrize(
+    "parser_name",
+    ["qwen25", "glm47", "gemma4", "minimax", "deepseekv32", "qwen3_coder"],
+)
 def test_streaming_plain_text_releases_per_chunk(parser_name):
     # A pure-text response must stream out chunk by chunk, not buffer to the end.
     parser = FunctionCallParser(TOOLS, tool_call_parser=parser_name)
@@ -520,18 +551,25 @@ def test_dsv41_dsml_tags_lead_with_a_space():
     """DeepSeek-V4.1 leads every DSML tag name with a space (its encoder's ``<｜DSML｜ calls>``):
     the V3.2 detector sees no tool call there, the V4.1 one parses it whole and streamed."""
     text = "Let me look.\n\n" + V41_BLOCK
-    assert not FunctionCallParser(OPENCODE_TOOLS, tool_call_parser="deepseekv32").has_tool_call(text)
+    assert not FunctionCallParser(
+        OPENCODE_TOOLS, tool_call_parser="deepseekv32"
+    ).has_tool_call(text)
     parser = FunctionCallParser(OPENCODE_TOOLS, tool_call_parser="deepseekv41")
     assert parser.has_tool_call(text)
     result = parser.parse_non_stream(text)
     assert result.normal_text == "Let me look."
-    assert [(c.name, json.loads(c.parameters)) for c in result.calls] == [("glob", {"pattern": "*.py", "path": "/src"})]
+    assert [(c.name, json.loads(c.parameters)) for c in result.calls] == [
+        ("glob", {"pattern": "*.py", "path": "/src"})
+    ]
 
     streamed = FunctionCallParser(OPENCODE_TOOLS, tool_call_parser="deepseekv41")
     texts, calls = _feed(streamed, [text[i : i + 5] for i in range(0, len(text), 5)])
     assert "".join(texts).strip() + streamed.finish_stream() == "Let me look."
     assert [c.name for c in calls if c.name] == ["glob"]
-    assert json.loads("".join(c.parameters for c in calls if c.name is None)) == {"pattern": "*.py", "path": "/src"}
+    assert json.loads("".join(c.parameters for c in calls if c.name is None)) == {
+        "pattern": "*.py",
+        "path": "/src",
+    }
 
 
 def _qwen3_coder_read(path):
@@ -542,10 +580,21 @@ def _qwen3_coder_read(path):
 
 
 def test_qwen3_coder_one_shot_keeps_text_between_calls():
-    text = "Hi" + _qwen3_coder_read("/a") + "\nThen more.\n" + _qwen3_coder_read("/b") + "\n"
-    result = FunctionCallParser(OPENCODE_TOOLS, tool_call_parser="qwen3_coder").parse_non_stream(text)
+    text = (
+        "Hi"
+        + _qwen3_coder_read("/a")
+        + "\nThen more.\n"
+        + _qwen3_coder_read("/b")
+        + "\n"
+    )
+    result = FunctionCallParser(
+        OPENCODE_TOOLS, tool_call_parser="qwen3_coder"
+    ).parse_non_stream(text)
     assert result.normal_text == "Hi\nThen more.\n"
-    assert [json.loads(c.parameters) for c in result.calls] == [{"filePath": "/a"}, {"filePath": "/b"}]
+    assert [json.loads(c.parameters) for c in result.calls] == [
+        {"filePath": "/a"},
+        {"filePath": "/b"},
+    ]
 
     parser = FunctionCallParser(OPENCODE_TOOLS, tool_call_parser="qwen3_coder")
     texts, calls = _feed(parser, text)
@@ -556,20 +605,31 @@ def test_qwen3_coder_one_shot_keeps_text_between_calls():
 def test_qwen3_coder_unclosed_function_tag_is_not_a_call():
     # The name stops at the next tag: never "x\n\n</tool_call" from a cut-off opener.
     text = "<tool_call>\n<function=x\n\n</tool_call>"
-    result = FunctionCallParser(OPENCODE_TOOLS, tool_call_parser="qwen3_coder").parse_non_stream(text)
+    result = FunctionCallParser(
+        OPENCODE_TOOLS, tool_call_parser="qwen3_coder"
+    ).parse_non_stream(text)
     assert result.calls == []
     parser = FunctionCallParser(OPENCODE_TOOLS, tool_call_parser="qwen3_coder")
-    _, calls = _feed(parser, text[:-len("</tool_call>")])
+    _, calls = _feed(parser, text[: -len("</tool_call>")])
     assert calls == [] and parser.recover_truncated_call() == []
 
 
-_CUT_TOOLS = [{"type": "function", "function": {
-    "name": "w", "parameters": {"type": "object", "properties": {"c": {"type": "string"}}}}}]
+_CUT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "w",
+            "parameters": {"type": "object", "properties": {"c": {"type": "string"}}},
+        },
+    }
+]
 _CUT_CALL = "<tool_call>\n<function=w>\n<parameter=c>\nLima\n</parameter>\n</function>\n</tool_call>"
 
 
 def _cut_both_ways(text):
-    one_shot = FunctionCallParser(_CUT_TOOLS, tool_call_parser="qwen3_coder").parse_non_stream(text)
+    one_shot = FunctionCallParser(
+        _CUT_TOOLS, tool_call_parser="qwen3_coder"
+    ).parse_non_stream(text)
     parser = FunctionCallParser(_CUT_TOOLS, tool_call_parser="qwen3_coder")
     texts, calls = _feed(parser, list(text))
     calls += parser.finalize_stream()
@@ -604,7 +664,10 @@ def test_streaming_support_flags():
     # the escape hatch for future formats, exercised via monkeypatch in
     # test_streaming_model_matrix.py::test_non_streaming_detector_falls_back_to_buffered_parse).
     for name in SUPPORTED_TOOL_CALL_PARSERS:
-        assert FunctionCallParser(TOOLS, tool_call_parser=name).supports_streaming() is True
+        assert (
+            FunctionCallParser(TOOLS, tool_call_parser=name).supports_streaming()
+            is True
+        )
 
 
 # One class per concrete detector makes format coverage visible in pytest output.
@@ -623,7 +686,9 @@ class _DetectorContract:
         assert result.normal_text == ""
         assert len(result.calls) == 1
         assert result.calls[0].name == "read"
-        assert json.loads(result.calls[0].parameters) == {"filePath": "/tmp/test_calc.py"}
+        assert json.loads(result.calls[0].parameters) == {
+            "filePath": "/tmp/test_calc.py"
+        }
 
     def test_every_character_boundary(self):
         parser = self.parser()
@@ -657,93 +722,102 @@ class _DetectorContract:
 
 
 class TestQwen25Detector(_DetectorContract):
-    parser_name = 'qwen25'
+    parser_name = "qwen25"
     block = '<tool_call>{"name": "read", "arguments": {"filePath": "/tmp/test_calc.py"}}</tool_call>'
-    truncate_before = '</tool_call>'
+    truncate_before = "</tool_call>"
 
 
 class TestMistralDetector(_DetectorContract):
-    parser_name = 'mistral'
+    parser_name = "mistral"
     block = '[TOOL_CALLS] [{"name": "read", "arguments": {"filePath": "/tmp/test_calc.py"}}]'
-    truncate_before = '}]'
+    truncate_before = "}]"
 
 
 class TestLlama32Detector(_DetectorContract):
-    parser_name = 'llama3'
-    block = '<|python_tag|>{"name": "read", "arguments": {"filePath": "/tmp/test_calc.py"}}'
-    truncate_before = '}'
+    parser_name = "llama3"
+    block = (
+        '<|python_tag|>{"name": "read", "arguments": {"filePath": "/tmp/test_calc.py"}}'
+    )
+    truncate_before = "}"
 
 
 class TestGlm47Detector(_DetectorContract):
-    parser_name = 'glm47'
-    block = '<tool_call>read<arg_key>filePath</arg_key><arg_value>/tmp/test_calc.py</arg_value></tool_call>'
-    truncate_before = '</tool_call>'
+    parser_name = "glm47"
+    block = "<tool_call>read<arg_key>filePath</arg_key><arg_value>/tmp/test_calc.py</arg_value></tool_call>"
+    truncate_before = "</tool_call>"
 
 
 class TestDeepSeekV32Detector(_DetectorContract):
-    parser_name = 'deepseekv32'
+    parser_name = "deepseekv32"
     block = '<｜DSML｜function_calls><｜DSML｜invoke name="read"><｜DSML｜parameter name="filePath" string="true">/tmp/test_calc.py</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>'
-    truncate_before = '</｜DSML｜invoke>'
+    truncate_before = "</｜DSML｜invoke>"
 
 
 class TestDeepSeekV41Detector(_DetectorContract):
-    parser_name = 'deepseekv41'
+    parser_name = "deepseekv41"
     block = '<｜DSML｜ calls><｜DSML｜ invoke name="read"><｜DSML｜ parameter name="filePath" string="true">/tmp/test_calc.py</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'
-    truncate_before = '</｜DSML｜ invoke>'
+    truncate_before = "</｜DSML｜ invoke>"
 
 
 class TestQwen3CoderDetector(_DetectorContract):
-    parser_name = 'qwen3_coder'
-    block = '<tool_call><function=read><parameter=filePath>/tmp/test_calc.py</parameter></function></tool_call>'
-    truncate_before = '</function>'
+    parser_name = "qwen3_coder"
+    block = "<tool_call><function=read><parameter=filePath>/tmp/test_calc.py</parameter></function></tool_call>"
+    truncate_before = "</function>"
+
+
+class TestQwen4Detector(_DetectorContract):
+    parser_name = "qwen4"
+    block = "<tool_call>\n<function=read>\n<parameter=filePath>\n/tmp/test_calc.py\n</parameter>\n</function>\n</tool_call>"
+    truncate_before = "</function>"
 
 
 class TestGemma4Detector(_DetectorContract):
-    parser_name = 'gemma4'
+    parser_name = "gemma4"
     block = '<|tool_call>call:read{filePath:<|"|>/tmp/test_calc.py<|"|>}<tool_call|>'
-    truncate_before = '<tool_call|>'
+    truncate_before = "<tool_call|>"
 
 
 class TestMiniMaxDetector(_DetectorContract):
-    parser_name = 'minimax'
+    parser_name = "minimax"
     block = '<minimax:tool_call><invoke name="read"><parameter name="filePath">/tmp/test_calc.py</parameter></invoke></minimax:tool_call>'
-    truncate_before = '</invoke>'
+    truncate_before = "</invoke>"
 
 
 class TestMiniMaxM3Detector(_DetectorContract):
-    parser_name = 'minimax_m3'
+    parser_name = "minimax_m3"
     block = ']<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name="read">]<]minimax[>[<filePath>/tmp/test_calc.py]<]minimax[>[</filePath>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>'
-    truncate_before = ']<]minimax[>[</invoke>'
+    truncate_before = "]<]minimax[>[</invoke>"
     buffered_recovery = True
 
 
 class TestGptOssDetector(_DetectorContract):
-    parser_name = 'gpt_oss'
+    parser_name = "gpt_oss"
     block = '<|start|>assistant<|channel|>commentary to=functions.read <|constrain|>json<|message|>{"filePath": "/tmp/test_calc.py"}<|end|>'
-    truncate_before = '<|end|>'
+    truncate_before = "<|end|>"
 
 
 class TestMuseGlimmerDetector(_DetectorContract):
-    parser_name = 'muse_glimmer'
+    parser_name = "muse_glimmer"
     block = '<|start|>assistant to=read<|message|><atem:function_calls>\n<atem:invoke name="read">\n<atem:parameter name="filePath">/tmp/test_calc.py</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>'
-    truncate_before = '</atem:invoke>'
+    truncate_before = "</atem:invoke>"
 
 
 class TestRippleDetector(_DetectorContract):
-    parser_name = 'ricursive'
+    parser_name = "ricursive"
     block = '<tool_call>{"name": "read", "arguments": {"filePath": "/tmp/test_calc.py"}}</tool_call>'
-    truncate_before = '</tool_call>'
+    truncate_before = "</tool_call>"
 
 
 def test_contract_classes_cover_every_concrete_detector():
     from freetoken.server.function_call_parser import BaseFormatDetector
 
     covered = {
-        type(cls().parser().detector)
-        for cls in _DetectorContract.__subclasses__()
+        type(cls().parser().detector) for cls in _DetectorContract.__subclasses__()
     }
     concrete, todo = set(), list(BaseFormatDetector.__subclasses__())
-    while todo:  # a detector may extend another (DeepSeekV41Detector < DeepSeekV32Detector)
+    while (
+        todo
+    ):  # a detector may extend another (DeepSeekV41Detector < DeepSeekV32Detector)
         cls = todo.pop()
         concrete.add(cls)
         todo.extend(cls.__subclasses__())

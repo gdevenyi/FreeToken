@@ -277,6 +277,19 @@ def parse_args(
             return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
+        if (
+            "qwen4_moe" in marker
+            or "qwen4moe" in marker
+            or "qwen4-" in model_path.lower()
+            or (
+                "qwen4" in marker
+                and "qwen4_exp" not in marker
+                and "qwen4exp" not in marker
+                and "qwen3.8" not in marker
+                and "qwen3_8" not in marker
+            )
+        ):
+            return "qwen4"
         if "qwen4" in marker or "qwen3.8-flash" in marker:
             return "qwen3_coder"
         if (
@@ -326,6 +339,19 @@ def parse_args(
             tag in marker for tag in ("v4", "deepseek_v4", "v3.2", "v32")
         ):
             return "deepseekv32"
+        if (
+            "qwen4_moe" in marker
+            or "qwen4moe" in marker
+            or "qwen4-" in model_path.lower()
+            or (
+                "qwen4" in marker
+                and "qwen4_exp" not in marker
+                and "qwen4exp" not in marker
+                and "qwen3.8" not in marker
+                and "qwen3_8" not in marker
+            )
+        ):
+            return "qwen4"
         if "qwen4" in marker or "qwen3.8-flash" in marker:
             return "qwen3"
         if "qwen3" in marker or "qwen3.5" in marker or "qwen3_5" in marker:
@@ -921,6 +947,7 @@ def parse_args(
             "qwen",
             "qwen25",
             "qwen3_coder",
+            "qwen4",
             "ricursive",
             "mistral",
             "deepseekv32",
@@ -947,6 +974,7 @@ def parse_args(
             "deepseekv32",
             "gpt_oss",
             "qwen3",
+            "qwen4",
             "glm",
             "minimax",
             "minimax_m3",

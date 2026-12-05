@@ -2699,6 +2699,73 @@ class Qwen3CoderDetector(InvokeParamStreamMixin, BaseFormatDetector):
         return StreamingParseResult(normal_text="".join(normal), calls=calls)
 
 
+class Qwen4Detector(Qwen3CoderDetector):
+    """Detector for Qwen4's ``<tool_call>`` XML tool-call format.
+
+    Shares Qwen3-Coder's streaming value-level XML grammar while enforcing Qwen4's
+    protocol rules (matching ``Qwen/Qwen4-35B-A3B`` ``qwen4_detector.py`` and vLLM ``Qwen4Parser``):
+    - Tool calls open ONLY on ``<tool_call>`` (never bare ``<function=`` in prose).
+    - Schema-driven JSON value decoding rejects non-finite numbers and type mismatches
+      (e.g. ``"maybe"`` for boolean or ``"NaN"`` for number stays the raw string).
+    - Undeclared parameters stay raw strings so codes like ``"75001"`` are not coerced.
+    """
+
+    _ps_bare_invoke = False
+
+    def has_tool_call(self, text: str) -> bool:
+        return self.bot_token in text
+
+    def _convert_param_value(
+        self, value: str, param_name: str, param_config: dict, func_name: str
+    ) -> Any:
+        prop = param_config.get(param_name)
+        if isinstance(prop, dict) and self._is_nullable_string(prop):
+            enum = prop.get("enum")
+            return (
+                None
+                if value == "null" and not (isinstance(enum, list) and "null" in enum)
+                else value
+            )
+        if param_name not in param_config:
+            return value
+        param_type = (
+            str(prop.get("type", "string")).strip().lower()
+            if isinstance(prop, dict)
+            else "string"
+        )
+        if param_type in ("string", "str", "enum"):
+            return value
+        if isinstance(prop, dict) and prop.get("nullable") and value.strip() == "null":
+            return None
+        if param_type == "null":
+            return None if value.strip() == "null" else value
+        if param_type == "loose":
+            return _parse_loose_json_value(value)
+        try:
+            parsed = _loads_finite_json(value)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return value
+        if param_type.startswith("int") or param_type == "integer":
+            if isinstance(parsed, int) and not isinstance(parsed, bool):
+                return parsed
+            if isinstance(parsed, float) and parsed.is_integer():
+                return int(parsed)
+            return value
+        if param_type in ("number", "float", "double"):
+            return (
+                parsed
+                if isinstance(parsed, (int, float)) and not isinstance(parsed, bool)
+                else value
+            )
+        if param_type in ("boolean", "bool"):
+            return parsed if isinstance(parsed, bool) else value
+        if param_type == "object":
+            return parsed if isinstance(parsed, dict) else value
+        if param_type == "array":
+            return parsed if isinstance(parsed, list) else value
+        return value
+
+
 class Gemma4Detector(BaseFormatDetector):
     """FreeToken serving adapter for Gemma4's compact tool-call format."""
 
@@ -4478,6 +4545,7 @@ class FunctionCallParser:
         "qwen": Qwen25Detector,
         "qwen25": Qwen25Detector,
         "qwen3_coder": Qwen3CoderDetector,
+        "qwen4": Qwen4Detector,
         "ricursive": RippleDetector,
     }
 

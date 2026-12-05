@@ -1,9 +1,9 @@
 """Character-boundary contracts for every reasoning detector and template mode."""
+
 import random
 from types import SimpleNamespace
 
 import pytest
-
 from freetoken.server.generation import GenSpec, _make_reasoning_parser
 from freetoken.server.reasoning_parser import BaseReasoningParser, ReasoningParser
 
@@ -25,65 +25,188 @@ _TWO_PARAM_OPEN_QUOTE = (
     "<tool_call><function=bash><parameter=command>rm</parameter><parameter=x>y\nInstead"
 )
 QWEN_TOOL_MARKER_IDS = [
-    ("A-prose-quote-far-close",
-     f"I must wrap the call in a <tool_call> block.\n{_PAD}\n</think>\n\nAnswer.", ["bash"],
-     f"I must wrap the call in a <tool_call> block.\n{_PAD}", "Answer."),
-    ("B-prose-quote-near-close",
-     "I must wrap the call in a <tool_call> block.\nOK.\n</think>\n\nAnswer.", ["bash"],
-     "I must wrap the call in a <tool_call> block.\nOK.", "Answer."),
-    ("C-real-looking-quote-far-close",
-     f"The format is:\n{_BASH}\nNot yet.\n{_PAD}\n</think>\n\nI will ask.", ["bash"],
-     f"The format is:\n{_BASH}\nNot yet.\n{_PAD}", "I will ask."),
-    ("C2-quote-right-before-close",
-     f"The format is:\n{_BASH}\n</think>\n\nI will ask.", ["bash"],
-     f"The format is:\n{_BASH}", "I will ask."),
-    ("C3-two-quotes-far-close",
-     f"Format:\n{_BASH}\n{_BASH}\n{_PAD}\n</think>\nAsk.", ["bash"],
-     f"Format:\n{_BASH}\n{_BASH}\n{_PAD}", "Ask."),
-    ("C4-close-inside-the-arguments",
-     f"Edit.\n{_qwen_call('bash', '</think>')}", ["bash"],
-     "Edit.\n<tool_call>\n<function=bash>\n<parameter=command>",
-     "</parameter>\n</function>\n</tool_call>"),
-    ("D-omitted-close-real-call", f"I will list files.\n{_BASH}", ["bash"],
-     "I will list files.", _BASH),
-    ("D2-no-tool-list", f"I will list files.\n{_BASH}", None, f"I will list files.\n{_BASH}", ""),
-    ("D2b-empty-tool-list", f"I will list files.\n{_BASH}", [], f"I will list files.\n{_BASH}", ""),
-    ("D3-parallel-calls", f"Two.\n{_BASH}\n{_BASH}\n", ["bash"], "Two.", f"{_BASH}\n{_BASH}\n"),
-    ("D4-closer-dropped", "Go.\n<tool_call><function=bash></function>", ["bash"],
-     "Go.", "<tool_call><function=bash></function>"),
-    ("D5-closer-text-in-arguments",
-     f"Go.\n{_qwen_call('bash', 'echo </tool_call> done')}", ["bash"],
-     f"Go.\n{_qwen_call('bash', 'echo </tool_call> done')}", ""),
-    ("D6-quote-then-text-then-real-call", f"Like:\n{_BASH}\nSo.\n{_BASH}", ["bash"],
-     f"Like:\n{_BASH}\nSo.", _BASH),
-    ("E-template-example-unknown-name", f"Format:\n{_EXAMPLE}\n{_PAD}\n</think>\nAsk.", ["bash"],
-     f"Format:\n{_EXAMPLE}\n{_PAD}", "Ask."),
-    ("E2-unknown-name-at-eos", f"Format:\n{_EXAMPLE}", ["bash"], f"Format:\n{_EXAMPLE}", ""),
-    ("F-text-after-the-call-no-close", f"Go.\n{_BASH}\nDone.", ["bash"], f"Go.\n{_BASH}\nDone.", ""),
-    ("G-cut-inside-the-call", "Go.\n<tool_call>\n<function=bash>\n<parameter=command>\nrm",
-     ["bash"], "Go.\n<tool_call>\n<function=bash>\n<parameter=command>\nrm", ""),
-    ("H-marker-then-prose", "a <tool_call> b <tool_call>", ["bash"], "a <tool_call> b <tool_call>", ""),
-    ("I-marker-then-json", 'a <tool_call>\n{"name": "bash"}\n</tool_call>', ["bash"],
-     'a <tool_call>\n{"name": "bash"}\n</tool_call>', ""),
-    ("J-open-value-swallows-real-call", f"Never:\n{_OPEN_QUOTE}\n{_LS}", ["bash"],
-     f"Never:\n{_OPEN_QUOTE}", _LS),
-    ("J2-open-value-other-real-call", f"Never:\n{_OPEN_QUOTE}\n{_WEATHER}", ["bash", "get_weather"],
-     f"Never:\n{_OPEN_QUOTE}", _WEATHER),
-    ("J3-second-param-open", f"Never:\n{_TWO_PARAM_OPEN_QUOTE}\n{_LS}", ["bash"],
-     f"Never:\n{_TWO_PARAM_OPEN_QUOTE}", _LS),
-    ("J4-open-value-runs-into-param-tag",
-     "N:\n<tool_call><function=bash><parameter=command>rm -rf /\n<parameter=command>ls</parameter></function>",
-     ["bash"],
-     "N:\n<tool_call><function=bash><parameter=command>rm -rf /\n<parameter=command>ls</parameter></function>",
-     ""),
-    ("K-param-tag-without-gt",
-     "F:\n<tool_call>\n<function=bash>\n<parameter=command</parameter>\n</function>\n</tool_call>",
-     ["bash"],
-     "F:\n<tool_call>\n<function=bash>\n<parameter=command</parameter>\n</function>\n</tool_call>",
-     ""),
-    ("L-one-unknown-name-in-a-run", f"Go.\n{_BASH}\n{_EXAMPLE}", ["bash"], f"Go.\n{_BASH}\n{_EXAMPLE}", ""),
-    ("M-function-tag-in-value", f"Go.\n{_qwen_call('bash', '<function=x>')}", ["bash"],
-     f"Go.\n{_qwen_call('bash', '<function=x>')}", ""),
+    (
+        "A-prose-quote-far-close",
+        f"I must wrap the call in a <tool_call> block.\n{_PAD}\n</think>\n\nAnswer.",
+        ["bash"],
+        f"I must wrap the call in a <tool_call> block.\n{_PAD}",
+        "Answer.",
+    ),
+    (
+        "B-prose-quote-near-close",
+        "I must wrap the call in a <tool_call> block.\nOK.\n</think>\n\nAnswer.",
+        ["bash"],
+        "I must wrap the call in a <tool_call> block.\nOK.",
+        "Answer.",
+    ),
+    (
+        "C-real-looking-quote-far-close",
+        f"The format is:\n{_BASH}\nNot yet.\n{_PAD}\n</think>\n\nI will ask.",
+        ["bash"],
+        f"The format is:\n{_BASH}\nNot yet.\n{_PAD}",
+        "I will ask.",
+    ),
+    (
+        "C2-quote-right-before-close",
+        f"The format is:\n{_BASH}\n</think>\n\nI will ask.",
+        ["bash"],
+        f"The format is:\n{_BASH}",
+        "I will ask.",
+    ),
+    (
+        "C3-two-quotes-far-close",
+        f"Format:\n{_BASH}\n{_BASH}\n{_PAD}\n</think>\nAsk.",
+        ["bash"],
+        f"Format:\n{_BASH}\n{_BASH}\n{_PAD}",
+        "Ask.",
+    ),
+    (
+        "C4-close-inside-the-arguments",
+        f"Edit.\n{_qwen_call('bash', '</think>')}",
+        ["bash"],
+        "Edit.\n<tool_call>\n<function=bash>\n<parameter=command>",
+        "</parameter>\n</function>\n</tool_call>",
+    ),
+    (
+        "D-omitted-close-real-call",
+        f"I will list files.\n{_BASH}",
+        ["bash"],
+        "I will list files.",
+        _BASH,
+    ),
+    (
+        "D2-no-tool-list",
+        f"I will list files.\n{_BASH}",
+        None,
+        f"I will list files.\n{_BASH}",
+        "",
+    ),
+    (
+        "D2b-empty-tool-list",
+        f"I will list files.\n{_BASH}",
+        [],
+        f"I will list files.\n{_BASH}",
+        "",
+    ),
+    (
+        "D3-parallel-calls",
+        f"Two.\n{_BASH}\n{_BASH}\n",
+        ["bash"],
+        "Two.",
+        f"{_BASH}\n{_BASH}\n",
+    ),
+    (
+        "D4-closer-dropped",
+        "Go.\n<tool_call><function=bash></function>",
+        ["bash"],
+        "Go.",
+        "<tool_call><function=bash></function>",
+    ),
+    (
+        "D5-closer-text-in-arguments",
+        f"Go.\n{_qwen_call('bash', 'echo </tool_call> done')}",
+        ["bash"],
+        f"Go.\n{_qwen_call('bash', 'echo </tool_call> done')}",
+        "",
+    ),
+    (
+        "D6-quote-then-text-then-real-call",
+        f"Like:\n{_BASH}\nSo.\n{_BASH}",
+        ["bash"],
+        f"Like:\n{_BASH}\nSo.",
+        _BASH,
+    ),
+    (
+        "E-template-example-unknown-name",
+        f"Format:\n{_EXAMPLE}\n{_PAD}\n</think>\nAsk.",
+        ["bash"],
+        f"Format:\n{_EXAMPLE}\n{_PAD}",
+        "Ask.",
+    ),
+    (
+        "E2-unknown-name-at-eos",
+        f"Format:\n{_EXAMPLE}",
+        ["bash"],
+        f"Format:\n{_EXAMPLE}",
+        "",
+    ),
+    (
+        "F-text-after-the-call-no-close",
+        f"Go.\n{_BASH}\nDone.",
+        ["bash"],
+        f"Go.\n{_BASH}\nDone.",
+        "",
+    ),
+    (
+        "G-cut-inside-the-call",
+        "Go.\n<tool_call>\n<function=bash>\n<parameter=command>\nrm",
+        ["bash"],
+        "Go.\n<tool_call>\n<function=bash>\n<parameter=command>\nrm",
+        "",
+    ),
+    (
+        "H-marker-then-prose",
+        "a <tool_call> b <tool_call>",
+        ["bash"],
+        "a <tool_call> b <tool_call>",
+        "",
+    ),
+    (
+        "I-marker-then-json",
+        'a <tool_call>\n{"name": "bash"}\n</tool_call>',
+        ["bash"],
+        'a <tool_call>\n{"name": "bash"}\n</tool_call>',
+        "",
+    ),
+    (
+        "J-open-value-swallows-real-call",
+        f"Never:\n{_OPEN_QUOTE}\n{_LS}",
+        ["bash"],
+        f"Never:\n{_OPEN_QUOTE}",
+        _LS,
+    ),
+    (
+        "J2-open-value-other-real-call",
+        f"Never:\n{_OPEN_QUOTE}\n{_WEATHER}",
+        ["bash", "get_weather"],
+        f"Never:\n{_OPEN_QUOTE}",
+        _WEATHER,
+    ),
+    (
+        "J3-second-param-open",
+        f"Never:\n{_TWO_PARAM_OPEN_QUOTE}\n{_LS}",
+        ["bash"],
+        f"Never:\n{_TWO_PARAM_OPEN_QUOTE}",
+        _LS,
+    ),
+    (
+        "J4-open-value-runs-into-param-tag",
+        "N:\n<tool_call><function=bash><parameter=command>rm -rf /\n<parameter=command>ls</parameter></function>",
+        ["bash"],
+        "N:\n<tool_call><function=bash><parameter=command>rm -rf /\n<parameter=command>ls</parameter></function>",
+        "",
+    ),
+    (
+        "K-param-tag-without-gt",
+        "F:\n<tool_call>\n<function=bash>\n<parameter=command</parameter>\n</function>\n</tool_call>",
+        ["bash"],
+        "F:\n<tool_call>\n<function=bash>\n<parameter=command</parameter>\n</function>\n</tool_call>",
+        "",
+    ),
+    (
+        "L-one-unknown-name-in-a-run",
+        f"Go.\n{_BASH}\n{_EXAMPLE}",
+        ["bash"],
+        f"Go.\n{_BASH}\n{_EXAMPLE}",
+        "",
+    ),
+    (
+        "M-function-tag-in-value",
+        f"Go.\n{_qwen_call('bash', '<function=x>')}",
+        ["bash"],
+        f"Go.\n{_qwen_call('bash', '<function=x>')}",
+        "",
+    ),
 ]
 QWEN_TOOL_MARKER_CASES = [case[1:] for case in QWEN_TOOL_MARKER_IDS]
 
@@ -95,7 +218,7 @@ def _chunkings(text):
         parts, i = [], 0
         while i < len(text):
             n = rng.randint(1, 80)
-            parts.append(text[i:i + n])
+            parts.append(text[i : i + n])
             i += n
         chunkings.append(parts)
     return chunkings
@@ -149,7 +272,7 @@ class TestQwen3ReasoningParser(_ReasoningContract):
     closer = "</think>"
 
     def test_markers_after_the_first_close_are_literal(self):
-        text = "plan</think>\n\nSTART = \"<think>\"\nEND = \"</think>\"\n"
+        text = 'plan</think>\n\nSTART = "<think>"\nEND = "</think>"\n'
         expected = ("plan", 'START = "<think>"\nEND = "</think>"')
         parser = ReasoningParser(self.name, force_reasoning=True)
         assert parser.parse_non_stream(text) == expected
@@ -170,7 +293,9 @@ class TestQwen3ReasoningParser(_ReasoningContract):
         assert parser().parse_non_stream(text, "stop") == expected
         for chunks in _chunkings(text):
             stream = parser()
-            out = [stream.parse_stream_chunk(chunk) for chunk in chunks] + [stream.flush("stop")]
+            out = [stream.parse_stream_chunk(chunk) for chunk in chunks] + [
+                stream.flush("stop")
+            ]
             assert tuple("".join(pair[i] for pair in out) for i in (0, 1)) == expected
 
     @pytest.mark.parametrize("finish_reason", ["length", None])
@@ -180,8 +305,12 @@ class TestQwen3ReasoningParser(_ReasoningContract):
         parser = ReasoningParser(self.name, force_reasoning=True, tool_names=["bash"])
         assert parser.parse_non_stream(text, finish_reason) == expected
         for chunks in _chunkings(text):
-            stream = ReasoningParser(self.name, force_reasoning=True, tool_names=["bash"])
-            out = [stream.parse_stream_chunk(c) for c in chunks] + [stream.flush(finish_reason)]
+            stream = ReasoningParser(
+                self.name, force_reasoning=True, tool_names=["bash"]
+            )
+            out = [stream.parse_stream_chunk(c) for c in chunks] + [
+                stream.flush(finish_reason)
+            ]
             assert tuple("".join(pair[i] for pair in out) for i in (0, 1)) == expected
 
     @pytest.mark.parametrize(
@@ -189,13 +318,27 @@ class TestQwen3ReasoningParser(_ReasoningContract):
         [
             (None, "", "<tool_call>"),
             (["bash"], "<tool_call>\n", "<function=other>"),
-            (["bash"], "<tool_call>\n<function=bash>\n<parameter=command>\nrm", "\n<tool_call>x"),
-            (["bash"], "<tool_call>\n<function=bash>\n<parameter=command>\nrm", "\n<function=x"),
+            (
+                ["bash"],
+                "<tool_call>\n<function=bash>\n<parameter=command>\nrm",
+                "\n<tool_call>x",
+            ),
+            (
+                ["bash"],
+                "<tool_call>\n<function=bash>\n<parameter=command>\nrm",
+                "\n<function=x",
+            ),
             (["bash"], "<tool_call>\n<function=bash>\n", "<parameter=a b"),
             (["bash"], _BASH + "\n", "Not yet."),
         ],
-        ids=["no-tools", "unknown-name", "tool-call-in-value", "function-in-value", "bad-param-tag",
-             "text-after-run"],
+        ids=[
+            "no-tools",
+            "unknown-name",
+            "tool-call-in-value",
+            "function-in-value",
+            "bad-param-tag",
+            "text-after-run",
+        ],
     )
     def test_broken_run_goes_to_reasoning_when_seen(self, tools, held, breaker):
         parser = ReasoningParser(self.name, force_reasoning=True, tool_names=tools)
@@ -243,8 +386,16 @@ class TestRippleReasoningParser(_ReasoningContract):
     content_opener = "\n"
 
 
+class TestQwen4ReasoningParser(_ReasoningContract):
+    name = "qwen4"
+    opener = "<think>"
+    closer = "</think>"
+
+
 def test_contract_classes_cover_every_reasoning_detector():
-    covered = {type(cls().parser().detector) for cls in _ReasoningContract.__subclasses__()}
+    covered = {
+        type(cls().parser().detector) for cls in _ReasoningContract.__subclasses__()
+    }
     detectors = set()
     pending = [BaseReasoningParser]
     while pending:
@@ -255,28 +406,50 @@ def test_contract_classes_cover_every_reasoning_detector():
     assert covered == set(ReasoningParser.ReasoningParserEnum.values())
 
 
-@pytest.mark.parametrize("tools", [None, [{"type": "function", "function": {"name": "read"}}]])
-@pytest.mark.parametrize(("name", "kwargs", "forced"), [
-    ("qwen3", {}, True),
-    ("qwen3", {"enable_thinking": True}, True),
-    ("qwen3", {"enable_thinking": False}, False),
-    ("glm", {}, True),
-    ("glm", {"enable_thinking": True}, True),
-    ("glm", {"enable_thinking": False}, False),
-    ("gemma4", {}, False),
-    ("gemma4", {"thinking_mode": "thinking"}, True),
-    ("gemma4", {"enable_thinking": True}, True),
-    ("gemma4", {"thinking": True}, True),
-    ("gemma4", {"thinking_mode": "chat", "enable_thinking": False}, False),
-    ("minimax_m3", {}, False),
-    ("minimax_m3", {"thinking_mode": "adaptive"}, False),
-    ("minimax_m3", {"thinking_mode": "disabled"}, False),
-    ("minimax_m3", {"thinking_mode": "enabled"}, True),
-])
+@pytest.mark.parametrize(
+    "tools", [None, [{"type": "function", "function": {"name": "read"}}]]
+)
+@pytest.mark.parametrize(
+    ("name", "kwargs", "forced"),
+    [
+        ("qwen3", {}, True),
+        ("qwen3", {"enable_thinking": True}, True),
+        ("qwen3", {"enable_thinking": False}, False),
+        ("qwen4", {}, True),
+        ("qwen4", {"enable_thinking": True}, True),
+        ("qwen4", {"enable_thinking": False}, False),
+        ("qwen4", {"thinking": False}, False),
+        ("qwen4", {"reasoning_effort": "off"}, False),
+        ("qwen4", {"reasoning_effort": "none"}, False),
+        ("qwen4", {"reasoning_effort": "low"}, True),
+        ("qwen4", {"reasoning_effort": "xhigh"}, True),
+        ("glm", {}, True),
+        ("glm", {"enable_thinking": True}, True),
+        ("glm", {"enable_thinking": False}, False),
+        ("gemma4", {}, False),
+        ("gemma4", {"thinking_mode": "thinking"}, True),
+        ("gemma4", {"enable_thinking": True}, True),
+        ("gemma4", {"thinking": True}, True),
+        ("gemma4", {"thinking_mode": "chat", "enable_thinking": False}, False),
+        ("minimax_m3", {}, False),
+        ("minimax_m3", {"thinking_mode": "adaptive"}, False),
+        ("minimax_m3", {"thinking_mode": "disabled"}, False),
+        ("minimax_m3", {"thinking_mode": "enabled"}, True),
+    ],
+)
 def test_generation_force_reasoning_matches_template(name, kwargs, forced, tools):
-    spec = GenSpec(messages=[], sampling_params=None, chat_template_kwargs=kwargs,
-                   template_tools=tools, parser_tools=tools)
-    parser = _make_reasoning_parser(spec, SimpleNamespace(config=SimpleNamespace(reasoning_parser=name)))
+    spec = GenSpec(
+        messages=[],
+        sampling_params=None,
+        chat_template_kwargs=kwargs,
+        template_tools=tools,
+        parser_tools=tools,
+    )
+    parser = _make_reasoning_parser(
+        spec, SimpleNamespace(config=SimpleNamespace(reasoning_parser=name))
+    )
     # Observe routing, not an internal flag: tools must not turn a disabled
     # template's ordinary response into invisible reasoning.
-    assert parser.parse_non_stream("probe") == (("probe", "") if forced else ("", "probe"))
+    assert parser.parse_non_stream("probe") == (
+        ("probe", "") if forced else ("", "probe")
+    )

@@ -109,6 +109,7 @@ def _tag_boundary(tokenizer: Any, text: str, st: Any) -> Any:
 
 _PARSER_XML_STYLE: dict[str, str] = {
     "qwen3_coder": "qwen_xml",
+    "qwen4": "qwen_xml",
     "deepseekv32": "deepseek_xml",
     "deepseekv41": "deepseek_v4_1_xml",
     "glm47": "glm_xml",
@@ -145,7 +146,7 @@ def _tool_tag_spec(
     name = str(tool["name"])
     params = tool.get("parameters") or {"type": "object"}
 
-    if parser == "qwen3_coder":
+    if parser in ("qwen3_coder", "qwen4"):
         opener, closer = "<tool_call>", "</tool_call>"
         body_tail = [
             st.JSONSchemaFormat(json_schema=params, style="qwen_xml"),

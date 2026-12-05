@@ -1275,8 +1275,15 @@ class Inkling2ReasoningParser(BaseReasoningParser):
     buffer as it emits, holding back only a suffix that could still grow into a marker.
     """
 
-    def __init__(self, force_reasoning: bool = False, stream_reasoning: bool = True) -> None:
-        super().__init__(think_start_token="", think_end_token="", force_reasoning=force_reasoning, stream_reasoning=stream_reasoning)
+    def __init__(
+        self, force_reasoning: bool = False, stream_reasoning: bool = True
+    ) -> None:
+        super().__init__(
+            think_start_token="",
+            think_end_token="",
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+        )
         self._mode = "seek"  # "seek" (between segments) | "header" (after <|message_model|>) | "body"
         self._kind = "content"
         self._buffer = ""
@@ -1353,9 +1360,97 @@ class Inkling2ReasoningParser(BaseReasoningParser):
             emit(self._kind, buf[:pos])
             if self._kind == "tool":
                 content.append(INKLING_END)
-            self._buffer = buf[pos + len(INKLING_END) :] if tok == INKLING_END else buf[pos:]
+            self._buffer = (
+                buf[pos + len(INKLING_END) :] if tok == INKLING_END else buf[pos:]
+            )
             self._mode = "seek"
-        return ReasoningParseResult(reasoning_text="".join(reasoning), normal_text="".join(content))
+        return ReasoningParseResult(
+            reasoning_text="".join(reasoning), normal_text="".join(content)
+        )
+
+
+class Qwen4ReasoningParser(BaseReasoningParser):
+    """Reasoning parser for Qwen4's verbatim ``<think>...</think>`` token protocol.
+
+    Unlike Qwen3/Qwen3.8:
+    - No whitespace trimming around ``<think>`` / ``</think>`` (the encoder uses tight tags).
+    - ``<tool_call>`` never implicitly closes reasoning; only the first ``</think>`` closes it.
+    - Once ``</think>`` has closed, every subsequent tag is literal content (never re-enters).
+    - When ``force_reasoning=False`` (``reasoning_effort="off"`` / ``enable_thinking=False``),
+      only a completion opening at position 0 with ``<think>`` enters reasoning.
+    """
+
+    def __init__(
+        self, force_reasoning: bool = False, stream_reasoning: bool = True
+    ) -> None:
+        super().__init__(
+            think_start_token=THINK_START_TOKEN,
+            think_end_token=THINK_END_TOKEN,
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+        )
+        self._state = "think" if force_reasoning else "start"
+        self._unstreamed_reasoning = ""
+
+    def detect_and_parse(self, text: str) -> ReasoningParseResult:
+        clone = type(self)(
+            force_reasoning=self.force_reasoning,
+            stream_reasoning=self.stream_reasoning,
+        )
+        first = clone.parse_streaming_increment(text)
+        rest = clone.flush()
+        return ReasoningParseResult(
+            reasoning_text=first.reasoning_text + rest.reasoning_text,
+            normal_text=first.normal_text + rest.normal_text,
+        )
+
+    def _emit_reasoning(self, piece: str, *, closing: bool) -> str:
+        if self.stream_reasoning:
+            return piece
+        self._unstreamed_reasoning += piece
+        if not closing:
+            return ""
+        out, self._unstreamed_reasoning = self._unstreamed_reasoning, ""
+        return out
+
+    def parse_streaming_increment(self, new_text: str) -> ReasoningParseResult:
+        self._buffer += new_text
+        reasoning, normal = "", ""
+        while self._buffer:
+            buf = self._buffer
+            if self._state == "start":
+                if buf.startswith(self.think_start_token):
+                    self._buffer = buf[len(self.think_start_token) :]
+                    self._state = "think"
+                elif self.think_start_token.startswith(buf):
+                    break
+                else:
+                    self._state = "content"
+            elif self._state == "think":
+                end = buf.find(self.think_end_token)
+                if end >= 0:
+                    reasoning += self._emit_reasoning(buf[:end], closing=True)
+                    self._buffer = buf[end + len(self.think_end_token) :]
+                    self._state = "content"
+                    continue
+                hold = _partial_suffix(buf, self.think_end_token)
+                safe = buf[: len(buf) - hold]
+                self._buffer = buf[len(buf) - hold :]
+                if safe:
+                    reasoning += self._emit_reasoning(safe, closing=False)
+                break
+            else:
+                normal += buf
+                self._buffer = ""
+        return ReasoningParseResult(reasoning_text=reasoning, normal_text=normal)
+
+    def flush(self) -> ReasoningParseResult:
+        buf, self._buffer = self._buffer, ""
+        if self._state == "think":
+            return ReasoningParseResult(
+                reasoning_text=self._emit_reasoning(buf, closing=True)
+            )
+        return ReasoningParseResult(normal_text=buf)
 
 
 class ReasoningParser:
@@ -1367,6 +1462,7 @@ class ReasoningParser:
         "deepseekv32": DeepSeekV32ReasoningParser,
         "gpt_oss": GptOssHarmonyReasoningParser,
         "qwen3": Qwen3ReasoningParser,
+        "qwen4": Qwen4ReasoningParser,
         "glm": ThinkReasoningParser,
         "minimax": ThinkReasoningParser,
         "minimax_m3": MiniMaxM3ReasoningParser,

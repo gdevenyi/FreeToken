@@ -15,7 +15,6 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import pytest
-
 from freetoken.models.register import _MODEL_REGISTRY
 from freetoken.server.args import parse_args
 from freetoken.server.function_call_parser import FunctionCallParser
@@ -89,6 +88,16 @@ def test_qwen3_5_is_not_shadowed_by_the_generic_qwen_branch():
     assert _inferred("Qwen3MoeForCausalLM")[0] == "qwen25"
 
 
+def test_qwen4_moe_picks_qwen4_while_qwen4_exp_keeps_qwen3_parsers():
+    assert _inferred("Qwen4MoeForConditionalGeneration") == ("qwen4", "qwen4")
+    assert _inferred("Qwen4ExpForConditionalGeneration") == ("qwen3_coder", "qwen3")
+    assert _inferred("Qwen4ExpGGUFForCausalLM") == ("qwen3_coder", "qwen3")
+    assert _inferred("Qwen4ExpGGUFForCausalLM", "/models/Qwen4-35B-A3B-Q4.gguf") == (
+        "qwen4",
+        "qwen4",
+    )
+
+
 def test_deepseek_v41_is_not_shadowed_by_the_v4_branch():
     """V4.1's DSML leads every tag name with a space; the V4 arm (``"v4"`` is a substring of
     ``"v41"``) would hand it a tool parser that never sees a call."""
@@ -97,7 +106,9 @@ def test_deepseek_v41_is_not_shadowed_by_the_v4_branch():
 
 
 def test_an_explicit_choice_beats_inference():
-    config = _Config({"architectures": ["DeepseekV4ForCausalLM"], "torch_dtype": "bfloat16"})
+    config = _Config(
+        {"architectures": ["DeepseekV4ForCausalLM"], "torch_dtype": "bfloat16"}
+    )
     with patch("freetoken.utils.cached_load_hf_config", lambda _path: config):
         off, _ = parse_args(["--model", ANON_PATH, "--reasoning-parser", "off"])
         pinned, _ = parse_args(["--model", ANON_PATH, "--reasoning-parser", "qwen3"])

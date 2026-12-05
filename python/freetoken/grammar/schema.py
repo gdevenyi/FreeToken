@@ -298,6 +298,7 @@ def validate_json_schema(
 
 _REASONING_TAGS: dict[str, tuple[str, str]] = {
     "qwen3": ("<think>", "</think>"),
+    "qwen4": ("<think>", "</think>"),
     "glm": ("<think>", "</think>"),
     "minimax": ("<think>", "</think>"),
     "minimax_m3": ("<mm:think>", "</mm:think>"),
@@ -320,6 +321,18 @@ def resolve_force_reasoning(
     if parser_name == "qwen3":
         return ctk.get("enable_thinking") is not False and not ctk.get(
             "continue_final_message"
+        )
+    if parser_name == "qwen4":
+        toggle = ctk["thinking"] if "thinking" in ctk else ctk.get("enable_thinking")
+        effort = ctk.get("reasoning_effort")
+        effort_off = isinstance(effort, str) and effort.strip().lower() in (
+            "off",
+            "none",
+        )
+        return (
+            toggle is not False
+            and not effort_off
+            and not ctk.get("continue_final_message")
         )
     if parser_name == "glm":
         return ctk.get("enable_thinking") is not False
@@ -660,9 +673,16 @@ def build_structured_output_spec(
         spec.defer_until_tag = defer_tag
     elif reasoning_parser and reasoning_parser in _REASONING_TAGS:
         ctk = chat_template_kwargs or {}
+        effort = ctk.get("reasoning_effort")
+        effort_off = isinstance(effort, str) and effort.strip().lower() in (
+            "off",
+            "none",
+        )
         if (
             ctk.get("enable_thinking") is False
+            or ctk.get("thinking") is False
             or ctk.get("thinking_mode") == "disabled"
+            or (reasoning_parser == "qwen4" and effort_off)
         ):
             spec.ban_tag = _REASONING_TAGS[reasoning_parser][0]
 
