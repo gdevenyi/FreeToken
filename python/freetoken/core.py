@@ -147,6 +147,7 @@ class ReqStats:
     first_chunk_at: float | None = None  # first prefill chunk launched
     first_token_at: float | None = None  # first sampled token back on the host
     last_token_at: float | None = None  # last committed token
+    max_token_gap_ms: float = 0.0  # largest inter-token gap observed on the host
     cache_n: int = 0  # prompt tokens served from the prefix cache at admission
     prompt_n: int = 0  # prompt tokens actually computed
     draft_n: int = 0  # drafted tokens summed over verify steps
@@ -157,6 +158,9 @@ class ReqStats:
     def stamp_token(self, now: float) -> None:
         if self.first_token_at is None:
             self.first_token_at = now
+        elif self.last_token_at is not None:
+            gap_ms = (now - self.last_token_at) * 1000.0
+            self.max_token_gap_ms = max(self.max_token_gap_ms, gap_ms)
         self.last_token_at = now
 
     def finish(self, completion_tokens: int) -> dict | None:
@@ -176,6 +180,7 @@ class ReqStats:
             "predicted_ms": max(
                 (self.last_token_at - self.first_token_at) * 1000.0, 0.001
             ),
+            "output_pause_max_ms": self.max_token_gap_ms,
             "draft_n": self.draft_n,
             "draft_n_accepted": self.draft_n_accepted,
         }

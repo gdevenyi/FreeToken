@@ -437,7 +437,43 @@ class PrefillManager:
     # a logprob read prefills in a pass of its own (see PrefillAdder for the cache side)
     isolate_logprob_reads: bool = False
     kv_host_restore_tokens: int = 131072
+    max_priority_bypass: int = 4
     pending_list: list[PendingReq] = field(default_factory=list)
+    _priority_bypass_streak: int = field(default=0, init=False, repr=False)
+
+    @staticmethod
+    def _is_priority_probe(pending_req: PendingReq) -> bool:
+        """Short single-token logprob/decision probes (e.g. /v1/decisions) eligible for
+        bounded FIFO bypass ahead of active multi-chunk or long prefills."""
+        sp = pending_req.sampling_params
+        return (
+            pending_req.chunked_req is None
+            and pending_req.input_len <= 2048
+            and sp.max_tokens == 1
+            and sp.logprob_token_ids is not None
+        )
+
+    def _maybe_promote_priority_probe(self) -> bool:
+        """Promote the earliest waiting short decision probe ahead of a long/chunked head,
+        bounded by ``max_priority_bypass`` so long prompts never starve. Returns True if promoted."""
+        if (
+            self.max_priority_bypass <= 0
+            or len(self.pending_list) < 2
+            or self._priority_bypass_streak >= self.max_priority_bypass
+        ):
+            return False
+        head = self.pending_list[0]
+        if self._is_priority_probe(head):
+            return False
+        head_is_heavy = head.chunked_req is not None or head.input_len > 2048
+        if not head_is_heavy:
+            return False
+        for i in range(1, len(self.pending_list)):
+            if self._is_priority_probe(self.pending_list[i]):
+                probe = self.pending_list.pop(i)
+                self.pending_list.insert(0, probe)
+                return True
+        return False
 
     def add_one_req(self, req: UserMsg) -> None:
         stats = ReqStats(enqueued_at=time.perf_counter())
@@ -456,6 +492,7 @@ class PrefillManager:
     def schedule_next_batch(self, prefill_budget: int) -> Batch | None:
         if len(self.pending_list) == 0:
             return None
+        promoted_probe = self._maybe_promote_priority_probe()
 
         # estimated offset due to in-flight decode
         restore_budget = (
@@ -531,6 +568,10 @@ class PrefillManager:
                 break  # We cannot add more requests
         if len(reqs) == 0:
             return None
+        if promoted_probe:
+            self._priority_bypass_streak += 1
+        else:
+            self._priority_bypass_streak = 0
         self.pending_list = chunked_list + deferred_list
         batch = Batch(reqs=reqs, phase="prefill")
         batch.log_new_tokens = log_new_tokens

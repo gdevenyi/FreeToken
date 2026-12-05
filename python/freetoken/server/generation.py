@@ -548,13 +548,25 @@ def _flatten_text_parts(parts: list[Any]) -> str | list[dict[str, Any]]:
         elif ptype in ("thinking", "redacted_thinking"):
             continue
         elif ptype in ("image_url", "input_image"):
-            url = part.get("image_url")
-            if isinstance(url, dict):
-                url = url.get("url")
+            raw_img = part.get("image_url")
+            detail = part.get("detail")
+            if isinstance(raw_img, dict):
+                url = raw_img.get("url")
+                if detail is None:
+                    detail = raw_img.get("detail")
+            else:
+                url = raw_img
             url = url or part.get("url")
             if not url:
                 raise ValueError("image content part carries no url")
-            out.append({"type": "image", "freetoken_ref": {"kind": "url", "data": url}})
+            ref: dict[str, Any] = {"kind": "url", "data": url}
+            if isinstance(detail, str) and detail.strip().lower() in (
+                "low",
+                "high",
+                "auto",
+            ):
+                ref["detail"] = detail.strip().lower()
+            out.append({"type": "image", "freetoken_ref": ref})
             has_image = True
         elif ptype == "image" and isinstance(part.get("freetoken_ref"), dict):
             out.append(part)

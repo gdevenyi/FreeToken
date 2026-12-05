@@ -128,7 +128,8 @@ class Scheduler(SchedulerIOMixin):
         # A long prompt chunked at the window budget is hundreds of consecutive prefill steps, which left
         # an already-decoding request unscheduled for 267-317 s on 8xRTX4090; unset keeps prefill-first.
         self._interleave = DecodeInterleavePolicy(
-            getattr(config, "decode_interleave_every", None)
+            getattr(config, "decode_interleave_every", None),
+            getattr(config, "decode_interleave_burst", 1),
         )
         self._bidirectional_mm = any(
             getattr(g, "bidirectional_mm_blocks", False)
@@ -1550,6 +1551,8 @@ class Scheduler(SchedulerIOMixin):
             batch = self.decode_manager.schedule_next_batch()
             if batch is not None:
                 policy.note_decode()
+            else:
+                policy.note_no_decode()
         if batch is None:
             batch = self.prefill_manager.schedule_next_batch(self.prefill_budget)
             if batch is not None and policy is not None:

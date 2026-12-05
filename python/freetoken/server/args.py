@@ -579,6 +579,16 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--decode-interleave-burst",
+        type=int,
+        default=ServerArgs.decode_interleave_burst,
+        help=(
+            "Number of consecutive decode steps granted whenever --decode-interleave-every "
+            "triggers (default 1; e.g. 8 grants an 8-step burst between long prefill chunks)."
+        ),
+    )
+
+    parser.add_argument(
         "--page-size",
         type=int,
         default=ServerArgs.page_size,

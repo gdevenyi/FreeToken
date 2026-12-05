@@ -36,20 +36,24 @@ from __future__ import annotations
 
 
 class DecodeInterleavePolicy:
-    """Decide whether to force a decode step between prefill steps.
+    """Decide whether to force a decode burst between prefill chunks.
 
     ``every`` is the number of consecutive prefill steps allowed before a decode
-    step is forced.  ``None`` or <= 0 disables the policy, reproducing the
-    historical prefill-first behaviour bit-for-bit.
+    burst is forced.  ``burst`` is the number of consecutive decode steps granted
+    per interleave trigger (default ``1`` reproduces historical single-step
+    interleaving; ``8`` implements burst8late so streaming decodes advance smoothly
+    during multi-chunk prefills).  ``None`` or <= 0 disables the policy.
 
     The counter only advances on prefill steps that were actually scheduled, so
     a scheduler with nothing to prefill never accumulates credit, and the first
     decode of a burst is not delayed.
     """
 
-    def __init__(self, every: int | None = None) -> None:
+    def __init__(self, every: int | None = None, burst: int = 1) -> None:
         self.every = int(every) if every else None
+        self.burst = max(1, int(burst) if burst else 1)
         self._prefill_streak = 0
+        self._decode_burst_remaining = 0
 
     @property
     def enabled(self) -> bool:
@@ -58,16 +62,30 @@ class DecodeInterleavePolicy:
     def note_prefill(self) -> None:
         """Record that a prefill step was scheduled in this slot."""
         self._prefill_streak += 1
+        self._decode_burst_remaining = 0
 
     def note_decode(self) -> None:
-        """Record that a decode step was scheduled in this slot (streak resets)."""
-        self._prefill_streak = 0
+        """Record that a decode step was scheduled in this slot."""
+        if self._decode_burst_remaining > 0:
+            self._decode_burst_remaining -= 1
+            self._prefill_streak = 0
+        elif self.enabled and self._prefill_streak >= self.every:
+            self._prefill_streak = 0
+            self._decode_burst_remaining = max(0, self.burst - 1)
+        else:
+            self._prefill_streak = 0
+            self._decode_burst_remaining = 0
+
+    def note_no_decode(self) -> None:
+        """No decode batch was runnable when a burst step was requested; end burst."""
+        self._decode_burst_remaining = 0
 
     def wants_decode(self) -> bool:
-        """True when the streak has reached the threshold and a decode is due."""
+        """True when a decode burst is active or the prefill streak reached ``every``."""
         if not self.enabled:
             return False
-        return self._prefill_streak >= self.every
+        return self._decode_burst_remaining > 0 or self._prefill_streak >= self.every
 
     def reset(self) -> None:
         self._prefill_streak = 0
+        self._decode_burst_remaining = 0

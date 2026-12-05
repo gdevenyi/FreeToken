@@ -124,6 +124,7 @@ class ResponsesRequest(BaseModel):
     frequency_penalty: float = 0.0
     repetition_penalty: float | None = None
     min_p: float | None = None
+    min_tokens: int | None = None
     logit_bias: dict[str, float] | None = None
     stop: str | list[str] | None = None
     stop_token_ids: list[int] | None = None
@@ -570,6 +571,7 @@ def convert_responses_to_genspec(
         frequency_penalty=req.frequency_penalty,
         repetition_penalty=req.repetition_penalty,
         min_p=req.min_p,
+        min_tokens=0 if req.min_tokens is None else req.min_tokens,
         logit_bias=req.logit_bias,
         stop_token_ids=req.stop_token_ids,
         seed=req.seed,
@@ -660,13 +662,15 @@ def _convert_input_item(item: dict[str, Any]) -> list[dict[str, Any]]:
         return [tool_msg, {"_deferred_tool_images": True, "content": images}]
     if itype == "reasoning":
         # Folded into its assistant turn by _merge_assistant_run; summary-only /
-        # encrypted items carry no recoverable raw reasoning text.
-        text = "".join(
-            c.get("text") or ""
+        # encrypted items carry no recoverable raw reasoning text, while an explicit
+        # reasoning_text/text part (even empty) preserves the assistant turn boundary.
+        content_parts = [
+            c
             for c in (item.get("content") or [])
             if isinstance(c, dict) and c.get("type") in ("reasoning_text", "text")
-        )
-        if text:
+        ]
+        if content_parts:
+            text = "".join(c.get("text") or "" for c in content_parts)
             return [{"role": "assistant", "reasoning_content": text}]
         return []
     if itype == "item_reference":
@@ -689,7 +693,7 @@ def _merge_assistant_run(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
             prev is not None
             and m.get("role") == "assistant"
             and prev.get("role") == "assistant"
-            and not m.get("reasoning_content")
+            and "reasoning_content" not in m
             and (
                 m.get("tool_calls")
                 or (
@@ -717,15 +721,25 @@ def _input_content(content: Any) -> str | list[dict[str, Any]]:
     has_image = False
     for part in content:
         if isinstance(part, dict) and part.get("type") == "input_image":
-            url = part.get("image_url") or part.get("url")
-            if isinstance(url, dict):
-                url = url.get("url")
+            raw_img = part.get("image_url") or part.get("url")
+            detail = part.get("detail")
+            if isinstance(raw_img, dict):
+                url = raw_img.get("url")
+                if detail is None:
+                    detail = raw_img.get("detail")
+            else:
+                url = raw_img
             if not url:
                 # an input_image without a url (e.g. a file_id) is not servable; fail rather than answer text-only
                 raise ValueError("input_image without image_url is not supported")
-            parts.append(
-                {"type": "image", "freetoken_ref": {"kind": "url", "data": url}}
-            )
+            ref: dict[str, Any] = {"kind": "url", "data": url}
+            if isinstance(detail, str) and detail.strip().lower() in (
+                "low",
+                "high",
+                "auto",
+            ):
+                ref["detail"] = detail.strip().lower()
+            parts.append({"type": "image", "freetoken_ref": ref})
             has_image = True
             continue
         parts.append({"type": "text", "text": _input_text([part])})

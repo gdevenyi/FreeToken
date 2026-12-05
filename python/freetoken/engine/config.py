@@ -143,6 +143,7 @@ class EngineConfig:
     # order (the scheduler's own TODO names this: "support other policies: e.g. DECODE
     # first"). At 8 the cost is ~1% of prefill wall time.
     decode_interleave_every: int | None = None
+    decode_interleave_burst: int = 1
     # Absolute window-pool size in the pool's own pages (usable, dummy excluded); None -> use the
     # ratio default above. A runtime cache rebuild sets this (num_swa_pages) to pin the window
     # regardless of the full anchor; the ratio is the startup default and the fallback.

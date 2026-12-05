@@ -25,6 +25,23 @@ logger = init_logger(__name__)
 _MAX_IMAGE_BYTES = 32 << 20
 _MAX_B64_CHARS = ((_MAX_IMAGE_BYTES + 2) // 3) * 4 + 65_536
 _MAX_REDIRECTS = 5
+_LOW_DETAIL_MAX_EDGE = 512
+
+
+def _downscale_low_detail(raw: bytes, max_edge: int = _LOW_DETAIL_MAX_EDGE) -> bytes:
+    """Cap an image's longest edge at ``max_edge`` px when ``detail='low'`` is requested."""
+    import io
+
+    from PIL import Image
+
+    with Image.open(io.BytesIO(raw)) as img:
+        if max(img.width, img.height) <= max_edge:
+            return raw
+        rgb = img.convert("RGB")
+        rgb.thumbnail((max_edge, max_edge), Image.Resampling.BICUBIC)
+        buf = io.BytesIO()
+        rgb.save(buf, format="PNG")
+        return buf.getvalue()
 
 
 def collect_image_refs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -293,7 +310,10 @@ async def fetch_image_bytes(
     out: list[bytes] = []
     for ref in refs:
         try:
-            out.append(await _fetch_one(ref, config))
+            raw = await _fetch_one(ref, config)
+            if ref.get("detail") == "low":
+                raw = await asyncio.to_thread(_downscale_low_detail, raw)
+            out.append(raw)
         except ValueError as exc:
             raise ValueError(f"could not load image: {exc}") from exc
     return out
