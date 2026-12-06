@@ -6,8 +6,9 @@ The file holds only the draft: the target's embedding and LM head stay in the ta
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING
 
 import torch
 

@@ -51,6 +51,9 @@ logger = init_logger(__name__)
 
 Indice2D: TypeAlias = tuple[torch.Tensor, torch.Tensor]
 
+# Seconds between reads of the reserved GPU memory for the replies' status field.
+GPU_MEM_REFRESH_INTERVAL = 1.0
+
 
 def _gib(n_bytes: int) -> str:
     return f"{n_bytes / (1 << 30):.2f} GiB"
@@ -225,6 +228,8 @@ class Scheduler(SchedulerIOMixin):
         self._grammar_compiler: Any = None
         self._grammar_futures: dict[int, tuple[Any, Any]] = {}
         self._think_end_cache: dict[str, tuple[int, ...]] = {}
+        self.gpu_mem_reserved = 0
+        self.gpu_mem_read_at = float("-inf")
         self._model_is_mrope = config.model_config.model_is_mrope
         self._warned_cut_image = False
         moe_cache = getattr(self.engine, "moe_offload_cache", None)
@@ -965,10 +970,15 @@ class Scheduler(SchedulerIOMixin):
 
     def _gpu_mem_bytes(self) -> int:
         """Bytes this engine process holds on the GPU (torch's reserved caching-allocator
-        pool: weights + KV + MoE cache + graphs). 0 on CPU. Cheap, no device sync."""
+        pool: weights + KV + MoE cache + graphs). 0 on CPU. No device sync.
+        Re-read once per GPU_MEM_REFRESH_INTERVAL: memory_reserved builds the whole allocator stats dict (~140 us)."""
         if self.device.type != "cuda":
             return 0
-        return torch.cuda.memory_reserved(self.device)
+        now = time.monotonic()
+        if now - self.gpu_mem_read_at >= GPU_MEM_REFRESH_INTERVAL:
+            self.gpu_mem_reserved = torch.cuda.memory_reserved(self.device)
+            self.gpu_mem_read_at = now
+        return self.gpu_mem_reserved
 
     def _process_one_msg(self, msg: BaseBackendMsg) -> None:
         if isinstance(msg, BatchBackendMsg):

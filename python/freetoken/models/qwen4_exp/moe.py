@@ -14,6 +14,7 @@ from freetoken.kernel.triton.moe_shared_gate import (
 from freetoken.layers import LinearRowParallel, silu_and_mul
 from freetoken.layers.moe import MoELayer, OffloadMoELayer
 from freetoken.models.qwen3_5_moe.moe import Qwen3_5MoE
+from freetoken.utils import if_runs_in_parallel, maybe_run_parallel
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -57,7 +58,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
     """Qwen3_5MoE with the shared-expert gate on triton instead of gemv + sigmoid + mul + add.
 
     Same weights, same state dict. The gate reduction stays ahead of the routed experts, which may write into ``hidden_states`` in place.
-    Inside a captured graph the shared expert runs on a side stream next to the routed experts.
+    Inside a captured graph the shared expert runs on a side stream beside the routed experts.
 
     TP: the offload experts are sharded along the intermediate axis and the bf16 shared expert is
     row-parallel, so both produce partial sums; ``routed + gate * shared`` is linear in them and
@@ -71,6 +72,11 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         super().__init__(config, layer_id=layer_id, prefix=prefix)
         self._comm = DistributedCommunicator()
         self._tp_size = get_tp_info().size
+        self._aux_events = (
+            (torch.cuda.Event(), torch.cuda.Event())
+            if torch.cuda.is_available()
+            else (None, None)
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         parts = self.forward_parts(hidden_states)
@@ -87,12 +93,16 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         materialized tensor (which GatedResidual.combine_norm accepts directly).
         """
         num_tokens, hidden_dim = hidden_states.shape
-        hidden_states = hidden_states.view(-1, hidden_dim)
-        capturing = (
-            hidden_states.is_cuda
-            and side_stream_enabled()
-            and torch.cuda.is_current_stream_capturing()
+        x = hidden_states.view(-1, hidden_dim)
+        stream = (
+            side_stream(x.device) if (x.is_cuda and side_stream_enabled()) else None
         )
+        events = getattr(self, "_aux_events", None)
+        if stream is not None and (events is None or events[0] is None):
+            events = (torch.cuda.Event(), torch.cuda.Event())
+            self._aux_events = events
+        elif events is None:
+            events = (None, None)
         se, ex = self.shared_expert, self.experts
         if (
             self._tp_size > 1
@@ -102,68 +112,52 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         ):
             is_prefill = get_global_ctx().batch.is_prefill
             is_offload = isinstance(ex, OffloadMoELayer)
-            if capturing and not is_prefill:
-                # Overlap local partial-sum branches only; single all_reduce stays on main stream.
-                main = torch.cuda.current_stream()
-                side = side_stream(hidden_states.device)
-                side.wait_stream(main)
-                routed_input = hidden_states.clone()
-                with torch.cuda.stream(side):
-                    shared = se.down_proj.quant_method.apply(
+            tp_stream = None if is_prefill else stream
+
+            def _shared_tp():
+                return (
+                    se.down_proj.quant_method.apply(
                         se.down_proj,
-                        silu_and_mul(se.gate_up_proj.forward(hidden_states)),
-                    )
-                    gate = shared_gate_sigmoid(
-                        hidden_states, self.shared_expert_gate.weight.view(-1)
-                    )
-                router_logits = self._compute_router_logits(routed_input)
+                        silu_and_mul(se.gate_up_proj.forward(x)),
+                    ),
+                    shared_gate_sigmoid(x, self.shared_expert_gate.weight.view(-1)),
+                )
+
+            def _routed_tp():
+                y = x.clone() if if_runs_in_parallel(tp_stream) else x
+                router_logits = self._compute_router_logits(y)
                 if is_offload:
-                    routed = ex.decode_forward(routed_input, router_logits)
-                else:
-                    routed = ex.forward_local(routed_input, router_logits)
-                main.wait_stream(side)
-                out = self._comm.all_reduce(shared_gate_mul_add(routed, shared, gate))
-                return out.view(num_tokens, hidden_dim)
-            router_logits = self._compute_router_logits(hidden_states)
-            gate = shared_gate_sigmoid(
-                hidden_states, self.shared_expert_gate.weight.view(-1)
+                    return (
+                        ex.prefill_forward(y, router_logits)
+                        if is_prefill
+                        else ex.decode_forward(y, router_logits)
+                    )
+                return ex.forward_local(y, router_logits)
+
+            # Overlap local partial-sum branches only; single all_reduce stays on main stream.
+            (shared, gate), routed = maybe_run_parallel(
+                _shared_tp, _routed_tp, *events, tp_stream
             )
-            shared = se.down_proj.quant_method.apply(
-                se.down_proj, silu_and_mul(se.gate_up_proj.forward(hidden_states))
-            )
-            if is_offload:
-                if is_prefill:
-                    routed = ex.prefill_forward(hidden_states, router_logits)
-                else:
-                    routed = ex.decode_forward(hidden_states, router_logits)
-            else:
-                routed = ex.forward_local(hidden_states, router_logits)
             out = self._comm.all_reduce(shared_gate_mul_add(routed, shared, gate))
             return out.view(num_tokens, hidden_dim)
-        if capturing and self._tp_size == 1:
-            main = torch.cuda.current_stream()
-            side = side_stream(hidden_states.device)
-            side.wait_stream(main)
-            routed_input = hidden_states.clone()
-            with torch.cuda.stream(side):
-                shared = se.forward(hidden_states)
-                gate = shared_gate_sigmoid(
-                    hidden_states, self.shared_expert_gate.weight.view(-1)
-                )
-            router_logits = self._compute_router_logits(routed_input)
-            routed = ex.forward(hidden_states=routed_input, router_logits=router_logits)
-            main.wait_stream(side)
-            return (
-                routed.view(num_tokens, hidden_dim),
-                shared.view(num_tokens, hidden_dim),
-                gate,
+
+        tp1_stream = stream if self._tp_size == 1 else None
+
+        def _shared():
+            return se.forward(x), shared_gate_sigmoid(
+                x, self.shared_expert_gate.weight.view(-1)
             )
-        router_logits = self._compute_router_logits(hidden_states)
-        gate = shared_gate_sigmoid(
-            hidden_states, self.shared_expert_gate.weight.view(-1)
+
+        def _routed():
+            # in parallel the experts get their own copy: they may write into their input while the shared branch reads x
+            y = x.clone() if if_runs_in_parallel(tp1_stream) else x
+            return ex.forward(
+                hidden_states=y, router_logits=self._compute_router_logits(y)
+            )
+
+        (shared, gate), routed = maybe_run_parallel(
+            _shared, _routed, *events, tp1_stream
         )
-        shared = se.forward(hidden_states)
-        routed = ex.forward(hidden_states=hidden_states, router_logits=router_logits)
         return (
             routed.view(num_tokens, hidden_dim),
             shared.view(num_tokens, hidden_dim),

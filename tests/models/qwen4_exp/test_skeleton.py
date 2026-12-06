@@ -303,7 +303,7 @@ def test_ple_forward_matches_hf():
 
 
 def _fresh_ctx(**fields):
-    import freetoken.core as core
+    from freetoken import core
     from freetoken.core import Context, set_global_ctx
 
     core._GLOBAL_CTX = None  # test-only: each scenario builds its own ctx

@@ -4,23 +4,23 @@ Serves ``AttnType.QSA`` over ``kvcache/qsa_pool.py``: paged GQA K/V for the 12 f
 layers, a compressed index-key slab holding one key per ``index_ratio`` tokens, and a
 per-request pending ring for the group a forward leaves open. The 36 GDN layers never reach
 this backend, and the model has no dense attention layer, so :meth:`forward` is not served --
-the only entry point is :meth:`qsa_forward`, or inside a captured graph :meth:`qsa_select`
-(index cache only) followed by :meth:`qsa_attend` (K/V store + sparse attention).
+``models/qwen4_exp/attention.py`` calls :meth:`qsa_select` (steps 1-4, the index cache only) and
+then :meth:`qsa_attend` (5-6); :meth:`qsa_forward` composes both for callers and tests.
 
 One QSA layer's forward, all ragged over ``[T, ...]`` metadata:
 
-1. store K/V at ``batch.out_loc``;
-2. pool each row's closing group (members at positions >= ``cached_len`` come from this
+1. pool each row's closing group (members at positions >= ``cached_len`` come from this
    forward's raw index keys, the older ones from the pending ring), zero-centered rmsnorm it
    and rope it at the group's first position, then scatter it into the slab row
    ``out_loc // index_ratio`` (rows whose group does not close land on the request's scratch
    row and are never read);
-3. store this forward's last ``ring_capacity`` raw index keys per request into the ring;
-4. norm+rope the indexer queries at their own positions;
-5. score every COMPLETE visible block (``sum_h relu(<q_h, k_bar_b>) / sqrt(index_head_dim)``,
+2. store this forward's last ``ring_capacity`` raw index keys per request into the ring;
+3. norm+rope the indexer queries at their own positions;
+4. score every COMPLETE visible block (``sum_h relu(<q_h, k_bar_b>) / sqrt(index_head_dim)``,
    clamped to ``kvlen // index_ratio`` -- slab rows are never cleared, so stale rows must stay
    unreachable), take the top ``index_budget // index_ratio`` blocks, expand them to token
    indices plus the causal tail of the open group;
+5. store K/V at ``batch.out_loc``;
 6. attend to exactly those tokens.
 
 Addressing: the engine pins ``page_size == 64`` (this backend's ``page_sizes``), so a group of
@@ -54,6 +54,18 @@ _CPU_PINNED = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
 # 256 KB per row at a 1M-token context, so a long prefill must be scored in row chunks.
 _LOGITS_WORKSPACE_BYTES = 128 << 20
 _SCORE_ROWS = 16  # prefill query rows per score program (qsa_mqa_paged_rows)
+
+
+def _uniform_rows(seqlens_q: list[int]) -> int:
+    """Rows per request when every request has the same small number (decode, spec verify), else 1."""
+    from freetoken.kernel.triton.qsa.score import MAX_ROWS_PER_REQUEST
+
+    rows = seqlens_q[0] if seqlens_q else 1
+    return (
+        rows
+        if 1 <= rows <= MAX_ROWS_PER_REQUEST and all(n == rows for n in seqlens_q)
+        else 1
+    )
 
 
 TORCH_TOPK_ENV = "FREETOKEN_QSA_TORCH_TOPK"
@@ -120,6 +132,7 @@ class QSASparseMetadata(BaseAttnMetadata):
     last_indices:     torch.Tensor  # gpu
     qo_indptr_cpu:    torch.Tensor  # cpu pinned int32 [bs+1]
     kv_len_cpu:       torch.Tensor  # cpu pinned int32 [bs]
+    rows_per_req:     int = 1       # >1: every request has this many consecutive rows (spec verify), scored together
     # Ragged per-token / per-request addressing. Decode defers these to the static graph
     # buffers (prepare_for_replay) or to a lazy eager snapshot at the first QSA layer.
     token_to_req:     torch.Tensor | None = None  # [T] int32
@@ -138,8 +151,6 @@ class QSASparseMetadata(BaseAttnMetadata):
     k_rope_cache:     torch.Tensor | None = None  # [T, rotary_dim] float32
     # Prefill scoring: row-tile maps per (start, end) row chunk, built by the first QSA layer.
     score_tiles:      dict | None = None
-    # Static graph-staged verify row-tile map ([2, bs] int32) for speculative verify (rows_per_req > 1).
-    verify_tile_map:  torch.Tensor | None = None
     is_prefill:       bool = False
     # fmt: on
 
@@ -273,6 +284,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
             last_indices=last,
             qo_indptr_cpu=qo_indptr,
             kv_len_cpu=kv_len,
+            rows_per_req=_uniform_rows(seqlens_q),
         )
         md.is_prefill = getattr(batch, "phase", None) == "prefill"
         batch.attn_metadata = md
@@ -297,12 +309,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
         return get_global_ctx().page_table[:, :: self.page_size]
 
     def _scores_in_row_tiles(self, md: QSASparseMetadata) -> bool:
-        """Score several query rows of one request per program for prefill and graph-staged
-        speculative verify (whose static ``verify_tile_map`` keeps a fixed address across
-        warmup, capture, and every replay)."""
-        return self.index_heads == 4 and (
-            md.is_prefill or md.verify_tile_map is not None
-        )
+        """Score 16 prefill query rows of one request per program (verify/decode use grouped ``qsa_mqa_paged``)."""
+        return self.index_heads == 4 and md.is_prefill
 
     def _block_table(self, table_idx: torch.Tensor) -> torch.Tensor:
         return (
@@ -325,9 +333,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
         md.seq_lens = self._graph["kvlen"][:bs]
         md.ring_slots = self._graph["table_idx"][:bs]
         md.token_to_req = self._graph["token_to_req"][: bs * self._capture_rows_per_req]
+        md.rows_per_req = _uniform_rows([self._capture_rows_per_req])
         md.cu_seqlens = self._graph["cu_seqlens"][: bs + 1]
-        vtm = self._graph.get("verify_tile_map")
-        md.verify_tile_map = vtm[:, :bs] if vtm is not None else None
 
     def _snapshot_decode(self, md: QSASparseMetadata, batch: Batch) -> None:
         """Eager decode (not graph-staged): this step's rows, once per forward. The live
@@ -340,6 +347,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
         md.seq_lens = md.kv_len_cpu.to(self.device, non_blocking=True)
         md.token_to_req = torch.arange(bs, dtype=torch.int32, device=self.device)
         md.cu_seqlens = torch.arange(bs + 1, dtype=torch.int32, device=self.device)
+        md.rows_per_req = 1
 
     # ----- dense layers -------------------------------------------------------------------
     def forward(
@@ -353,7 +361,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
     ) -> torch.Tensor:
         raise NotImplementedError(
             "qsa_sparse serves QSA layers only (Qwen3.8-Flash-Next has no dense attention "
-            "layer); the QSA layer calls qsa_forward"
+            "layer); the QSA layer calls qsa_select and qsa_attend"
         )
 
     # ----- QSA layers ---------------------------------------------------------------------
@@ -377,7 +385,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
         """Update the index cache with this forward's keys and return each row's selected token indices.
 
         Reads and writes the index cache, the per-forward plan and (mrope) the stored rope positions,
-        never the K/V pool, so it may run on a side stream beside the q/k/v projection.
+        never the K/V pool, so it may run beside the q/k/v projection.
         """
         md = batch.attn_metadata
         assert isinstance(md, QSASparseMetadata)
@@ -597,8 +605,11 @@ class QSASparseAttnBackend(BaseAttnBackend):
         cmp_pages = self._cmp_pages(slot)
         columns = md.block_table.shape[1] * self.cmp_page_size
         indices = self._scratch("indices", rows, self._indices_width, dtype=torch.int32)
-        rows_per_chunk = max(1, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1))
         row_tiles = self._scores_in_row_tiles(md)
+        group = 1 if row_tiles else md.rows_per_req
+        rows_per_chunk = max(
+            group, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1) // group * group
+        )
         for start in range(0, rows, rows_per_chunk):
             end = min(start + rows_per_chunk, rows)
             chunk = slice(start, end)
@@ -606,17 +617,14 @@ class QSASparseAttnBackend(BaseAttnBackend):
             visible = self._scratch("visible", end - start, dtype=torch.int32)
             tile_map: torch.Tensor | None = None
             if row_tiles:
-                if md.verify_tile_map is not None and start == 0 and end == rows:
-                    tile_map = md.verify_tile_map
-                elif md.is_prefill:
-                    if md.score_tiles is None:
-                        md.score_tiles = {}
-                    tile_map = md.score_tiles.get((start, end))
-                    if tile_map is None:
-                        tile_map = qsa_score_tile_map(
-                            md.qo_indptr_cpu, start, end, _SCORE_ROWS, self.device
-                        )
-                        md.score_tiles[(start, end)] = tile_map
+                if md.score_tiles is None:
+                    md.score_tiles = {}
+                tile_map = md.score_tiles.get((start, end))
+                if tile_map is None:
+                    tile_map = qsa_score_tile_map(
+                        md.qo_indptr_cpu, start, end, _SCORE_ROWS, self.device
+                    )
+                    md.score_tiles[(start, end)] = tile_map
             if tile_map is not None:
                 qsa_mqa_paged_rows(
                     q_index[chunk],
@@ -642,6 +650,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
                     self.ratio,
                     logits,
                     visible,
+                    rows_per_request=group,
                 )
             blocks = self._scratch(
                 "blocks", end - start, self.block_topk, dtype=torch.int32
@@ -722,7 +731,11 @@ class QSASparseAttnBackend(BaseAttnBackend):
         width = get_global_ctx().page_table.shape[1]
         pages = -(-width // self.page_size)
         columns = pages * self.cmp_page_size
-        chunk = max(1, min(rows, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1)))
+        group = _uniform_rows([rows_per_req])
+        chunk = max(
+            group,
+            min(rows, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1) // group * group),
+        )
         topk_scratch = self._topk_scratch_width(columns)
 
         def empty(*shape: int, dtype: torch.dtype) -> torch.Tensor:
@@ -751,17 +764,6 @@ class QSASparseAttnBackend(BaseAttnBackend):
                 rows, self.index_heads, self.index_head_dim, dtype=self.index_dtype
             ),
         }
-        if rows_per_req > 1 and rows_per_req <= _SCORE_ROWS and self.index_heads == 4:
-            self._graph["verify_tile_map"] = torch.stack(
-                [
-                    torch.arange(max_bs, dtype=torch.int32, device=self.device)
-                    * rows_per_req,
-                    torch.full(
-                        (max_bs,), rows_per_req, dtype=torch.int32, device=self.device
-                    ),
-                ],
-                dim=0,
-            )
         if topk_scratch:
             self._graph["topk_scratch"] = empty(chunk, topk_scratch, dtype=torch.int32)
 
