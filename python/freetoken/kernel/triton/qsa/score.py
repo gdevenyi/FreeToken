@@ -12,6 +12,8 @@ import torch
 import triton
 import triton.language as tl
 from freetoken.kernel.triton.e4m3_compat import e4m3_native_cx, e4m3_u8_to_f32
+from triton.language import target_info
+from triton.runtime.jit import constexpr_function
 
 # The column axis is sized for the longest context, so most programs of a short context exit at once.
 # Decode and spec verify rows: few programs, one tile each. Prefill rows: more programs to balance rows of different lengths, 8 tiles each to feed the software pipeline.
@@ -28,11 +30,22 @@ def sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
+@constexpr_function
+def _e4m3_exact_fp8_dot_cx():
+    """Blackwell (sm_100+) e4m3 MMA accumulates in exact fp32; Ada (sm_89) e4m3 MMA uses a
+    low-precision internal accumulator (~14-bit mantissa, max_err ~2e-3) that flips top-k
+    block selection, while Hopper (sm_90) converts e4m3 to f16 under num_warps=2 anyway."""
+    return e4m3_native_cx() and target_info.cuda_capability_geq(10, 0)
+
+
 @triton.jit
 def _e4m3_operand(codes):
-    """e4m3 codes as a dot operand: fp8 on sm_89+ (an e4m3 MMA on sm_89 / sm_120, Triton converts to f16 on sm_90 / sm_100), decoded to bf16 below; the products are exact either way."""
-    if e4m3_native_cx():
+    """e4m3 codes as an exact dot operand: fp8 on sm_100+, single-instruction e4m3->f16 on
+    sm_89/sm_90 (exact fp32 f16 MMA), decoded to bf16 below sm_89."""
+    if _e4m3_exact_fp8_dot_cx():
         return codes.to(tl.float8e4nv, bitcast=True)
+    elif e4m3_native_cx():
+        return codes.to(tl.float8e4nv, bitcast=True).to(tl.float16)
     else:
         return e4m3_u8_to_f32(codes).to(tl.bfloat16)
 
