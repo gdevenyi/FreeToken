@@ -93,7 +93,7 @@ class TritonMxfp4MoEKernel(MoEKernel):
                 limit,
                 view.n,
                 act_block=act_block,
-                has_inactive=layer.ep_size > 1,
+                has_inactive=getattr(layer, "ep_size", 1) > 1,
             )
         from freetoken.moe.fused_ds_fp4 import routed_experts_fp4
 

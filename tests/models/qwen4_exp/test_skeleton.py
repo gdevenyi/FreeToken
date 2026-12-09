@@ -849,11 +849,7 @@ def test_decoder_stack_prefill_and_decode(monkeypatch, model_type):
         return wrapped
 
     layer0, layer1 = model.model.layers.op_list[:2]
-    monkeypatch.setattr(
-        layer0.mlp_hyper_connection,
-        "combine",
-        record("output", layer0.mlp_hyper_connection.combine),
-    )
+    monkeypatch.setattr(layer0, "forward", record("output", layer0.forward))
     monkeypatch.setattr(
         layer1.attn_hyper_connection,
         "mix",

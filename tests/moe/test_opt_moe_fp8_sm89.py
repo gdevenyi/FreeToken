@@ -569,8 +569,8 @@ class TestSm89Nvfp4Prefill:
             -6.0,
         ]
         all_u8 = torch.arange(256, dtype=torch.uint8)
-        e4m3 = all_u8.view(torch.float8_e4m3fn)
-        s_f32 = e4m3[e4m3.isfinite()].float()
+        e4m3_f32 = all_u8.view(torch.float8_e4m3fn).float()
+        s_f32 = e4m3_f32[e4m3_f32.isfinite()]
         s_f16 = (s_f32 * 128.0).half()
         assert s_f16.isfinite().all()
         for code, val in enumerate(e2m1_vals):

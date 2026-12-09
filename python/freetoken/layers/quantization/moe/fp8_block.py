@@ -294,6 +294,10 @@ class MarlinFp8BlockMoEKernel(MoEKernel):
     def worth_it(self, cfg: MoEConfig) -> bool:
         return (8, 0) <= backend.device_capability() < (10, 0)
 
+    def shard_alignment(self, cfg: MoEConfig) -> int:
+        # Marlin FP8 block scales and local_intermediate require whole 128-wide blocks.
+        return BLOCK
+
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
         i, h = cfg.local_intermediate, cfg.hidden
         scale_dtype = (
@@ -446,7 +450,7 @@ class TritonFp8BlockMoEKernel(MoEKernel):
                 layer.apply_router_weight_on_input,
                 alpha,
                 limit,
-                has_inactive=layer.ep_size > 1,
+                has_inactive=getattr(layer, "ep_size", 1) > 1,
             )
         return fused_experts_decode_fp8_block(
             x,

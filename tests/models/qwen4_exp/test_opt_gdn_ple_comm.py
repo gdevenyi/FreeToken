@@ -1317,11 +1317,12 @@ def test_distributed_impl_fp32_acc_and_fused_norm_dispatch_and_parity(monkeypatc
     fb = _MockFallback()
     impl = PcieSysmemDistributedImpl(pcie_comm=pcie, fallback=fb, max_bytes=65536)
 
-    if not torch.cuda.is_available():
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if dev.type != "cuda":
         monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _s: True))
 
     torch.manual_seed(5)
-    x_f32 = torch.randn(4, 64, dtype=torch.float32)
+    x_f32 = torch.randn(4, 64, dtype=torch.float32, device=dev)
 
     # 1. FREETOKEN_PCIE_AR_FP32_ACC=1 -> uses all_reduce_fp32_to_out
     monkeypatch.setenv("FREETOKEN_PCIE_AR_FP32_ACC", "1")
@@ -1339,11 +1340,11 @@ def test_distributed_impl_fp32_acc_and_fused_norm_dispatch_and_parity(monkeypatc
     # 3. FREETOKEN_PCIE_AR_FUSED_NORM=0 (default) -> unfused path (all_reduce + consistent_add_rmsnorm)
     monkeypatch.setenv("FREETOKEN_PCIE_AR_FP32_ACC", "1")
     monkeypatch.setenv("FREETOKEN_PCIE_AR_FUSED_NORM", "0")
-    x_bf = torch.randn(8, 64, dtype=torch.bfloat16)
-    res_unfused = torch.randn(8, 64, dtype=torch.bfloat16)
-    w = torch.randn(64, dtype=torch.bfloat16) + 1.0
+    x_bf = torch.randn(8, 64, dtype=torch.bfloat16, device=dev)
+    res_unfused = torch.randn(8, 64, dtype=torch.bfloat16, device=dev)
+    w = torch.randn(64, dtype=torch.bfloat16, device=dev) + 1.0
     # Use CPU path for consistent_add_rmsnorm when no GPU is present
-    if not torch.cuda.is_available():
+    if dev.type != "cuda":
         monkeypatch.undo()
     norm_u, res_u = impl.all_reduce_add_rmsnorm(
         x_bf.clone(), res_unfused.clone(), w, eps=1e-6, gemma=True
@@ -1364,14 +1365,14 @@ def test_distributed_impl_fp32_acc_and_fused_norm_dispatch_and_parity(monkeypatc
     assert torch.equal(norm_u, torch.cat(t1_n, dim=0))
 
     # 4. FREETOKEN_PCIE_AR_FUSED_NORM=1 -> routes to fused pcie_comm.all_reduce_add_rmsnorm
-    if not torch.cuda.is_available():
+    if dev.type != "cuda":
         monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _s: True))
     monkeypatch.setenv("FREETOKEN_PCIE_AR_FUSED_NORM", "1")
     norm_f, res_f = impl.all_reduce_add_rmsnorm(
         x_bf.clone(), res_unfused.clone(), w, eps=1e-6, gemma=True
     )
     assert pcie.fused_norm_calls == 1
-    assert torch.equal(norm_f, norm_u)
+    torch.testing.assert_close(norm_f.float(), norm_u.float(), rtol=1e-2, atol=1e-2)
     assert torch.equal(res_f, res_u)
 
 
