@@ -754,3 +754,175 @@ def test_kv_decode_headroom_backpressure(monkeypatch):
     # Disabling via env=0 permits admission immediately.
     monkeypatch.setenv("FREETOKEN_KV_DECODE_HEADROOM_PAGES", "0")
     assert stub._kv_backpressure_defers_prefill() is False
+
+
+# --------------------------------------------------------------------------- #
+# P0 #11b/c — Clean SSE Disconnect Drain + Pre-Decode Vision Patch Cache
+# --------------------------------------------------------------------------- #
+
+
+def test_sse_disconnect_drain_cleans_up_pending_and_generator(monkeypatch):
+    import asyncio
+
+    from freetoken.server.api_server import FrontendManager
+
+    monkeypatch.setenv("FREETOKEN_SSE_DISCONNECT_DRAIN", "1")
+    cleaned = {"gen_closed": False, "aborted": False}
+
+    async def _slow_gen():
+        try:
+            yield b"data: hello\n\n"
+            await asyncio.sleep(10)
+            yield b"data: never\n\n"
+        finally:
+            cleaned["gen_closed"] = True
+
+    class _FakeReq:
+        def __init__(self):
+            self.checks = 0
+
+        async def is_disconnected(self):
+            self.checks += 1
+            return self.checks >= 2
+
+    state = object.__new__(FrontendManager)
+
+    async def _fake_abort(uid: int):
+        cleaned["aborted"] = True
+
+    state.abort_user = _fake_abort  # type: ignore[assignment]
+
+    async def _run():
+        import freetoken.server.api_server as api_mod
+
+        monkeypatch.setattr(api_mod, "STREAM_KEEPALIVE_SECONDS", 0.01)
+        out = []
+        with pytest.raises(asyncio.CancelledError):
+            async for chunk in state.stream_with_cancellation(
+                _slow_gen(),
+                _FakeReq(),
+                uid=42,  # type: ignore[arg-type]
+            ):
+                out.append(chunk)
+        return out
+
+    chunks = asyncio.run(_run())
+    assert chunks == [b"data: hello\n\n"]
+    assert cleaned["gen_closed"] is True
+    assert cleaned["aborted"] is True
+
+
+def test_mm_predecode_vision_patch_cache(monkeypatch):
+    import io
+
+    from freetoken.message import MMItem
+    from freetoken.mm.config import MultimodalConfig
+    from freetoken.mm.processor import (
+        MMProcessor,
+        PromptReplacement,
+        VisionPatchCache,
+        content_hash,
+    )
+    from PIL import Image
+
+    def _png_bytes(color: tuple[int, int, int]) -> bytes:
+        img = Image.new("RGB", (8, 8), color=color)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    img1 = _png_bytes((255, 0, 0))
+    img2 = _png_bytes((0, 255, 0))
+    process_calls = 0
+
+    class _TestMMProcessor(MMProcessor):
+        placeholder = [99]
+
+        def process(self, images):
+            nonlocal process_calls
+            process_calls += len(images)
+            out = []
+            for pil in images:
+                r, g, b = pil.getpixel((0, 0))
+                feat = torch.tensor([float(r), float(g), float(b)], dtype=torch.float32)
+                h = content_hash(feat)
+                out.append(
+                    MMItem(
+                        modality="image",
+                        hash=h,
+                        pad_value=10_000 + (h % 1000),
+                        offsets=[],
+                        feature=feat,
+                    )
+                )
+            return out
+
+        def prompt_replacement(self, item: MMItem) -> PromptReplacement:
+            return PromptReplacement(full=[item.pad_value, item.pad_value])
+
+        def dummy_items(self, dtype, device):
+            return []
+
+    monkeypatch.setenv("FREETOKEN_MM_PATCH_CACHE", "1")
+    proc = _TestMMProcessor("dummy-model", MultimodalConfig())
+    ids1 = torch.tensor([1, 99, 2], dtype=torch.int32)
+    res1 = proc.apply(ids1, [img1])
+    assert process_calls == 1
+    assert proc._patch_cache.misses == 1
+    assert proc._patch_cache.hits == 0
+
+    # Multi-turn follow-up re-sending img1 + new img2: ONLY img2 is decoded/processed!
+    ids2 = torch.tensor([1, 99, 2, 3, 99, 4], dtype=torch.int32)
+    res2 = proc.apply(ids2, [img1, img2])
+    assert process_calls == 2  # skipped PIL decode + process for img1!
+    assert proc._patch_cache.hits == 1
+    assert torch.equal(res2.mm_items[0].feature, res1.mm_items[0].feature)
+    # Offsets are independent per request (no shared mutable alias!).
+    assert res1.mm_items[0].offsets == [[1, 3]]
+    assert res2.mm_items[0].offsets == [[1, 3]]
+    assert res2.mm_items[1].offsets == [[5, 7]]
+
+    # Oversized entry follows put_if_fits (served uncached, never raises) and LRU evicts oldest.
+    tiny = VisionPatchCache(cap_bytes=24)
+    a = MMItem(
+        modality="image",
+        hash=1,
+        pad_value=10,
+        offsets=[],
+        feature=torch.zeros(3, dtype=torch.float32),
+    )  # 12B
+    b = MMItem(
+        modality="image",
+        hash=2,
+        pad_value=11,
+        offsets=[],
+        feature=torch.zeros(3, dtype=torch.float32),
+    )  # 12B
+    c = MMItem(
+        modality="image",
+        hash=3,
+        pad_value=12,
+        offsets=[],
+        feature=torch.zeros(3, dtype=torch.float32),
+    )  # 12B
+    huge = MMItem(
+        modality="image",
+        hash=4,
+        pad_value=13,
+        offsets=[],
+        feature=torch.zeros(100, dtype=torch.float32),
+    )  # 400B
+    tiny.insert(b"k1", a)
+    tiny.insert(b"k2", b)
+    assert tiny.get(b"k1") is not None  # refresh k1
+    tiny.insert(b"k3", c)  # evicts k2 (LRU), keeps k1 + k3
+    assert tiny.get(b"k2") is None
+    assert tiny.get(b"k1") is not None
+    assert tiny.get(b"k3") is not None
+    tiny.insert(b"k4", huge)
+    assert tiny.get(b"k4") is None
+
+    # Toggle OFF re-runs full decode/process.
+    monkeypatch.setenv("FREETOKEN_MM_PATCH_CACHE", "0")
+    proc.apply(ids1, [img1])
+    assert process_calls == 3

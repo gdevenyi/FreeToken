@@ -881,8 +881,20 @@ async def with_keepalive(events: AsyncIterator[GenEvent], interval: float):
             task = None
             yield ev
     finally:
+        from freetoken.env import ENV
+
         if task is not None:
-            task.cancel()
+            if not task.done():
+                task.cancel()
+            if ENV.SSE_DISCONNECT_DRAIN.current():
+                await asyncio.gather(task, return_exceptions=True)
+        if ENV.SSE_DISCONNECT_DRAIN.current():
+            aclose = getattr(aiter, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except BaseException:
+                    pass
 
 
 def _record_generation(

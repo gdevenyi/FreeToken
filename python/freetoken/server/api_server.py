@@ -497,8 +497,20 @@ class FrontendManager:
                 pending = None
                 yield chunk
         finally:
-            if pending is not None and not pending.done():
-                pending.cancel()
+            from freetoken.env import ENV
+
+            if pending is not None:
+                if not pending.done():
+                    pending.cancel()
+                if ENV.SSE_DISCONNECT_DRAIN.current():
+                    # Drain cancelled/completed pending task so no orphaned coroutine or
+                    # "Task exception was never retrieved" warning leaks (tabbyAPI 2fe91a7).
+                    await asyncio.gather(pending, return_exceptions=True)
+            if ENV.SSE_DISCONNECT_DRAIN.current() and not finished:
+                aclose = getattr(chunks, "aclose", None)
+                if callable(aclose):
+                    with contextlib.suppress(BaseException):
+                        await aclose()
             # finally, not `except CancelledError`: the abort must go out however the stream dies;
             # only a stream that ran to completion leaves the engine with nothing to stop.
             if not finished:

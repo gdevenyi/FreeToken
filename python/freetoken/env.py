@@ -130,6 +130,12 @@ class EnvClassSingleton:
     SKIP_RESTORED_KV_D2H = EnvBool(True)
     # decode KV headroom pages reserved per active lane before admitting new concurrent prefills (SmallTide 4619182); 0 = off
     KV_DECODE_HEADROOM_PAGES = EnvInt(32)
+    # drain pending SSE/async-disconnect tasks and close iterators cleanly on cancellation (tabbyAPI 2fe91a7)
+    SSE_DISCONNECT_DRAIN = EnvBool(True)
+    # pre-decode content-hashed LRU vision patch cache in MMProcessor.apply (warp34 vision/ingress.rs)
+    MM_PATCH_CACHE = EnvBool(True)
+    # vision patch cache budget in MiB (0 = auto host RAM / 64 clamped to [256, 2048] MiB)
+    MM_PATCH_CACHE_MB = EnvInt(0)
 
     def __new__(cls):
         # single instance

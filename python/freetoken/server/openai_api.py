@@ -293,10 +293,14 @@ async def _await_watching_disconnect(
             if await request.is_disconnected():
                 break
     except asyncio.CancelledError:
+        from freetoken.env import ENV
+
         # The handler itself was cancelled (server shutdown): deliver the abort,
-        # then let the cancellation propagate - mirrors stream_with_cancellation.
+        # then drain the generation task cleanly before letting cancellation propagate.
         await abort_all()
         gen.cancel()
+        if ENV.SSE_DISCONNECT_DRAIN.current():
+            await asyncio.gather(gen, return_exceptions=True)
         raise
     # Client gone. Deliver the AbortMsg first (the decode stops sooner), then
     # wind down the drain task; its result is undeliverable either way.
