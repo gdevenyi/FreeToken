@@ -137,7 +137,14 @@ def _get_sm_count(device: torch.device) -> int:
     return props.multi_processor_count
 
 
+# Keep ROWS_PER_BLOCK=1 across all decode (T=1) and spec-verify (T=3..16) row counts
+# so GatedRMSNorm uses the identical per-row reduction tree (P1 #14 verify-window norm parity).
+VERIFY_PARITY_MAX_ROWS = 1024
+
+
 def calc_rows_per_block(M: int, device: torch.device) -> int:
+    if M <= VERIFY_PARITY_MAX_ROWS:
+        return 1
     sm_count = _get_sm_count(device)
     rows_per_block = triton.next_power_of_2(triton.cdiv(M, 2 * sm_count))
     rows_per_block = min(rows_per_block, MAX_ROWS_PER_BLOCK)

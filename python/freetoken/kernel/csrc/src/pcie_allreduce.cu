@@ -177,6 +177,33 @@ __device__ __forceinline__ void barrier_epoch_release(Signal *sig0,
   __syncthreads();
 }
 
+__device__ __forceinline__ float block_reduce_sum_f32(float val, float *sm_red) {
+  // Fixed 512-thread (16-warp) reduction tree: identical across T=1 and T=3..16.
+  constexpr unsigned int kFullMask = 0xffffffffu;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val += __shfl_down_sync(kFullMask, val, offset);
+  }
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  if (lane == 0) {
+    sm_red[warp] = val;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float v = (lane < (kThreadsPerBlock / 32)) ? sm_red[lane] : 0.0f;
+#pragma unroll
+    for (int offset = (kThreadsPerBlock / 64); offset > 0; offset >>= 1) {
+      v += __shfl_down_sync(kFullMask, v, offset);
+    }
+    if (lane == 0) {
+      sm_red[0] = v;
+    }
+  }
+  __syncthreads();
+  return sm_red[0];
+}
+
 template <typename T> struct ElemTraits;
 
 template <> struct ElemTraits<__nv_bfloat16> {
@@ -298,6 +325,325 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 1)
   }
 }
 
+// FP32 unrounded accumulation with single post-AllReduce BF16/FP16 rounding
+// (P1 #14, magnitude 2e2a9e973): cuts TP=2 KLD drift by avoiding double rounding.
+template <typename OutT>
+__global__ void __launch_bounds__(kThreadsPerBlock, 1)
+    tp2_pcie_all_reduce_f32_to_low_kernel(const float *__restrict__ local_in,
+                                          OutT *__restrict__ out, float *s0,
+                                          float *s1, Signal *__restrict__ sig0,
+                                          Signal *__restrict__ sig1, int rank,
+                                          size_t num_elems) {
+  using OutTraits = ElemTraits<OutT>;
+  static_assert(sizeof(OutT) == 2, "OutT must be 16-bit float");
+
+  Signal *self_sg = (rank == 0) ? sig0 : sig1;
+  const bool dma_tx = (num_elems * sizeof(float)) >= kDmaThresholdBytes;
+  const bool odd = next_comm_bank_odd(self_sg, !dma_tx);
+
+  float *s0_buf = dma_tx ? s0 : stage_epoch_ptr(s0, self_sg, odd, num_elems);
+  float *s1_buf = dma_tx ? s1 : stage_epoch_ptr(s1, self_sg, odd, num_elems);
+  float *my_s = (rank == 0) ? s0_buf : s1_buf;
+  const float *peer_s = (rank == 0) ? s1_buf : s0_buf;
+
+  const size_t tid =
+      static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+  if (!dma_tx) {
+    const bool tx_vec_ok =
+        ((num_elems & 3ULL) == 0ULL) &&
+        (((reinterpret_cast<uintptr_t>(local_in) |
+           reinterpret_cast<uintptr_t>(my_s)) &
+          15u) == 0u);
+    if (tx_vec_ok) {
+      const size_t num_vec4 = num_elems >> 2;
+      const uint4 *local_v = reinterpret_cast<const uint4 *>(local_in);
+      uint4 *my_v = reinterpret_cast<uint4 *>(my_s);
+      for (size_t i = tid; i < num_vec4; i += stride) {
+        st_global_wb_v4(my_v + i, local_v[i]);
+      }
+    } else {
+      for (size_t idx = tid; idx < num_elems; idx += stride) {
+        st_stage_elem(my_s + idx, local_in[idx]);
+      }
+    }
+  }
+  __threadfence_system();
+
+  barrier_epoch_release(sig0, sig1, self_sg, rank);
+
+  const bool rx_vec8_ok =
+      ((num_elems & 7ULL) == 0ULL) &&
+      (((reinterpret_cast<uintptr_t>(local_in) |
+         reinterpret_cast<uintptr_t>(out) |
+         reinterpret_cast<uintptr_t>(peer_s)) &
+        15u) == 0u);
+  if (rx_vec8_ok) {
+    const size_t num_vec8 = num_elems >> 3;
+    const uint4 *local_v = reinterpret_cast<const uint4 *>(local_in);
+    const uint4 *peer_v = reinterpret_cast<const uint4 *>(peer_s);
+    uint4 *out_v = reinterpret_cast<uint4 *>(out);
+    for (size_t i = tid; i < num_vec8; i += stride) {
+      const uint4 lv0 = local_v[2 * i];
+      const uint4 lv1 = local_v[2 * i + 1];
+      const uint4 pv0 = ld_global_cv_v4(peer_v + 2 * i);
+      const uint4 pv1 = ld_global_cv_v4(peer_v + 2 * i + 1);
+      const float *lf0 = reinterpret_cast<const float *>(&lv0);
+      const float *lf1 = reinterpret_cast<const float *>(&lv1);
+      const float *pf0 = reinterpret_cast<const float *>(&pv0);
+      const float *pf1 = reinterpret_cast<const float *>(&pv1);
+      uint4 ov;
+      OutT *ot = reinterpret_cast<OutT *>(&ov);
+#pragma unroll
+      for (int d = 0; d < 4; ++d) {
+        const float sum0 = (rank == 0) ? (lf0[d] + pf0[d]) : (pf0[d] + lf0[d]);
+        const float sum1 = (rank == 0) ? (lf1[d] + pf1[d]) : (pf1[d] + lf1[d]);
+        ot[d] = OutTraits::from_acc(sum0);
+        ot[d + 4] = OutTraits::from_acc(sum1);
+      }
+      out_v[i] = ov;
+    }
+  } else {
+    for (size_t idx = tid; idx < num_elems; idx += stride) {
+      const float a_loc = local_in[idx];
+      const float a_peer = ld_peer_elem(peer_s + idx);
+      out[idx] = OutTraits::from_acc((rank == 0) ? (a_loc + a_peer)
+                                                 : (a_peer + a_loc));
+    }
+  }
+
+  if (dma_tx) {
+    barrier_epoch_release(sig0, sig1, self_sg, rank);
+  }
+}
+
+// Fused TP=2 AllReduce + Residual-Add + RMSNorm (P1 #14, tessera arx.cu:475 /
+// project-maya df082887):
+//   - Tier 1 (< 64 KiB): 1-barrier SM write-back TX + fused single-pass RX/add/norm.
+//   - Tier 2 (>= 64 KiB): DMA TX + 2-barrier fused RX/add/norm using the EXACT SAME
+//     fixed 512-thread per-row reduction tree so T=1 decode and T=3..16 verify match
+//     bit-for-bit.
+//   - Supports both BF16/FP16 inputs and unrounded FP32 partials (InT=float).
+template <typename InT, typename OutT, bool GEMMA>
+__global__ void __launch_bounds__(kThreadsPerBlock, 1)
+    tp2_pcie_all_reduce_add_rmsnorm_kernel(
+        const InT *local_in, OutT *__restrict__ residual,
+        const OutT *__restrict__ weight, OutT *norm_out, InT *s0, InT *s1,
+        Signal *__restrict__ sig0, Signal *__restrict__ sig1, int rank,
+        size_t rows, size_t hidden, float eps) {
+  using InTraits = ElemTraits<InT>;
+  using OutTraits = ElemTraits<OutT>;
+  static_assert(sizeof(OutT) == 2, "OutT must be 16-bit float");
+
+  Signal *self_sg = (rank == 0) ? sig0 : sig1;
+  const size_t num_elems = rows * hidden;
+  const bool dma_tx = (num_elems * sizeof(InT)) >= kDmaThresholdBytes;
+  const bool odd = next_comm_bank_odd(self_sg, !dma_tx);
+
+  InT *s0_buf = dma_tx ? s0 : stage_epoch_ptr(s0, self_sg, odd, num_elems);
+  InT *s1_buf = dma_tx ? s1 : stage_epoch_ptr(s1, self_sg, odd, num_elems);
+  InT *my_s = (rank == 0) ? s0_buf : s1_buf;
+  const InT *peer_s = (rank == 0) ? s1_buf : s0_buf;
+
+  if (!dma_tx) {
+    const bool tx_vec_ok =
+        ((hidden & static_cast<size_t>(InTraits::kVec - 1)) == 0ULL) &&
+        (((reinterpret_cast<uintptr_t>(local_in) |
+           reinterpret_cast<uintptr_t>(my_s)) &
+          15u) == 0u);
+    if (tx_vec_ok) {
+      const size_t row_vecs = hidden / static_cast<size_t>(InTraits::kVec);
+      for (size_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const uint4 *loc_v =
+            reinterpret_cast<const uint4 *>(local_in + row * hidden);
+        uint4 *my_v = reinterpret_cast<uint4 *>(my_s + row * hidden);
+        for (size_t i = threadIdx.x; i < row_vecs; i += kThreadsPerBlock) {
+          st_global_wb_v4(my_v + i, loc_v[i]);
+        }
+      }
+    } else {
+      for (size_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const size_t base = row * hidden;
+        for (size_t col = threadIdx.x; col < hidden; col += kThreadsPerBlock) {
+          st_stage_elem(my_s + base + col, local_in[base + col]);
+        }
+      }
+    }
+  }
+  __threadfence_system();
+
+  barrier_epoch_release(sig0, sig1, self_sg, rank);
+
+  __shared__ float sm_red[kThreadsPerBlock / 32];
+  const float inv_hidden = 1.0f / static_cast<float>(hidden);
+  const bool vec8_ok =
+      ((hidden & 7ULL) == 0ULL) &&
+      (((reinterpret_cast<uintptr_t>(local_in) |
+         reinterpret_cast<uintptr_t>(residual) |
+         reinterpret_cast<uintptr_t>(weight) |
+         reinterpret_cast<uintptr_t>(norm_out) |
+         reinterpret_cast<uintptr_t>(peer_s)) &
+        15u) == 0u);
+
+  constexpr int kMaxVecIters = 2;  // 2 * 512 * 8 = 8192 hidden dim in registers
+  constexpr int kMaxScalarIters = 16;  // 16 * 512 = 8192 hidden dim in registers
+
+  for (size_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const size_t base = row * hidden;
+    const InT *row_loc = local_in + base;
+    const InT *row_peer = peer_s + base;
+    OutT *row_res = residual + base;
+    OutT *row_out = norm_out + base;
+
+    if (vec8_ok && hidden <= static_cast<size_t>(kMaxVecIters * kThreadsPerBlock * 8)) {
+      const size_t row_vec8 = hidden >> 3;
+      const uint4 *loc_v = reinterpret_cast<const uint4 *>(row_loc);
+      const uint4 *peer_v = reinterpret_cast<const uint4 *>(row_peer);
+      uint4 *res_v = reinterpret_cast<uint4 *>(row_res);
+      const uint4 *w_v = reinterpret_cast<const uint4 *>(weight);
+      uint4 *out_v = reinterpret_cast<uint4 *>(row_out);
+
+      float z_cache[kMaxVecIters][8];
+      float sq = 0.0f;
+
+#pragma unroll
+      for (int iter = 0; iter < kMaxVecIters; ++iter) {
+        const size_t v_idx =
+            static_cast<size_t>(iter) * kThreadsPerBlock + threadIdx.x;
+        if (v_idx < row_vec8) {
+          const uint4 rv = res_v[v_idx];
+          const OutT *rt = reinterpret_cast<const OutT *>(&rv);
+          uint4 new_rv;
+          OutT *nrt = reinterpret_cast<OutT *>(&new_rv);
+
+          if constexpr (sizeof(InT) == 4) {
+            const uint4 lv0 = loc_v[2 * v_idx];
+            const uint4 lv1 = loc_v[2 * v_idx + 1];
+            const uint4 pv0 = ld_global_cv_v4(peer_v + 2 * v_idx);
+            const uint4 pv1 = ld_global_cv_v4(peer_v + 2 * v_idx + 1);
+            const float *lf0 = reinterpret_cast<const float *>(&lv0);
+            const float *lf1 = reinterpret_cast<const float *>(&lv1);
+            const float *pf0 = reinterpret_cast<const float *>(&pv0);
+            const float *pf1 = reinterpret_cast<const float *>(&pv1);
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+              const float ar0 =
+                  (rank == 0) ? (lf0[d] + pf0[d]) : (pf0[d] + lf0[d]);
+              const float ar1 =
+                  (rank == 0) ? (lf1[d] + pf1[d]) : (pf1[d] + lf1[d]);
+              const float z0 = ar0 + OutTraits::to_acc(rt[d]);
+              const float z1 = ar1 + OutTraits::to_acc(rt[d + 4]);
+              z_cache[iter][d] = z0;
+              z_cache[iter][d + 4] = z1;
+              nrt[d] = OutTraits::from_acc(z0);
+              nrt[d + 4] = OutTraits::from_acc(z1);
+              sq += z0 * z0 + z1 * z1;
+            }
+          } else {
+            const uint4 lv = loc_v[v_idx];
+            const uint4 pv = ld_global_cv_v4(peer_v + v_idx);
+            const InT *lt = reinterpret_cast<const InT *>(&lv);
+            const InT *pt = reinterpret_cast<const InT *>(&pv);
+#pragma unroll
+            for (int d = 0; d < 8; ++d) {
+              const float a_loc = InTraits::to_acc(lt[d]);
+              const float a_peer = InTraits::to_acc(pt[d]);
+              const float ar = (rank == 0) ? (a_loc + a_peer) : (a_peer + a_loc);
+              const float z = ar + OutTraits::to_acc(rt[d]);
+              z_cache[iter][d] = z;
+              nrt[d] = OutTraits::from_acc(z);
+              sq += z * z;
+            }
+          }
+          res_v[v_idx] = new_rv;
+        }
+      }
+
+      const float inv = rsqrtf(block_reduce_sum_f32(sq, sm_red) * inv_hidden + eps);
+
+#pragma unroll
+      for (int iter = 0; iter < kMaxVecIters; ++iter) {
+        const size_t v_idx =
+            static_cast<size_t>(iter) * kThreadsPerBlock + threadIdx.x;
+        if (v_idx < row_vec8) {
+          const uint4 wv = w_v[v_idx];
+          const OutT *wt = reinterpret_cast<const OutT *>(&wv);
+          uint4 ov;
+          OutT *ot = reinterpret_cast<OutT *>(&ov);
+#pragma unroll
+          for (int d = 0; d < 8; ++d) {
+            float w = OutTraits::to_acc(wt[d]);
+            if constexpr (GEMMA) {
+              w += 1.0f;
+            }
+            ot[d] = OutTraits::from_acc(z_cache[iter][d] * inv * w);
+          }
+          out_v[v_idx] = ov;
+        }
+      }
+    } else if (hidden <= static_cast<size_t>(kMaxScalarIters * kThreadsPerBlock)) {
+      float z_cache[kMaxScalarIters];
+      float sq = 0.0f;
+#pragma unroll
+      for (int iter = 0; iter < kMaxScalarIters; ++iter) {
+        const size_t col =
+            static_cast<size_t>(iter) * kThreadsPerBlock + threadIdx.x;
+        if (col < hidden) {
+          const float a_loc = InTraits::to_acc(row_loc[col]);
+          const float a_peer = InTraits::to_acc(ld_peer_elem(row_peer + col));
+          const float ar = (rank == 0) ? (a_loc + a_peer) : (a_peer + a_loc);
+          const float z = ar + OutTraits::to_acc(row_res[col]);
+          z_cache[iter] = z;
+          row_res[col] = OutTraits::from_acc(z);
+          sq += z * z;
+        }
+      }
+
+      const float inv = rsqrtf(block_reduce_sum_f32(sq, sm_red) * inv_hidden + eps);
+
+#pragma unroll
+      for (int iter = 0; iter < kMaxScalarIters; ++iter) {
+        const size_t col =
+            static_cast<size_t>(iter) * kThreadsPerBlock + threadIdx.x;
+        if (col < hidden) {
+          float w = OutTraits::to_acc(weight[col]);
+          if constexpr (GEMMA) {
+            w += 1.0f;
+          }
+          row_out[col] = OutTraits::from_acc(z_cache[iter] * inv * w);
+        }
+      }
+    } else {
+      // Wide hidden dim (> 8192): pass 1 writes updated residual once (never re-reads PCIe peer).
+      float sq = 0.0f;
+      for (size_t col = threadIdx.x; col < hidden; col += kThreadsPerBlock) {
+        const float a_loc = InTraits::to_acc(row_loc[col]);
+        const float a_peer = InTraits::to_acc(ld_peer_elem(row_peer + col));
+        const float ar = (rank == 0) ? (a_loc + a_peer) : (a_peer + a_loc);
+        const float z = ar + OutTraits::to_acc(row_res[col]);
+        row_res[col] = OutTraits::from_acc(z);
+        sq += z * z;
+      }
+
+      const float inv = rsqrtf(block_reduce_sum_f32(sq, sm_red) * inv_hidden + eps);
+
+      for (size_t col = threadIdx.x; col < hidden; col += kThreadsPerBlock) {
+        const float z = OutTraits::to_acc(row_res[col]);
+        float w = OutTraits::to_acc(weight[col]);
+        if constexpr (GEMMA) {
+          w += 1.0f;
+        }
+        row_out[col] = OutTraits::from_acc(z * inv * w);
+      }
+    }
+  }
+
+  if (dma_tx) {
+    barrier_epoch_release(sig0, sig1, self_sg, rank);
+  }
+}
+
 struct PcieAllReduceWrapper : public tvm::ffi::Object {
 public:
   PcieAllReduceWrapper(int rank, int64_t sig0_ptr, int64_t sig1_ptr,
@@ -387,6 +733,189 @@ public:
     CUDA_CHECK(::cudaGetLastError());
   }
 
+  auto all_reduce_fp32_to_out(tvm::ffi::TensorView in_f32,
+                              tvm::ffi::TensorView out_low) const -> void {
+    using namespace host;
+    RuntimeCheck(in_f32.device().device_type == kDLCUDA &&
+                     out_low.device().device_type == kDLCUDA,
+                 "Tensors must be on CUDA device");
+    RuntimeCheck(in_f32.is_contiguous() && out_low.is_contiguous(),
+                 "Tensors must be contiguous");
+    const auto num_elems = static_cast<size_t>(in_f32.shape().Product());
+    RuntimeCheck(num_elems == static_cast<size_t>(out_low.shape().Product()),
+                 "in_f32 and out_low must have identical element counts");
+    if (num_elems == 0) {
+      return;
+    }
+    const auto in_dtype = in_f32.dtype();
+    const auto out_dtype = out_low.dtype();
+    RuntimeCheck(in_dtype.lanes == 1 && out_dtype.lanes == 1,
+                 "Vector lanes != 1 unsupported");
+    RuntimeCheck(in_dtype.code == DLDataTypeCode::kDLFloat &&
+                     in_dtype.bits == 32,
+                 "all_reduce_fp32_to_out requires float32 input");
+    const size_t size_bytes = num_elems * sizeof(float);
+    RuntimeCheck(size_bytes <= m_cap_bytes,
+                 "Tensor exceeds PcieAllReduceWrapper staging capacity");
+
+    const auto stream = LaunchKernel::resolve_device(in_f32.device());
+    if (size_bytes >= kDmaThresholdBytes) {
+      void *my_stage = (m_rank == 0) ? m_stage0 : m_stage1;
+      CUDA_CHECK(::cudaMemcpyAsync(my_stage, in_f32.data_ptr(), size_bytes,
+                                   ::cudaMemcpyDefault, stream));
+    }
+
+    size_t raw_blocks = (size_bytes + kBytesPerBlock - 1ULL) / kBytesPerBlock;
+    if (raw_blocks < 1ULL) {
+      raw_blocks = 1ULL;
+    }
+    if (raw_blocks > static_cast<size_t>(m_block_cap)) {
+      raw_blocks = static_cast<size_t>(m_block_cap);
+    }
+    const dim3 grid(static_cast<unsigned int>(raw_blocks));
+    const dim3 block(static_cast<unsigned int>(kThreadsPerBlock));
+
+    if (out_dtype.code == DLDataTypeCode::kDLBfloat && out_dtype.bits == 16) {
+      tp2_pcie_all_reduce_f32_to_low_kernel<__nv_bfloat16>
+          <<<grid, block, 0, stream>>>(
+              static_cast<const float *>(in_f32.data_ptr()),
+              static_cast<__nv_bfloat16 *>(out_low.data_ptr()),
+              static_cast<float *>(m_stage0), static_cast<float *>(m_stage1),
+              m_sig0, m_sig1, m_rank, num_elems);
+    } else if (out_dtype.code == DLDataTypeCode::kDLFloat &&
+               out_dtype.bits == 16) {
+      tp2_pcie_all_reduce_f32_to_low_kernel<__half><<<grid, block, 0, stream>>>(
+          static_cast<const float *>(in_f32.data_ptr()),
+          static_cast<__half *>(out_low.data_ptr()),
+          static_cast<float *>(m_stage0), static_cast<float *>(m_stage1),
+          m_sig0, m_sig1, m_rank, num_elems);
+    } else {
+      RuntimeCheck(false,
+                   "all_reduce_fp32_to_out supports bfloat16 or float16 output");
+    }
+    CUDA_CHECK(::cudaGetLastError());
+  }
+
+  auto all_reduce_add_rmsnorm(tvm::ffi::TensorView x,
+                              tvm::ffi::TensorView residual,
+                              tvm::ffi::TensorView weight,
+                              tvm::ffi::TensorView norm_out, double eps,
+                              bool gemma) const -> void {
+    using namespace host;
+    RuntimeCheck(x.device().device_type == kDLCUDA &&
+                     residual.device().device_type == kDLCUDA &&
+                     weight.device().device_type == kDLCUDA &&
+                     norm_out.device().device_type == kDLCUDA,
+                 "All tensors must be on CUDA device");
+    RuntimeCheck(x.is_contiguous() && residual.is_contiguous() &&
+                     weight.is_contiguous() && norm_out.is_contiguous(),
+                 "All tensors must be contiguous");
+    RuntimeCheck(x.ndim() == 2 && residual.ndim() == 2 &&
+                     norm_out.ndim() == 2 && weight.ndim() == 1,
+                 "Expected 2D x/residual/norm_out and 1D weight");
+    const auto rows = static_cast<size_t>(x.size(0));
+    const auto hidden = static_cast<size_t>(x.size(1));
+    RuntimeCheck(static_cast<size_t>(residual.size(0)) == rows &&
+                     static_cast<size_t>(residual.size(1)) == hidden &&
+                     static_cast<size_t>(norm_out.size(0)) == rows &&
+                     static_cast<size_t>(norm_out.size(1)) == hidden &&
+                     static_cast<size_t>(weight.size(0)) == hidden,
+                 "Shape mismatch in all_reduce_add_rmsnorm");
+    if (rows == 0 || hidden == 0) {
+      return;
+    }
+    RuntimeCheck(residual.data_ptr() != norm_out.data_ptr(),
+                 "residual and norm_out must not alias");
+
+    const auto in_dtype = x.dtype();
+    const auto out_dtype = norm_out.dtype();
+    const auto res_dtype = residual.dtype();
+    const auto w_dtype = weight.dtype();
+    RuntimeCheck(in_dtype.lanes == 1 && out_dtype.lanes == 1 &&
+                     res_dtype.lanes == 1 && w_dtype.lanes == 1,
+                 "Vector lanes != 1 unsupported");
+    RuntimeCheck(res_dtype.code == out_dtype.code &&
+                     res_dtype.bits == out_dtype.bits &&
+                     w_dtype.code == out_dtype.code &&
+                     w_dtype.bits == out_dtype.bits,
+                 "residual, weight, and norm_out dtypes must match");
+
+    const size_t in_elem_bytes = static_cast<size_t>(in_dtype.bits / 8);
+    const size_t size_bytes = rows * hidden * in_elem_bytes;
+    RuntimeCheck(size_bytes <= m_cap_bytes,
+                 "Tensor exceeds PcieAllReduceWrapper staging capacity");
+
+    const auto stream = LaunchKernel::resolve_device(x.device());
+    if (size_bytes >= kDmaThresholdBytes) {
+      void *my_stage = (m_rank == 0) ? m_stage0 : m_stage1;
+      CUDA_CHECK(::cudaMemcpyAsync(my_stage, x.data_ptr(), size_bytes,
+                                   ::cudaMemcpyDefault, stream));
+    }
+
+    size_t raw_blocks = rows;
+    if (raw_blocks > static_cast<size_t>(m_block_cap)) {
+      raw_blocks = static_cast<size_t>(m_block_cap);
+    }
+    const dim3 grid(static_cast<unsigned int>(raw_blocks));
+    const dim3 block(static_cast<unsigned int>(kThreadsPerBlock));
+    const float eps_f = static_cast<float>(eps);
+
+    const bool out_bf16 =
+        (out_dtype.code == DLDataTypeCode::kDLBfloat && out_dtype.bits == 16);
+    const bool out_fp16 =
+        (out_dtype.code == DLDataTypeCode::kDLFloat && out_dtype.bits == 16);
+    const bool in_f32 =
+        (in_dtype.code == DLDataTypeCode::kDLFloat && in_dtype.bits == 32);
+    const bool in_same =
+        (in_dtype.code == out_dtype.code && in_dtype.bits == out_dtype.bits);
+
+    if (out_bf16 && in_same) {
+      if (gemma) {
+        launch_add_rmsnorm<__nv_bfloat16, __nv_bfloat16, true>(
+            x, residual, weight, norm_out, rows, hidden, eps_f, grid, block,
+            stream);
+      } else {
+        launch_add_rmsnorm<__nv_bfloat16, __nv_bfloat16, false>(
+            x, residual, weight, norm_out, rows, hidden, eps_f, grid, block,
+            stream);
+      }
+    } else if (out_bf16 && in_f32) {
+      if (gemma) {
+        launch_add_rmsnorm<float, __nv_bfloat16, true>(
+            x, residual, weight, norm_out, rows, hidden, eps_f, grid, block,
+            stream);
+      } else {
+        launch_add_rmsnorm<float, __nv_bfloat16, false>(
+            x, residual, weight, norm_out, rows, hidden, eps_f, grid, block,
+            stream);
+      }
+    } else if (out_fp16 && in_same) {
+      if (gemma) {
+        launch_add_rmsnorm<__half, __half, true>(
+            x, residual, weight, norm_out, rows, hidden, eps_f, grid, block,
+            stream);
+      } else {
+        launch_add_rmsnorm<__half, __half, false>(
+            x, residual, weight, norm_out, rows, hidden, eps_f, grid, block,
+            stream);
+      }
+    } else if (out_fp16 && in_f32) {
+      if (gemma) {
+        launch_add_rmsnorm<float, __half, true>(
+            x, residual, weight, norm_out, rows, hidden, eps_f, grid, block,
+            stream);
+      } else {
+        launch_add_rmsnorm<float, __half, false>(
+            x, residual, weight, norm_out, rows, hidden, eps_f, grid, block,
+            stream);
+      }
+    } else {
+      RuntimeCheck(false,
+                   "Unsupported (in_dtype, out_dtype) for all_reduce_add_rmsnorm");
+    }
+    CUDA_CHECK(::cudaGetLastError());
+  }
+
   auto max_bytes() const -> int64_t {
     return static_cast<int64_t>(m_cap_bytes);
   }
@@ -395,6 +924,22 @@ public:
                                     PcieAllReduceWrapper, tvm::ffi::Object);
 
 private:
+  template <typename InT, typename OutT, bool GEMMA>
+  auto launch_add_rmsnorm(tvm::ffi::TensorView x, tvm::ffi::TensorView residual,
+                          tvm::ffi::TensorView weight,
+                          tvm::ffi::TensorView norm_out, size_t rows,
+                          size_t hidden, float eps_f, dim3 grid, dim3 block,
+                          cudaStream_t stream) const -> void {
+    tp2_pcie_all_reduce_add_rmsnorm_kernel<InT, OutT, GEMMA>
+        <<<grid, block, 0, stream>>>(
+            static_cast<const InT *>(x.data_ptr()),
+            static_cast<OutT *>(residual.data_ptr()),
+            static_cast<const OutT *>(weight.data_ptr()),
+            static_cast<OutT *>(norm_out.data_ptr()),
+            static_cast<InT *>(m_stage0), static_cast<InT *>(m_stage1), m_sig0,
+            m_sig1, m_rank, rows, hidden, eps_f);
+  }
+
   int m_rank;
   Signal *m_sig0;
   Signal *m_sig1;
@@ -418,6 +963,32 @@ auto pcie_warmup_kernels() -> void {
       ::cudaFuncGetAttributes(&attr, tp2_pcie_all_reduce_kernel<float>));
   host::CUDA_CHECK(
       ::cudaFuncGetAttributes(&attr, tp2_pcie_all_reduce_kernel<int32_t>));
+  host::CUDA_CHECK(::cudaFuncGetAttributes(
+      &attr, tp2_pcie_all_reduce_f32_to_low_kernel<__nv_bfloat16>));
+  host::CUDA_CHECK(::cudaFuncGetAttributes(
+      &attr, tp2_pcie_all_reduce_f32_to_low_kernel<__half>));
+  host::CUDA_CHECK(::cudaFuncGetAttributes(
+      &attr,
+      tp2_pcie_all_reduce_add_rmsnorm_kernel<__nv_bfloat16, __nv_bfloat16,
+                                             false>));
+  host::CUDA_CHECK(::cudaFuncGetAttributes(
+      &attr,
+      tp2_pcie_all_reduce_add_rmsnorm_kernel<__nv_bfloat16, __nv_bfloat16,
+                                             true>));
+  host::CUDA_CHECK(::cudaFuncGetAttributes(
+      &attr,
+      tp2_pcie_all_reduce_add_rmsnorm_kernel<float, __nv_bfloat16, false>));
+  host::CUDA_CHECK(::cudaFuncGetAttributes(
+      &attr,
+      tp2_pcie_all_reduce_add_rmsnorm_kernel<float, __nv_bfloat16, true>));
+  host::CUDA_CHECK(::cudaFuncGetAttributes(
+      &attr, tp2_pcie_all_reduce_add_rmsnorm_kernel<__half, __half, false>));
+  host::CUDA_CHECK(::cudaFuncGetAttributes(
+      &attr, tp2_pcie_all_reduce_add_rmsnorm_kernel<__half, __half, true>));
+  host::CUDA_CHECK(::cudaFuncGetAttributes(
+      &attr, tp2_pcie_all_reduce_add_rmsnorm_kernel<float, __half, false>));
+  host::CUDA_CHECK(::cudaFuncGetAttributes(
+      &attr, tp2_pcie_all_reduce_add_rmsnorm_kernel<float, __half, true>));
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -426,6 +997,10 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def(refl::init<int, int64_t, int64_t, int64_t, int64_t, int64_t, int>(),
            "__init__")
       .def("all_reduce", &PcieAllReduceWrapper::all_reduce)
+      .def("all_reduce_fp32_to_out",
+           &PcieAllReduceWrapper::all_reduce_fp32_to_out)
+      .def("all_reduce_add_rmsnorm",
+           &PcieAllReduceWrapper::all_reduce_add_rmsnorm)
       .def("max_bytes", &PcieAllReduceWrapper::max_bytes);
 }
 

@@ -48,6 +48,26 @@ def pcie_allreduce_enabled() -> bool:
     return os.getenv("FREETOKEN_PCIE_ALLREDUCE", "0").strip().lower() in _ENV_TRUE
 
 
+def pcie_ar_fp32_acc_enabled() -> bool:
+    """Enable FP32 unrounded accumulation with single post-AllReduce rounding (FREETOKEN_PCIE_AR_FP32_ACC, default 1)."""
+    raw = os.getenv("FREETOKEN_PCIE_AR_FP32_ACC")
+    if raw is not None:
+        return raw.strip().lower() in _ENV_TRUE
+    from freetoken.env import ENV
+
+    return bool(ENV.PCIE_AR_FP32_ACC)
+
+
+def pcie_ar_fused_norm_enabled() -> bool:
+    """Opt-in fused PCIe AllReduce + residual-add + RMSNorm kernel (FREETOKEN_PCIE_AR_FUSED_NORM, default 0)."""
+    raw = os.getenv("FREETOKEN_PCIE_AR_FUSED_NORM")
+    if raw is not None:
+        return raw.strip().lower() in _ENV_TRUE
+    from freetoken.env import ENV
+
+    return bool(ENV.PCIE_AR_FUSED_NORM)
+
+
 def resolve_pcie_ar_cap_bytes() -> int:
     """Per-slot staging capacity in bytes (16-byte aligned, >= 64 KiB)."""
     raw = os.getenv("FREETOKEN_PCIE_AR_MAX_BYTES", "").strip()
@@ -113,6 +133,24 @@ class PcieSysmemCommunicator:
 
     def all_reduce(self, x: torch.Tensor) -> None:
         self.wrapper.all_reduce(x)
+
+    def all_reduce_fp32_to_out(
+        self, in_f32: torch.Tensor, out_low: torch.Tensor
+    ) -> None:
+        self.wrapper.all_reduce_fp32_to_out(in_f32, out_low)
+
+    def all_reduce_add_rmsnorm(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        norm_out: torch.Tensor,
+        eps: float = 1e-6,
+        gemma: bool = False,
+    ) -> None:
+        self.wrapper.all_reduce_add_rmsnorm(
+            x, residual, weight, norm_out, float(eps), bool(gemma)
+        )
 
     def close(self) -> None:
         if self.bank is not None:
@@ -460,6 +498,169 @@ def simulate_tp2_arena_all_reduce(
     )
 
 
+def _advance_sim_arena_exchange(
+    arena: bytearray,
+    cap_bytes: int,
+    x0: torch.Tensor,
+    x1: torch.Tensor,
+    raw_blocks: int,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, int]]:
+    """Shared arena TX/barrier helper matching ``pcie_allreduce.cu`` signal and bank state."""
+    _, sig0_off, sig1_off, stage0_off, stage1_off = arena_layout(cap_bytes)
+    nbytes = x0.numel() * x0.element_size()
+    assert nbytes <= cap_bytes
+    dma_tx = nbytes >= DMA_THRESHOLD_BYTES
+
+    for sig_off in (sig0_off, sig1_off):
+        stamped = struct.unpack_from("<I", arena, sig_off + SIGNAL_CAP_BYTE_OFFSET)[0]
+        assert stamped == cap_bytes
+
+    slot_index = 0
+    if not dma_tx:
+        for sig_off in (sig0_off, sig1_off):
+            bp = (
+                struct.unpack_from(
+                    "<I", arena, sig_off + SIGNAL_BANK_FLAGS_BYTE_OFFSET
+                )[0]
+                + 1
+            )
+            for b in range(144):
+                struct.pack_into(
+                    "<I", arena, sig_off + SIGNAL_BANK_FLAGS_BYTE_OFFSET + 4 * b, bp
+                )
+            slot_index = 2 if (bp & 1) else 1
+
+    stage0_slot = stage0_off + slot_index * cap_bytes
+    stage1_slot = stage1_off + slot_index * cap_bytes
+
+    b0 = bytes(x0.view(torch.uint8).reshape(-1).numpy())
+    b1 = bytes(x1.view(torch.uint8).reshape(-1).numpy())
+    arena[stage0_slot : stage0_slot + nbytes] = b0
+    arena[stage1_slot : stage1_slot + nbytes] = b1
+
+    barriers = 2 if dma_tx else 1
+    for _ in range(barriers):
+        for rank, (self_off, peer_off) in enumerate(
+            ((sig0_off, sig1_off), (sig1_off, sig0_off))
+        ):
+            for b in range(raw_blocks):
+                ep = (
+                    struct.unpack_from(
+                        "<I", arena, self_off + SIGNAL_EPOCH_FLAGS_BYTE_OFFSET + 4 * b
+                    )[0]
+                    + 1
+                )
+                struct.pack_into("<I", arena, peer_off + (b * 16 + rank) * 4, ep)
+                struct.pack_into(
+                    "<I", arena, self_off + SIGNAL_EPOCH_FLAGS_BYTE_OFFSET + 4 * b, ep
+                )
+
+    peer_for_0 = (
+        torch.frombuffer(
+            memoryview(arena)[stage1_slot : stage1_slot + nbytes], dtype=x0.dtype
+        )
+        .reshape(x0.shape)
+        .clone()
+    )
+    peer_for_1 = (
+        torch.frombuffer(
+            memoryview(arena)[stage0_slot : stage0_slot + nbytes], dtype=x1.dtype
+        )
+        .reshape(x1.shape)
+        .clone()
+    )
+    ep0 = struct.unpack_from("<I", arena, sig0_off + SIGNAL_EPOCH_FLAGS_BYTE_OFFSET)[0]
+    return (
+        peer_for_0,
+        peer_for_1,
+        {
+            "dma_tx": int(dma_tx),
+            "slot": slot_index,
+            "blocks": raw_blocks,
+            "epoch0": ep0,
+        },
+    )
+
+
+def simulate_tp2_arena_all_reduce_fp32_to_out(
+    arena: bytearray,
+    cap_bytes: int,
+    x0_f32: torch.Tensor,
+    x1_f32: torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, int]]:
+    """CPU reference simulation of ``tp2_pcie_all_reduce_f32_to_low_kernel``."""
+    assert x0_f32.shape == x1_f32.shape
+    assert x0_f32.dtype == torch.float32 and x1_f32.dtype == torch.float32
+    assert out_dtype in (torch.bfloat16, torch.float16)
+    assert x0_f32.is_contiguous() and x1_f32.is_contiguous()
+    nbytes = x0_f32.numel() * 4
+    raw_blocks = max(1, min(TP2_PCIE_BLOCK_CAP, (nbytes + 8191) // 8192))
+    peer_for_0, peer_for_1, meta = _advance_sim_arena_exchange(
+        arena, cap_bytes, x0_f32, x1_f32, raw_blocks
+    )
+    out0 = (x0_f32 + peer_for_0).to(out_dtype)
+    out1 = (peer_for_1 + x1_f32).to(out_dtype)
+    return out0, out1, meta
+
+
+def simulate_tp2_arena_all_reduce_add_rmsnorm(
+    arena: bytearray,
+    cap_bytes: int,
+    x0: torch.Tensor,
+    x1: torch.Tensor,
+    residual0: torch.Tensor,
+    residual1: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    gemma: bool = False,
+) -> tuple[
+    tuple[torch.Tensor, torch.Tensor],
+    tuple[torch.Tensor, torch.Tensor],
+    dict[str, int],
+]:
+    """CPU reference simulation of ``tp2_pcie_all_reduce_add_rmsnorm_kernel``.
+
+    Returns ``((norm_out0, new_res0), (norm_out1, new_res1), meta)``.
+    Row-wise FP32 reduction mirrors the fixed 512-thread per-row CUDA kernel so
+    T=1 decode and T=3..16 verify windows produce identical outputs per row.
+    """
+    assert x0.ndim == 2 and x1.ndim == 2 and x0.shape == x1.shape
+    assert x0.dtype == x1.dtype and x0.dtype in (
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+    )
+    assert residual0.shape == x0.shape and residual1.shape == x1.shape
+    assert residual0.dtype == residual1.dtype
+    assert residual0.dtype in (torch.bfloat16, torch.float16)
+    assert weight.ndim == 1 and weight.shape[0] == x0.shape[1]
+    assert x0.is_contiguous() and x1.is_contiguous()
+
+    rows, hidden = x0.shape
+    raw_blocks = max(1, min(TP2_PCIE_BLOCK_CAP, rows))
+    peer_for_0, peer_for_1, meta = _advance_sim_arena_exchange(
+        arena, cap_bytes, x0, x1, raw_blocks
+    )
+
+    out_dtype = residual0.dtype
+    w_f32 = weight.float() + 1.0 if gemma else weight.float()
+
+    def _finish_rowwise(
+        a_first: torch.Tensor, a_second: torch.Tensor, res: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        z = (a_first.float() + a_second.float()) + res.float()
+        new_res = z.to(out_dtype)
+        # Per-row exact variance mirrors the fixed single-CTA per-row tree.
+        inv = torch.rsqrt((z * z).sum(dim=-1, keepdim=True) / float(hidden) + eps)
+        norm_out = (z * inv * w_f32).to(out_dtype)
+        return norm_out, new_res
+
+    r0 = _finish_rowwise(x0, peer_for_0, residual0)
+    r1 = _finish_rowwise(peer_for_1, x1, residual1)
+    return r0, r1, meta
+
+
 __all__ = [
     "DEFAULT_CAP_BYTES",
     "DMA_THRESHOLD_BYTES",
@@ -471,6 +672,10 @@ __all__ = [
     "init_arena_signals",
     "init_pcie_allreduce",
     "pcie_allreduce_enabled",
+    "pcie_ar_fp32_acc_enabled",
+    "pcie_ar_fused_norm_enabled",
     "resolve_pcie_ar_cap_bytes",
     "simulate_tp2_arena_all_reduce",
+    "simulate_tp2_arena_all_reduce_add_rmsnorm",
+    "simulate_tp2_arena_all_reduce_fp32_to_out",
 ]
