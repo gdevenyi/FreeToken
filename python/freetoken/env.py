@@ -136,6 +136,10 @@ class EnvClassSingleton:
     MM_PATCH_CACHE = EnvBool(True)
     # vision patch cache budget in MiB (0 = auto host RAM / 64 clamped to [256, 2048] MiB)
     MM_PATCH_CACHE_MB = EnvInt(0)
+    # opt-in agentic UX guards (all OFF by default so benchmarks remain 100% untouched unless enabled)
+    TOOL_LOOP_GUARD = EnvBool(False)
+    THINKING_TEMPERATURE = EnvStr("")
+    THINKING_MAX_CODEBLOCKS = EnvInt(0)
 
     def __new__(cls):
         # single instance

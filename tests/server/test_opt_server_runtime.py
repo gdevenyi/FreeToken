@@ -926,3 +926,328 @@ def test_mm_predecode_vision_patch_cache(monkeypatch):
     monkeypatch.setenv("FREETOKEN_MM_PATCH_CACHE", "0")
     proc.apply(ids1, [img1])
     assert process_calls == 3
+
+
+# --------------------------------------------------------------------------- #
+# P0 #11c — Opt-in Agentic UX Guards (tool_loop_guard, thinking_temperature,
+#           --thinking-max-codeblocks)
+# --------------------------------------------------------------------------- #
+
+
+def test_tool_loop_guard_period1_and_cycle2_and_default_off():
+    from freetoken.core import SamplingParams
+    from freetoken.server.generation import (
+        GenSpec,
+        ToolLoop,
+        apply_tool_loop_guard,
+        detect_trailing_tool_loop,
+        tool_loop_guard_fires,
+    )
+
+    assert ENV.TOOL_LOOP_GUARD.default_value is False
+    assert tool_loop_guard_fires(ToolLoop(period=1, repeats=2, steps=2)) is False
+    assert tool_loop_guard_fires(ToolLoop(period=1, repeats=3, steps=3)) is True
+    assert tool_loop_guard_fires(ToolLoop(period=1, repeats=4, steps=4)) is False
+    assert tool_loop_guard_fires(ToolLoop(period=1, repeats=6, steps=6)) is True
+    assert tool_loop_guard_fires(ToolLoop(period=1, repeats=12, steps=12)) is True
+    assert tool_loop_guard_fires(ToolLoop(period=2, repeats=3, steps=6)) is True
+    assert tool_loop_guard_fires(ToolLoop(period=2, repeats=3, steps=7)) is False
+
+    # Build a 3-repeat period-1 loop with differing JSON key order/spacing (canonicalized!).
+    msgs = [{"role": "user", "content": "fix bug"}]
+    for i, args in enumerate(['{"b": 2, "a": 1}', '{"a":1,"b":2}', '{"b":2, "a": 1}']):
+        msgs.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"c{i}",
+                        "type": "function",
+                        "function": {"name": "read", "arguments": args},
+                    }
+                ],
+            }
+        )
+        msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": "ENOENT"})
+
+    loop, last_res = detect_trailing_tool_loop(msgs)
+    assert loop == ToolLoop(period=1, repeats=3, steps=3)
+    assert last_res == len(msgs) - 1
+
+    orig_last_content = msgs[-1]["content"]
+    spec = GenSpec(messages=msgs, sampling_params=SamplingParams(presence_penalty=0.0))
+    guarded, fired = apply_tool_loop_guard(spec)
+    assert fired == loop
+    assert (
+        "[Note: this same tool call has now returned this same result 3 times"
+        in guarded.messages[-1]["content"]
+    )
+    assert guarded.sampling_params.presence_penalty == pytest.approx(0.5)
+    assert guarded.chat_template_kwargs.get("enable_thinking") is True
+    # Original list was not mutated in place.
+    assert msgs[-1]["content"] == orig_last_content
+
+    # Period-2 cycle repeating 3 times (6 steps).
+    cyc = [{"role": "user", "content": "search"}]
+    for i in range(6):
+        name = "ls" if i % 2 == 0 else "cat"
+        cyc.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"t{i}",
+                        "type": "function",
+                        "function": {"name": name, "arguments": "{}"},
+                    }
+                ],
+            }
+        )
+        cyc.append({"role": "tool", "tool_call_id": f"t{i}", "content": f"res-{name}"})
+    cyc_loop, _ = detect_trailing_tool_loop(cyc)
+    assert cyc_loop == ToolLoop(period=2, repeats=3, steps=6)
+    assert tool_loop_guard_fires(cyc_loop) is True
+
+
+def test_thinking_temperature_two_pass_and_codeblock_guard(monkeypatch):
+    import asyncio
+
+    from freetoken.core import SamplingParams
+    from freetoken.message import UserReply
+    from freetoken.server.api_models import ChatCompletionRequest
+    from freetoken.server.generation import (
+        CodeblockFenceCounter,
+        GenSpec,
+        generate_full,
+        submit_generation,
+    )
+    from freetoken.server.openai_api import chat_request_to_genspec
+
+    # Default OFF checks.
+    assert ENV.THINKING_TEMPERATURE.default_value == ""
+    assert ENV.THINKING_MAX_CODEBLOCKS.default_value == 0
+
+    # CodeblockFenceCounter handles triple backticks split across token boundaries.
+    ctr = CodeblockFenceCounter()
+    for tok in ["draft `", "``python\nx=1\n``", "` more text ``", "`sh\nls\n```"]:
+        ctr.feed(tok)
+    assert ctr.completed_blocks == 2
+
+    # OpenAI request accepts per-request thinking_temperature and rejects invalid values.
+    req = ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        temperature=0.6,
+        thinking_temperature=0.0,
+    )
+    gs = chat_request_to_genspec(req, {}, reasoning_parser="qwen3")
+    assert gs.thinking_temperature == 0.0
+    assert gs.sampling_params.temperature == 0.6
+
+    bad_req = ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        thinking_temperature=-0.5,
+    )
+    with pytest.raises(ValueError, match="thinking_temperature"):
+        chat_request_to_genspec(bad_req, {}, reasoning_parser="qwen3")
+
+    # End-to-end two-pass thinking_temperature test (Phase 1 at temp=0.0 -> </think> -> Phase 2 at temp=0.8).
+    submitted: list = []
+
+    class _TwoPassState:
+        def __init__(self, script):
+            self.config = types.SimpleNamespace(
+                reasoning_parser="qwen3",
+                tool_call_parser="qwen3_coder",
+                thinking="auto",
+                tool_loop_guard=False,
+                thinking_temperature=None,
+                thinking_max_codeblocks=0,
+            )
+            self._script = script
+            self._uid = 0
+            self.aborted: list[int] = []
+
+        def new_user(self) -> int:
+            u = self._uid
+            self._uid += 1
+            return u
+
+        async def send_one(self, msg):
+            submitted.append(msg)
+
+        async def wait_for_ack(self, uid: int):
+            for rep in self._script[uid]:
+                yield rep
+
+        async def abort_user(self, uid: int):
+            self.aborted.append(uid)
+
+    script_temp = {
+        0: [
+            UserReply(
+                uid=0,
+                incremental_output="step 1 ",
+                finished=False,
+                prompt_tokens_delta=10,
+                completion_tokens_delta=2,
+                reasoning_tokens=2,
+            ),
+            UserReply(
+                uid=0,
+                incremental_output="</think>",
+                finished=True,
+                completion_tokens_delta=1,
+                reasoning_tokens=3,
+                finish_reason="stop",
+                matched_stop="</think>",
+            ),
+        ],
+        1: [
+            UserReply(
+                uid=1,
+                incremental_output="Final answer!",
+                finished=True,
+                prompt_tokens_delta=13,
+                completion_tokens_delta=3,
+                finish_reason="stop",
+            ),
+        ],
+    }
+    state_t = _TwoPassState(script_temp)
+    spec_t = GenSpec(
+        messages=[{"role": "user", "content": "solve"}],
+        sampling_params=SamplingParams(temperature=0.8, max_tokens=20),
+        thinking_temperature=0.0,
+    )
+
+    async def _run_temp():
+        uid = await submit_generation(spec_t, state_t)
+        return await generate_full(uid, spec_t, state_t)
+
+    res = asyncio.run(_run_temp())
+    assert len(submitted) == 2
+    assert submitted[0].sampling_params.temperature == 0.0
+    assert "</think>" in submitted[0].sampling_params.stop_strs
+    assert submitted[1].sampling_params.temperature == 0.8
+    assert submitted[1].chat_template_kwargs.get("continue_final_message") is True
+    assert res.reasoning == "step 1"
+    assert res.content == "Final answer!"
+    assert res.prompt_tokens == 10  # Phase 2 prompt_tokens_delta suppressed
+    assert res.completion_tokens == 6
+
+    # End-to-end --thinking-max-codeblocks=1 aborts runaway reasoning and enters Phase 2!
+    submitted.clear()
+    script_cb = {
+        0: [
+            UserReply(
+                uid=0,
+                incremental_output="```py\nx=1\n",
+                finished=False,
+                prompt_tokens_delta=12,
+                completion_tokens_delta=4,
+                reasoning_tokens=4,
+            ),
+            UserReply(
+                uid=0,
+                incremental_output="``` extra",
+                finished=False,
+                completion_tokens_delta=2,
+                reasoning_tokens=6,
+            ),
+            UserReply(
+                uid=0,
+                incremental_output="never reached",
+                finished=True,
+                completion_tokens_delta=5,
+            ),
+        ],
+        1: [
+            UserReply(
+                uid=1,
+                incremental_output="Concise answer.",
+                finished=True,
+                prompt_tokens_delta=18,
+                completion_tokens_delta=3,
+                finish_reason="stop",
+            ),
+        ],
+    }
+    state_cb = _TwoPassState(script_cb)
+    state_cb.config.thinking_max_codeblocks = 1
+    spec_cb = GenSpec(
+        messages=[{"role": "user", "content": "code"}],
+        sampling_params=SamplingParams(temperature=0.6, max_tokens=50),
+    )
+
+    async def _run_cb():
+        uid = await submit_generation(spec_cb, state_cb)
+        return await generate_full(uid, spec_cb, state_cb)
+
+    res_cb = asyncio.run(_run_cb())
+    assert state_cb.aborted == [0]
+    assert len(submitted) == 2
+    assert "Concise answer." in res_cb.content
+    assert res_cb.prompt_tokens == 12
+    assert res_cb.completion_tokens == 9
+
+
+def test_server_args_opt_server_runtime_cli_flags(monkeypatch, tmp_path):
+    from freetoken.server.args import ServerArgs, parse_args
+
+    # Defaults are cleanly OFF / empty.
+    assert ServerArgs.warm_start_prefix == ()
+    assert ServerArgs.tool_loop_guard is False
+    assert ServerArgs.thinking_temperature is None
+    assert ServerArgs.thinking_max_codeblocks == 0
+
+    model_dir = tmp_path / "dummy_model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen2",
+                "architectures": ["Qwen2ForCausalLM"],
+                "torch_dtype": "bfloat16",
+            }
+        ),
+        encoding="utf-8",
+    )
+    prefix_file = tmp_path / "sys.txt"
+    prefix_file.write_text("static prompt", encoding="utf-8")
+
+    # Clear env overrides so defaults are tested cleanly.
+    for key in (
+        "FREETOKEN_WARM_START_PREFIX",
+        "FREETOKEN_TOOL_LOOP_GUARD",
+        "FREETOKEN_THINKING_TEMPERATURE",
+        "FREETOKEN_THINKING_MAX_CODEBLOCKS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    args_default, _ = parse_args(["--model-path", str(model_dir)])
+    assert args_default.warm_start_prefix == ()
+    assert args_default.tool_loop_guard is False
+    assert args_default.thinking_temperature is None
+    assert args_default.thinking_max_codeblocks == 0
+
+    args_on, _ = parse_args(
+        [
+            "--model-path",
+            str(model_dir),
+            "--warm-start-prefix",
+            str(prefix_file),
+            "--tool-loop-guard",
+            "--thinking-temperature",
+            "0.2",
+            "--thinking-max-codeblocks",
+            "3",
+        ]
+    )
+    assert args_on.warm_start_prefix == (str(prefix_file),)
+    assert args_on.tool_loop_guard is True
+    assert args_on.thinking_temperature == pytest.approx(0.2)
+    assert args_on.thinking_max_codeblocks == 3

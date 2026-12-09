@@ -19,11 +19,12 @@ import math
 import time
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from freetoken.core import SamplingParams
-from freetoken.message import TokenizeMsg
+from freetoken.env import ENV
+from freetoken.message import TokenizeMsg, UserReply
 from freetoken.mm.media import (
     collect_image_refs,
     fetch_image_bytes,
@@ -257,10 +258,300 @@ class GenSpec:
     disable_parallel_tool_use: bool = False
     tool_choice_mode: str | None = None
     response_format: dict[str, Any] | None = None
+    # Opt-in agentic UX controls (default OFF / None so benchmarks stay untouched unless set).
+    thinking_temperature: float | None = None
+    thinking_max_codeblocks: int = 0
+    # Internal two-pass state populated by submit_generation when thinking_temperature or
+    # thinking_max_codeblocks is active.
+    _phase1_close_tag: str | None = field(default=None, init=False, repr=False)
+    _answer_temperature: float | None = field(default=None, init=False, repr=False)
+    _orig_stop_strs: list[str] | None = field(default=None, init=False, repr=False)
+    _orig_include_stop: bool = field(default=False, init=False, repr=False)
+    _active_max_codeblocks: int = field(default=0, init=False, repr=False)
 
     @property
     def parse_tools(self) -> bool:
         return self.parser_tools is not None
+
+
+# --------------------------------------------------------------------------- #
+# Opt-in Agentic UX Guards: tool_loop_guard (infernix d2cdf9ee5),
+# thinking_temperature (basalt 72d43c17c), thinking_max_codeblocks (basalt 8636be73d).
+# All default-OFF unless enabled via request / CLI / env var.
+# --------------------------------------------------------------------------- #
+_TOOL_LOOP_MAX_PERIOD = 4
+_TOOL_LOOP_FIRST_REPEATS = 3
+_TOOL_LOOP_PRESENCE_PENALTY = 0.5
+
+
+@dataclass(frozen=True)
+class ToolLoop:
+    period: int
+    repeats: int
+    steps: int
+
+
+def _canonical_tool_arguments(raw_args: Any) -> str:
+    if raw_args is None:
+        return "{}"
+    if isinstance(raw_args, (dict, list)):
+        try:
+            return json.dumps(
+                raw_args, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            )
+        except Exception:  # noqa: BLE001
+            return str(raw_args)
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            return json.dumps(
+                parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            )
+        except Exception:  # noqa: BLE001
+            return raw_args
+    return str(raw_args)
+
+
+def _turn_text_key(msg: dict[str, Any]) -> str | None:
+    prefix = "E" if msg.get("is_error") or msg.get("tool_result_is_error") else "O"
+    content = msg.get("content")
+    if content is None:
+        return prefix
+    if isinstance(content, str):
+        return f"{prefix}{len(content)}:{content}"
+    if isinstance(content, list):
+        parts = [prefix]
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "text":
+                return None
+            txt = str(part.get("text") or "")
+            parts.append(f"{len(txt)}:{txt}")
+        return "".join(parts)
+    return f"{prefix}{len(str(content))}:{content}"
+
+
+def _tool_step_key(
+    assistant: dict[str, Any], results: list[dict[str, Any]]
+) -> str | None:
+    raw_calls = assistant.get("tool_calls") or []
+    if not isinstance(raw_calls, list) or not raw_calls:
+        return None
+    calls: list[str] = []
+    for i, tc in enumerate(raw_calls):
+        if not isinstance(tc, dict):
+            return None
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        name = str(fn.get("name") or "")
+        args = _canonical_tool_arguments(fn.get("arguments"))
+        tc_id = str(tc.get("id") or "")
+        answer: dict[str, Any] | None = None
+        if tc_id:
+            for r in results:
+                if str(r.get("tool_call_id") or "") == tc_id:
+                    answer = r
+        if answer is None and i < len(results) and not results[i].get("tool_call_id"):
+            answer = results[i]
+        entry = f"{len(name)}:{name}{len(args)}:{args}"
+        if answer is not None:
+            rkey = _turn_text_key(answer)
+            if rkey is None:
+                return None
+            entry += rkey
+        else:
+            entry += "-"
+        calls.append(entry)
+    calls.sort()
+    return "".join(f"{len(c)}|{c}" for c in calls)
+
+
+def _is_annotation_turn(msg: dict[str, Any]) -> bool:
+    return msg.get("role") in ("user", "system", "developer") and not msg.get(
+        "tool_calls"
+    )
+
+
+def detect_trailing_tool_loop(
+    messages: list[dict[str, Any]],
+) -> tuple[ToolLoop | None, int]:
+    """Scan trailing tool-call steps for repeating cycles of period 1..4 (infernix ``d2cdf9ee5``).
+
+    Returns ``(best_loop, last_result_msg_index)`` (``(None, -1)`` if no cycle repeats >= 2x).
+    """
+    keys: list[str] = []
+    last_result = -1
+    end = len(messages)
+    while end > 0:
+        results_end = end
+        while results_end > 0 and _is_annotation_turn(messages[results_end - 1]):
+            results_end -= 1
+        if results_end == 0 or messages[results_end - 1].get("role") != "tool":
+            break
+        begin = results_end
+        while begin > 0 and messages[begin - 1].get("role") == "tool":
+            begin -= 1
+        if begin == 0:
+            break
+        assistant = messages[begin - 1]
+        if assistant.get("role") != "assistant" or not assistant.get("tool_calls"):
+            break
+        key = _tool_step_key(assistant, messages[begin:results_end])
+        if key is None:
+            break
+        comparable = True
+        for i in range(results_end, end):
+            tkey = _turn_text_key(messages[i])
+            if tkey is None:
+                comparable = False
+                break
+            key += f"|t{messages[i].get('role')}{tkey}"
+        if not comparable:
+            break
+        if not keys:
+            last_result = results_end - 1
+        keys.append(key)
+        end = begin - 1
+    keys.reverse()
+    best: ToolLoop | None = None
+    n = len(keys)
+    for period in range(1, _TOOL_LOOP_MAX_PERIOD + 1):
+        if 2 * period > n:
+            break
+        run = period
+        while run < n and keys[n - 1 - run] == keys[n - 1 - run + period]:
+            run += 1
+        repeats = run // period
+        if repeats >= 2 and (best is None or repeats > best.repeats):
+            best = ToolLoop(period=period, repeats=repeats, steps=run)
+    return best, last_result
+
+
+def tool_loop_guard_fires(loop: ToolLoop) -> bool:
+    """Fire only on cycle completion at 3, 6, 12, 36, 60, ... repeats (infernix ``d2cdf9ee5``)."""
+    if loop.period <= 0 or loop.steps % loop.period != 0:
+        return False
+    r = loop.repeats
+    f = _TOOL_LOOP_FIRST_REPEATS
+    return r in (f, 2 * f, 4 * f) or (r > 4 * f and (r - 4 * f) % (8 * f) == 0)
+
+
+def tool_loop_note(loop: ToolLoop) -> str:
+    if loop.period == 1:
+        return (
+            f"[Note: this same tool call has now returned this same result {loop.repeats} "
+            "times in a row. Repeating it will not change the result. Try a different "
+            "approach, or tell the user what is blocking you.]"
+        )
+    return (
+        f"[Note: the same sequence of {loop.period} tool calls has now returned the same "
+        f"results {loop.repeats} times in a row. Repeating it will not change the results. "
+        "Try a different approach, or tell the user what is blocking you.]"
+    )
+
+
+def apply_tool_loop_guard(spec: GenSpec) -> tuple[GenSpec, ToolLoop | None]:
+    """If ``spec.messages`` ends in a repeating tool loop that triggers the guard, return an
+    updated ``GenSpec`` with a loop-break note, boosted ``presence_penalty``, and thinking
+    enabled when unset. Never mutates ``spec`` or ``spec.messages`` in place."""
+    loop, last_result = detect_trailing_tool_loop(spec.messages)
+    if loop is None or last_result < 0 or not tool_loop_guard_fires(loop):
+        return spec, None
+    messages = [dict(m) for m in spec.messages]
+    target = dict(messages[last_result])
+    note = f"\n\n{tool_loop_note(loop)}"
+    content = target.get("content")
+    if isinstance(content, list):
+        target["content"] = [*content, {"type": "text", "text": note}]
+    else:
+        target["content"] = f"{content or ''}{note}"
+    messages[last_result] = target
+
+    ctk = dict(spec.chat_template_kwargs or {})
+    explicit_thinking = any(
+        ctk.get(k) is not None
+        for k in ("enable_thinking", "thinking", "reasoning_effort", "thinking_mode")
+    )
+    if not explicit_thinking:
+        ctk["enable_thinking"] = True
+    sp = replace(
+        spec.sampling_params,
+        presence_penalty=max(
+            float(spec.sampling_params.presence_penalty), _TOOL_LOOP_PRESENCE_PENALTY
+        ),
+    )
+    guarded = replace(
+        spec,
+        messages=messages,
+        sampling_params=sp,
+        chat_template_kwargs=ctk,
+    )
+    return guarded, loop
+
+
+class CodeblockFenceCounter:
+    """Count complete markdown triple-backtick code blocks across arbitrary token chunks (basalt ``8636be73d``)."""
+
+    def __init__(self) -> None:
+        self.fences: int = 0
+        self._carry: str = ""
+
+    def reset(self) -> None:
+        self.fences = 0
+        self._carry = ""
+
+    @property
+    def completed_blocks(self) -> int:
+        return self.fences // 2
+
+    def feed(self, piece: str) -> int:
+        if not piece:
+            return self.completed_blocks
+        scan = self._carry + piece
+        pos = 0
+        while True:
+            idx = scan.find("```", pos)
+            if idx < 0:
+                break
+            self.fences += 1
+            pos = idx + 3
+        rem = scan[pos:]
+        if rem.endswith("``"):
+            self._carry = "``"
+        elif rem.endswith("`"):
+            self._carry = "`"
+        else:
+            self._carry = ""
+        return self.completed_blocks
+
+
+def _resolve_reasoning_close_tag(spec: GenSpec, state: Any) -> str | None:
+    parser = _make_reasoning_parser(spec, state)
+    if parser is None:
+        return None
+    for attr in ("end_token", "think_end_token", "close_tag"):
+        val = getattr(parser, attr, None)
+        if isinstance(val, str) and val:
+            return val
+    return "</think>"
+
+
+def _resolve_thinking_controls(spec: GenSpec, state: Any) -> tuple[float | None, int]:
+    cfg = getattr(state, "config", None)
+    think_temp = spec.thinking_temperature
+    if think_temp is None:
+        think_temp = getattr(cfg, "thinking_temperature", None)
+    if think_temp is None:
+        raw = ENV.THINKING_TEMPERATURE.current().strip()
+        if raw:
+            try:
+                think_temp = float(raw)
+            except ValueError:
+                think_temp = None
+    max_cb = int(spec.thinking_max_codeblocks or 0)
+    if max_cb <= 0:
+        max_cb = int(getattr(cfg, "thinking_max_codeblocks", 0) or 0)
+    if max_cb <= 0:
+        max_cb = max(0, int(ENV.THINKING_MAX_CODEBLOCKS.current()))
+    return think_temp, max_cb
 
 
 # --------------------------------------------------------------------------- #
@@ -640,6 +931,46 @@ def public_request_id(uid: int) -> str:
 async def submit_generation(spec: GenSpec, state: Any) -> int:
     """Enqueue one generation from a GenSpec; return its uid. Every protocol adapter
     calls this — it takes the neutral spec, not a wire request type."""
+    cfg = getattr(state, "config", None)
+    if bool(getattr(cfg, "tool_loop_guard", False) or ENV.TOOL_LOOP_GUARD.current()):
+        spec_guarded, loop = apply_tool_loop_guard(spec)
+        if loop is not None:
+            spec.messages = spec_guarded.messages
+            spec.sampling_params = spec_guarded.sampling_params
+            spec.chat_template_kwargs = spec_guarded.chat_template_kwargs
+
+    think_temp, max_cb = _resolve_thinking_controls(spec, state)
+    submit_sp = spec.sampling_params
+    spec._phase1_close_tag = None
+    spec._answer_temperature = None
+    spec._orig_stop_strs = None
+    spec._orig_include_stop = False
+    spec._active_max_codeblocks = 0
+
+    continue_final = bool(
+        (spec.chat_template_kwargs or {}).get("continue_final_message")
+    )
+    if not continue_final and (think_temp is not None or max_cb > 0):
+        close_tag = _resolve_reasoning_close_tag(spec, state)
+        if close_tag is not None:
+            spec._phase1_close_tag = close_tag
+            spec._orig_stop_strs = list(submit_sp.stop_strs)
+            spec._orig_include_stop = bool(submit_sp.include_stop_str_in_output)
+            spec._active_max_codeblocks = max_cb
+            if think_temp is not None and float(think_temp) != float(
+                submit_sp.temperature
+            ):
+                spec._answer_temperature = float(submit_sp.temperature)
+                stops = list(submit_sp.stop_strs)
+                if close_tag not in stops:
+                    stops.append(close_tag)
+                submit_sp = replace(
+                    submit_sp,
+                    temperature=float(think_temp),
+                    stop_strs=stops,
+                    include_stop_str_in_output=True,
+                )
+
     refs = collect_image_refs(spec.messages)
     images = await _resolve_images(refs, state) if refs else None
     uid = state.new_user()
@@ -649,7 +980,7 @@ async def submit_generation(spec: GenSpec, state: Any) -> int:
         TokenizeMsg(
             uid=uid,
             text=spec.messages,
-            sampling_params=spec.sampling_params,
+            sampling_params=submit_sp,
             chat_template_kwargs=spec.chat_template_kwargs,
             tools=spec.template_tools,
             images=images,
@@ -659,6 +990,152 @@ async def submit_generation(spec: GenSpec, state: Any) -> int:
         ),
     )
     return uid
+
+
+async def _submit_phase2_continuation(
+    spec: GenSpec,
+    state: Any,
+    *,
+    thinking_body: str,
+    remaining_tokens: int,
+) -> int:
+    """Launch Phase 2 answer continuation after thinking closes (reusing KV/GDN prefix cache)."""
+    answer_temp = (
+        spec._answer_temperature
+        if spec._answer_temperature is not None
+        else spec.sampling_params.temperature
+    )
+    sp2 = replace(
+        spec.sampling_params,
+        temperature=float(answer_temp),
+        max_tokens=max(1, int(remaining_tokens)),
+        stop_strs=list(
+            spec._orig_stop_strs
+            if spec._orig_stop_strs is not None
+            else spec.sampling_params.stop_strs
+        ),
+        include_stop_str_in_output=spec._orig_include_stop,
+    )
+    # Non-empty content="\n" ensures both Qwen4FastChatEncoder and Qwen3.8 Jinja emit </think>
+    # before continuing the assistant turn cleanly without reopening <think>.
+    cont_messages = [
+        *spec.messages,
+        {"role": "assistant", "reasoning_content": thinking_body, "content": "\n"},
+    ]
+    ctk2 = {**(spec.chat_template_kwargs or {}), "continue_final_message": True}
+    uid2 = state.new_user()
+    await send_new_request(
+        state,
+        uid2,
+        TokenizeMsg(
+            uid=uid2,
+            text=cont_messages,
+            sampling_params=sp2,
+            chat_template_kwargs=ctk2,
+            tools=spec.template_tools,
+            inline_system_policy=spec.inline_system_policy,
+            tool_choice_mode=spec.tool_choice_mode,
+            response_format=spec.response_format,
+        ),
+    )
+    return uid2
+
+
+async def _iter_raw_replies(
+    uid: int, spec: GenSpec, state: Any
+) -> AsyncIterator[UserReply]:
+    """Yield raw engine replies for ``uid``, transparently handling Phase-1 -> Phase-2
+    continuation when ``thinking_temperature`` or ``--thinking-max-codeblocks`` is active.
+
+    When neither opt-in guard is active (the default), yields directly from ``state.wait_for_ack``
+    with zero overhead.
+    """
+    close_tag = spec._phase1_close_tag
+    switch_temp = spec._answer_temperature is not None and close_tag is not None
+    max_cb = int(spec._active_max_codeblocks or 0)
+    if not switch_temp and max_cb <= 0:
+        async for ack in state.wait_for_ack(uid):
+            yield ack
+        return
+
+    phase1_text = ""
+    phase1_tokens = 0
+    saw_close_tag = False
+    fence_counter = CodeblockFenceCounter() if max_cb > 0 else None
+    codeblock_cut = False
+    phase1_matched_stop: str | None = None
+
+    async for ack in state.wait_for_ack(uid):
+        if getattr(ack, "error", None):
+            yield ack
+            return
+        piece = ack.incremental_output or ""
+        phase1_tokens += int(getattr(ack, "completion_tokens_delta", 0) or 0)
+        if piece:
+            phase1_text += piece
+            if close_tag and close_tag in phase1_text:
+                saw_close_tag = True
+            if fence_counter is not None and not saw_close_tag:
+                fence_counter.feed(piece)
+                if fence_counter.completed_blocks >= max_cb:
+                    codeblock_cut = True
+                    # Close reasoning cleanly and abort the runaway thinking pass.
+                    if hasattr(state, "abort_user"):
+                        await state.abort_user(uid)
+                    yield replace(
+                        ack,
+                        incremental_output=piece + f"\n{close_tag}\n",
+                        finished=False,
+                    )
+                    break
+        if ack.finished:
+            phase1_matched_stop = getattr(ack, "matched_stop", None)
+            if (
+                switch_temp
+                and close_tag
+                and phase1_matched_stop == close_tag
+                and spec.sampling_params.max_tokens > phase1_tokens
+            ):
+                # Do not emit finished=True yet; Phase 2 will finish the response.
+                yield replace(ack, finished=False)
+                break
+            yield ack
+            return
+        yield ack
+
+    remaining = max(0, int(spec.sampling_params.max_tokens) - phase1_tokens)
+    need_phase2 = remaining > 0 and (
+        codeblock_cut
+        or (switch_temp and close_tag is not None and phase1_matched_stop == close_tag)
+    )
+    if not need_phase2:
+        if codeblock_cut:
+            yield UserReply(
+                uid=uid, incremental_output="", finished=True, finish_reason="length"
+            )
+        return
+
+    thinking_body = phase1_text
+    if close_tag and close_tag in thinking_body:
+        thinking_body = thinking_body.split(close_tag, 1)[0]
+    for opener in ("<think>", "<|thought|>", "<mm:think>"):
+        if thinking_body.startswith(opener):
+            thinking_body = thinking_body[len(opener) :]
+            break
+    uid2 = await _submit_phase2_continuation(
+        spec, state, thinking_body=thinking_body.strip(), remaining_tokens=remaining
+    )
+    async for ack2 in state.wait_for_ack(uid2):
+        # Suppress Phase 2 prompt_tokens_delta so total usage reports the user's original prompt once.
+        yield replace(
+            ack2,
+            uid=uid,
+            prompt_tokens_delta=0,
+            cached_tokens=0,
+            reasoning_tokens=0,
+        )
+        if ack2.finished:
+            break
 
 
 async def count_prompt_tokens(
@@ -1147,7 +1624,7 @@ async def _generate_events_impl(
 
     from .logprobs import reply_logprob_pairs
 
-    async for ack in state.wait_for_ack(uid):
+    async for ack in _iter_raw_replies(uid, spec, state):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
         usage.prompt_tokens += ack.prompt_tokens_delta
@@ -1327,7 +1804,7 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
         spec.include_logprobs or getattr(spec.sampling_params, "logprobs", False)
     )
     logprob_entries: list[dict[str, Any]] = []
-    async for ack in state.wait_for_ack(uid):
+    async for ack in _iter_raw_replies(uid, spec, state):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
         prompt_tokens += ack.prompt_tokens_delta

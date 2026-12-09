@@ -89,6 +89,13 @@ class ServerArgs(SchedulerConfig):
     # Startup warm_start static prefix files (PolyStrata server.py:5236): prefilled into the
     # tokenizer and KV/GDN prefix cache at server boot; preempted if interactive traffic arrives.
     warm_start_prefix: tuple[str, ...] = ()
+    # Opt-in agentic UX guards (all OFF by default so benchmarks stay untouched unless enabled):
+    # - tool_loop_guard (infernix d2cdf9ee5): break repeating trailing tool-call cycles
+    # - thinking_temperature (basalt 72d43c17c): default temperature during thinking phase
+    # - thinking_max_codeblocks (basalt 8636be73d): cap complete ``` code blocks inside thinking
+    tool_loop_guard: bool = False
+    thinking_temperature: float | None = None
+    thinking_max_codeblocks: int = 0
 
     @property
     def share_tokenizer(self) -> bool:
@@ -1123,6 +1130,37 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--tool-loop-guard",
+        action="store_true",
+        default=ServerArgs.tool_loop_guard,
+        help=(
+            "Opt-in agentic guard (off by default): when conversation history ends in the same "
+            "tool call + result (or cycle of up to 4 steps) repeated 3/6/12 times, append a "
+            "loop-break note and boost presence_penalty (infernix d2cdf9ee5)."
+        ),
+    )
+
+    parser.add_argument(
+        "--thinking-temperature",
+        type=float,
+        default=ServerArgs.thinking_temperature,
+        help=(
+            "Opt-in per-phase temperature during the reasoning/thinking block before switching "
+            "to request temperature for the answer (off by default; basalt 72d43c17c)."
+        ),
+    )
+
+    parser.add_argument(
+        "--thinking-max-codeblocks",
+        type=int,
+        default=ServerArgs.thinking_max_codeblocks,
+        help=(
+            "Opt-in cap on complete ``` code blocks inside reasoning before closing thinking "
+            "and transitioning to the answer phase (0 = off; basalt 8636be73d)."
+        ),
+    )
+
+    parser.add_argument(
         "--expert-load",
         default=ServerArgs.expert_load,
         choices=["auto", "serial", "parallel"],
@@ -1589,6 +1627,35 @@ def parse_args(
         os.path.expanduser(p) for p in [*warm_env, *warm_cli] if p and p.strip()
     )
     kwargs["warm_start_prefix"] = warm_paths
+    if not kwargs.get("tool_loop_guard"):
+        from freetoken.env import ENV
+
+        kwargs["tool_loop_guard"] = bool(ENV.TOOL_LOOP_GUARD.current())
+    if kwargs.get("thinking_temperature") is None:
+        from freetoken.env import ENV
+
+        raw_tt = ENV.THINKING_TEMPERATURE.current().strip()
+        if raw_tt:
+            try:
+                kwargs["thinking_temperature"] = float(raw_tt)
+            except ValueError:
+                parser.error(
+                    f"FREETOKEN_THINKING_TEMPERATURE must be a number, got {raw_tt!r}"
+                )
+    if kwargs.get("thinking_temperature") is not None:
+        tt = float(kwargs["thinking_temperature"])
+        if not math.isfinite(tt) or tt < 0.0:
+            parser.error(
+                f"--thinking-temperature must be a finite number >= 0, got {tt}"
+            )
+    if not kwargs.get("thinking_max_codeblocks"):
+        from freetoken.env import ENV
+
+        kwargs["thinking_max_codeblocks"] = max(
+            0, int(ENV.THINKING_MAX_CODEBLOCKS.current())
+        )
+    if kwargs["thinking_max_codeblocks"] < 0:
+        parser.error("--thinking-max-codeblocks must be >= 0")
     result = ServerArgs(**kwargs)
     logger.info(f"Parsed arguments:\n{result}")
     return result, run_shell

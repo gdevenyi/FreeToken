@@ -128,6 +128,32 @@ def chat_request_to_genspec(
         reasoning_parser=reasoning_parser,
         chat_template_kwargs=ctk,
     )
+    raw_think_temp = getattr(req, "thinking_temperature", None)
+    thinking_temperature: float | None = None
+    if raw_think_temp is not None:
+        try:
+            tt = float(raw_think_temp)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"thinking_temperature must be a finite number >= 0, got {raw_think_temp!r}"
+            ) from exc
+        if not math.isfinite(tt) or tt < 0.0:
+            raise ValueError(
+                f"thinking_temperature must be a finite number >= 0, got {tt}"
+            )
+        thinking_temperature = tt
+    raw_max_cb = getattr(req, "thinking_max_codeblocks", None)
+    thinking_max_codeblocks = 0
+    if raw_max_cb is not None:
+        try:
+            cb = int(raw_max_cb)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"thinking_max_codeblocks must be a non-negative integer, got {raw_max_cb!r}"
+            ) from exc
+        if cb < 0:
+            raise ValueError(f"thinking_max_codeblocks must be >= 0, got {cb}")
+        thinking_max_codeblocks = cb
     return GenSpec(
         messages=render_messages(
             [m.model_dump(exclude_none=True) for m in req.messages]
@@ -140,6 +166,8 @@ def chat_request_to_genspec(
         disable_parallel_tool_use=disable_parallel,
         tool_choice_mode=tool_choice_mode,
         response_format=req.response_format,
+        thinking_temperature=thinking_temperature,
+        thinking_max_codeblocks=thinking_max_codeblocks,
     )
 
 
