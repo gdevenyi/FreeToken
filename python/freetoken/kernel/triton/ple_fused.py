@@ -88,35 +88,34 @@ def _ple_fused_decode_verify_kernel(
     wc = tl.load(w_conv_ptr + ch, mask=mask, other=0.0).to(tl.float32)
 
     slot = tl.load(state_slots_ptr + b).to(tl.int64)
-    is_fresh = False
     if HAS_FRESH:
-        is_fresh = tl.load(fresh_slots_ptr + b) != 0
+        not_fresh = tl.load(fresh_slots_ptr + b) == 0
+        state_mask = mask & not_fresh
+    else:
+        state_mask = mask
 
     io_ty = out_ptr.dtype.element_ty
     st_ty = states_ptr.dtype.element_ty
+    h_ty = hist_ptr.dtype.element_ty
 
     # Verify mode copies live state into read-write scratch history first (leaving live states untouched).
     if IS_VERIFY:
-        h_ty = hist_ptr.dtype.element_ty
-        for j in tl.static_range(STATE_LEN):
-            if HAS_FRESH and is_fresh:
-                s_val = tl.zeros([BLOCK_D], dtype=h_ty)
-            else:
-                s_val = tl.load(
-                    states_ptr
-                    + slot * stride_s_slot
-                    + ch * stride_s_c
-                    + j * stride_s_t,
-                    mask=mask,
-                    other=0.0,
-                ).to(h_ty)
+        for j_init in tl.static_range(STATE_LEN):
+            s_val = tl.load(
+                states_ptr
+                + slot * stride_s_slot
+                + ch * stride_s_c
+                + j_init * stride_s_t,
+                mask=state_mask,
+                other=0.0,
+            ).to(h_ty)
             tl.store(
-                hist_ptr + b * stride_h_b + ch * stride_h_c + j * stride_h_t,
+                hist_ptr + b * stride_h_b + ch * stride_h_c + j_init * stride_h_t,
                 s_val,
                 mask=mask,
             )
 
-    for t in range(0, rows):
+    for t in range(rows):
         tok = b * rows + t
         k_raw = tl.load(key_raw_ptr + tok * stride_k + ch, mask=mask, other=0.0).to(
             tl.float32
@@ -157,7 +156,6 @@ def _ple_fused_decode_verify_kernel(
         # Dilated depthwise causal conv1d
         acc = tl.zeros([BLOCK_D], dtype=tl.float32)
         if IS_VERIFY:
-            h_ty = hist_ptr.dtype.element_ty
             tl.store(
                 hist_ptr
                 + b * stride_h_b
@@ -183,17 +181,14 @@ def _ple_fused_decode_verify_kernel(
                 acc += tap * cw
         else:
             for k_idx in tl.static_range(K_SIZE - 1):
-                if HAS_FRESH and is_fresh:
-                    tap = tl.zeros([BLOCK_D], dtype=tl.float32)
-                else:
-                    tap = tl.load(
-                        states_ptr
-                        + slot * stride_s_slot
-                        + ch * stride_s_c
-                        + (k_idx * DILATION) * stride_s_t,
-                        mask=mask,
-                        other=0.0,
-                    ).to(tl.float32)
+                tap = tl.load(
+                    states_ptr
+                    + slot * stride_s_slot
+                    + ch * stride_s_c
+                    + (k_idx * DILATION) * stride_s_t,
+                    mask=state_mask,
+                    other=0.0,
+                ).to(tl.float32)
                 cw = tl.load(
                     conv_w_ptr + ch * stride_cw_c + k_idx * stride_cw_k,
                     mask=mask,
@@ -203,17 +198,14 @@ def _ple_fused_decode_verify_kernel(
 
             # Roll live conv state in place (ascending j reads j+1 before writing j)
             for j in tl.static_range(STATE_LEN - 1):
-                if HAS_FRESH and is_fresh:
-                    nxt = tl.zeros([BLOCK_D], dtype=st_ty)
-                else:
-                    nxt = tl.load(
-                        states_ptr
-                        + slot * stride_s_slot
-                        + ch * stride_s_c
-                        + (j + 1) * stride_s_t,
-                        mask=mask,
-                        other=0.0,
-                    )
+                nxt = tl.load(
+                    states_ptr
+                    + slot * stride_s_slot
+                    + ch * stride_s_c
+                    + (j + 1) * stride_s_t,
+                    mask=state_mask,
+                    other=0.0,
+                )
                 tl.store(
                     states_ptr
                     + slot * stride_s_slot

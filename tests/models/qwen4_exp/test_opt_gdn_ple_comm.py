@@ -62,7 +62,9 @@ from freetoken.kernel.pcie_allreduce import (
     simulate_tp2_arena_all_reduce_fp32_to_out,
 )
 from freetoken.kernel.triton.ple_fused import (
+    _ple_fused_decode_verify_kernel,
     can_use_ple_fused,
+    ple_fused_decode_verify,
     ple_fused_reference,
 )
 from freetoken.kvcache.linear_state_pool import LinearStatePool
@@ -704,6 +706,148 @@ def test_ple_fused_reference_parity_and_verify_window_consistency(monkeypatch):
         verify_history=bf_hist,
     )
     assert torch.equal(bf_act, bf_exp)
+
+
+def test_ple_fused_triton_sm89_compile():
+    """Offline Triton sm_89 compile gate covering decode/verify x fresh_slots."""
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    target = GPUTarget("cuda", 89, 32)
+    for is_verify in (False, True):
+        for has_fresh in (False, True):
+            sig = {
+                "key_raw_ptr": "*bf16",
+                "value_ptr": "*bf16",
+                "r_ptr": "*bf16",
+                "w_key_ptr": "*bf16",
+                "w_query_ptr": "*bf16",
+                "w_conv_ptr": "*bf16",
+                "conv_w_ptr": "*bf16",
+                "states_ptr": "*bf16",
+                "hist_ptr": "*bf16",
+                "state_slots_ptr": "*i64",
+                "fresh_slots_ptr": "*i1" if has_fresh else "*i64",
+                "out_ptr": "*bf16",
+                "stride_k": "i32",
+                "stride_v": "i32",
+                "stride_r": "i32",
+                "stride_o": "i32",
+                "stride_cw_c": "i32",
+                "stride_cw_k": "i32",
+                "stride_s_slot": "i32",
+                "stride_s_c": "i32",
+                "stride_s_t": "i32",
+                "stride_h_b": "i32",
+                "stride_h_c": "i32",
+                "stride_h_t": "i32",
+                "rows": "i32",
+                "eps": "fp32",
+                "inv_sqrt_d": "fp32",
+            }
+            consts = {
+                "HC": 4,
+                "D": 64,
+                "BLOCK_D": 64,
+                "K_SIZE": 4,
+                "DILATION": 2,
+                "STATE_LEN": 6,
+                "IS_VERIFY": is_verify,
+                "HAS_FRESH": has_fresh,
+            }
+            src = ASTSource(
+                fn=_ple_fused_decode_verify_kernel,
+                signature=sig,
+                constexprs=consts,
+            )
+            compiled = triton.compile(
+                src, target=target, options={"num_warps": 2, "num_stages": 1}
+            )
+            assert compiled.asm["ptx"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("is_verify", [False, True])
+@pytest.mark.parametrize("use_fresh", [False, True])
+def test_ple_fused_cuda_matches_reference(is_verify: bool, use_fresh: bool):
+    """Live CUDA parity check of ple_fused_decode_verify vs ple_fused_reference."""
+    torch.manual_seed(23)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    bs = 2
+    rows = 4 if is_verify else 1
+    hc, hidden, k_size, dilation = 4, 64, 4, 2
+    width = hc * hidden
+    state_len = (k_size - 1) * dilation
+
+    key_raw = torch.randn(bs * rows, width, device=device, dtype=dtype) * 0.2
+    value = torch.randn(bs * rows, hidden, device=device, dtype=dtype) * 0.2
+    R = torch.randn(bs * rows, width, device=device, dtype=dtype) * 0.2
+    w_key = torch.randn(width, device=device, dtype=dtype) * 0.1
+    w_query = torch.randn(width, device=device, dtype=dtype) * 0.1
+    w_conv = torch.randn(width, device=device, dtype=dtype) * 0.1
+    conv_w = torch.randn(width, 1, k_size, device=device, dtype=dtype) * 0.1
+    init_states = torch.randn(4, width, state_len, device=device, dtype=dtype) * 0.1
+    slots = torch.tensor([1, 3], device=device, dtype=torch.int64)
+    fresh = (
+        torch.tensor([False, True], device=device, dtype=torch.bool)
+        if use_fresh
+        else None
+    )
+
+    states_ref = init_states.clone()
+    states_tri = init_states.clone()
+    hist_ref = (
+        torch.zeros(bs, width, state_len + rows, device=device, dtype=dtype)
+        if is_verify
+        else None
+    )
+    hist_tri = torch.zeros_like(hist_ref) if hist_ref is not None else None
+
+    out_ref = ple_fused_reference(
+        key_raw,
+        value,
+        R,
+        w_key,
+        w_query,
+        w_conv,
+        conv_w,
+        states_ref,
+        slots,
+        hc_count=hc,
+        hidden_size=hidden,
+        dilation=dilation,
+        eps=1e-6,
+        is_verify=is_verify,
+        verify_history=hist_ref,
+        fresh_slots=fresh,
+    )
+    out_tri = ple_fused_decode_verify(
+        key_raw,
+        value,
+        R,
+        w_key,
+        w_query,
+        w_conv,
+        conv_w,
+        states_tri,
+        slots,
+        hc_count=hc,
+        hidden_size=hidden,
+        dilation=dilation,
+        eps=1e-6,
+        is_verify=is_verify,
+        verify_history=hist_tri,
+        fresh_slots=fresh,
+    )
+
+    assert torch.allclose(out_tri.float(), out_ref.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(states_tri.float(), states_ref.float(), atol=2e-2, rtol=2e-2)
+    if is_verify:
+        assert torch.equal(states_tri, init_states)
+        assert hist_tri is not None and hist_ref is not None
+        assert torch.allclose(hist_tri.float(), hist_ref.float(), atol=2e-2, rtol=2e-2)
 
 
 def test_ple_abort_safe_prefetch_cleanup_in_model_forward():
