@@ -8,6 +8,8 @@ import torch
 from freetoken.core import get_global_ctx
 from freetoken.distributed import get_parallel, get_tp_info
 from freetoken.kernel.triton.moe_shared_gate import (
+    fused_router_enabled,
+    fused_topk_ep_shared_gate,
     shared_gate_mul_add,
     shared_gate_sigmoid,
 )
@@ -85,6 +87,43 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         routed, shared, gate = parts
         return shared_gate_mul_add(routed, shared, gate)
 
+    def _can_use_fused_router(self, x: torch.Tensor) -> bool:
+        """Whether this MoE call can run the fused router + top-k + EP-remap + shared-gate kernel."""
+        if not fused_router_enabled() or not x.is_cuda:
+            return False
+        seg = getattr(self, "shared_expert_gate", None)
+        if seg is None or getattr(seg, "bias", None) is not None:
+            return False
+        w = getattr(seg, "weight", None)
+        if not isinstance(w, torch.Tensor) or not w.is_contiguous():
+            return False
+        ex = getattr(self, "experts", None)
+        return (
+            isinstance(ex, MoELayer)
+            and getattr(ex, "top_k", None) is not None
+            and getattr(ex, "ep_size", None) is not None
+            and getattr(ex, "num_experts", None) is not None
+            and hasattr(ex, "_resident_gemm")
+        )
+
+    @staticmethod
+    def _run_pre_remapped_routed(
+        ex: MoELayer,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        *,
+        is_prefill: bool,
+    ) -> torch.Tensor:
+        """Execute routed experts using already-checked, already-EP-remapped routes (no all-reduce)."""
+        if isinstance(ex, OffloadMoELayer):
+            return (
+                ex._prefill_routed(hidden_states, topk_weights, topk_ids)
+                if is_prefill
+                else ex._decode_routed(hidden_states, topk_weights, topk_ids)
+            )
+        return ex._resident_gemm(hidden_states, topk_weights, topk_ids)
+
     def forward_parts(self, hidden_states: torch.Tensor):
         """The epilogue split into parts: the caller may fold mul-add into its own kernel.
 
@@ -104,6 +143,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         elif events is None:
             events = (None, None)
         se, ex = self.shared_expert, self.experts
+        use_fused = self._can_use_fused_router(x)
         if (
             self._tp_size > 1
             and isinstance(se.down_proj, LinearRowParallel)
@@ -113,6 +153,39 @@ class Qwen4ExpMoE(Qwen3_5MoE):
             is_prefill = get_global_ctx().batch.is_prefill
             is_offload = isinstance(ex, OffloadMoELayer)
             tp_stream = None if is_prefill else stream
+
+            if use_fused:
+                router_logits = self._compute_router_logits(x)
+                topk_weights, topk_ids, gate = fused_topk_ep_shared_gate(
+                    x,
+                    self.shared_expert_gate.weight.view(-1),
+                    router_logits,
+                    topk=ex.top_k,
+                    renormalize=ex.renormalize,
+                    ep_size=ex.ep_size,
+                    ep_offset=ex.ep_offset,
+                    ep_local=ex.num_experts,
+                )
+                ex._check_routes(topk_ids, topk_weights)
+
+                def _shared_tp_fused():
+                    return se.down_proj.quant_method.apply(
+                        se.down_proj,
+                        silu_and_mul(se.gate_up_proj.forward(x)),
+                    )
+
+                def _routed_tp_fused():
+                    y = x.clone() if if_runs_in_parallel(tp_stream) else x
+                    return self._run_pre_remapped_routed(
+                        ex, y, topk_weights, topk_ids, is_prefill=is_prefill
+                    )
+
+                # Overlap local partial-sum branches only; single all_reduce stays on main stream.
+                shared, routed = maybe_run_parallel(
+                    _shared_tp_fused, _routed_tp_fused, *events, tp_stream
+                )
+                out = self._comm.all_reduce(shared_gate_mul_add(routed, shared, gate))
+                return out.view(num_tokens, hidden_dim)
 
             def _shared_tp():
                 return (
@@ -142,6 +215,41 @@ class Qwen4ExpMoE(Qwen3_5MoE):
             return out.view(num_tokens, hidden_dim)
 
         tp1_stream = stream if self._tp_size == 1 else None
+        if use_fused:
+            is_prefill = get_global_ctx().batch.is_prefill
+            router_logits = self._compute_router_logits(x)
+            topk_weights, topk_ids, gate = fused_topk_ep_shared_gate(
+                x,
+                self.shared_expert_gate.weight.view(-1),
+                router_logits,
+                topk=ex.top_k,
+                renormalize=ex.renormalize,
+                ep_size=ex.ep_size,
+                ep_offset=ex.ep_offset,
+                ep_local=ex.num_experts,
+            )
+            ex._check_routes(topk_ids, topk_weights)
+
+            def _shared_fused():
+                return se.forward(x)
+
+            def _routed_fused():
+                y = x.clone() if if_runs_in_parallel(tp1_stream) else x
+                out_local = self._run_pre_remapped_routed(
+                    ex, y, topk_weights, topk_ids, is_prefill=is_prefill
+                )
+                return (
+                    ex._maybe_all_reduce(out_local) if self._tp_size > 1 else out_local
+                )
+
+            shared, routed = maybe_run_parallel(
+                _shared_fused, _routed_fused, *events, tp1_stream
+            )
+            return (
+                routed.view(num_tokens, hidden_dim),
+                shared.view(num_tokens, hidden_dim),
+                gate,
+            )
 
         def _shared():
             return se.forward(x), shared_gate_sigmoid(

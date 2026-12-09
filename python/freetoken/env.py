@@ -184,6 +184,8 @@ class EnvClassSingleton:
     NVFP4_L2_DISCARD = EnvBool(True)
     # 142-SM / 96 MiB L2 Ada (sm_89) micro-tuning: wave-floored Split-K, L2 swizzle=16, Marlin wave-2 persistent launch, streaming L2 eviction hints (0 = off)
     SM89_WAVE_TUNE = EnvBool(True)
+    # 1D-stream hc_combine_norm + fused router/top-k/EP-remap/shared-gate kernel in Qwen4ExpMoE (0 = split path)
+    FUSED_ROUTER = EnvBool(True)
 
     def __new__(cls):
         # single instance

@@ -10,8 +10,13 @@ import functools
 import torch
 import triton
 import triton.language as tl
-
+from freetoken.env import env_bool
 from freetoken.utils.arch import is_sm90_supported
+
+
+def _hc_1d_combine_norm_enabled() -> bool:
+    """Whether the vLLM 1D-stream hc_combine_norm kernel is enabled (FREETOKEN_FUSED_ROUTER, default 1)."""
+    return env_bool("FREETOKEN_FUSED_ROUTER", True)
 
 
 @functools.cache
@@ -327,8 +332,12 @@ def _hc_combine_norm_kernel(
         # same bf16 store boundary as the standalone gate kernel, so the
         # combine below sees the identical block row.
         g = tl.load(gate_ptr + row)
-        sh = tl.load(shared_ptr + row * stride_shared + offs_inner, mask_inner, other=0.0)
-        block = (block.to(tl.float32) + g * sh.to(tl.float32)).to(block_ptr.dtype.element_ty)
+        sh = tl.load(
+            shared_ptr + row * stride_shared + offs_inner, mask_inner, other=0.0
+        )
+        block = (block.to(tl.float32) + g * sh.to(tl.float32)).to(
+            block_ptr.dtype.element_ty
+        )
     inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
     inj = tl.sum(tl.where(offs_hc == stream, inj, 0.0))
     # Round the materialized combine result before normalization. This matches
@@ -351,6 +360,82 @@ def _hc_combine_norm_kernel(
     # the reduction and regresses larger batches, so defer it to the norm.
     w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
     y = out * rrms
+    y += y * w.to(tl.float32)
+    tl.store(y_ptr + row * stride_y + offs, y, mask_inner)
+
+
+@triton.jit
+def _hc_combine_norm_1d_kernel(
+    block_ptr,
+    res_ptr,
+    inj_ptr,
+    w_ptr,
+    out_ptr,
+    y_ptr,
+    shared_ptr,
+    gate_ptr,
+    stride_block,
+    stride_res,
+    stride_inj,
+    stride_out,
+    stride_y,
+    stride_shared,
+    HC_DIM: tl.constexpr,
+    HC: tl.constexpr,
+    W_SHARED: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    GATED: tl.constexpr,
+    STREAM_IN: tl.constexpr,
+    launch_pdl: tl.constexpr,
+) -> None:
+    """1D single-tile stream + scalar-inject hc_combine_norm (adapted from vLLM f279912524).
+
+    Uses the exact flat ``[next_power_of_2(HC_DIM)]`` reduction tree of ``_grouped_gemma_rmsnorm_kernel``
+    and the identical bf16 store boundaries for bitwise ``torch.equal`` agreement with the split path.
+    """
+    IN_EVICT: tl.constexpr = "evict_first" if STREAM_IN else ""
+    pid = tl.program_id(0)
+    stream = pid % HC
+    row = (pid // HC).to(tl.int64)
+
+    offs_inner = tl.arange(0, BLOCK_SIZE)
+    mask_inner = offs_inner < HC_DIM
+    offs = stream * HC_DIM + offs_inner
+    w_offs = offs_inner if W_SHARED else offs
+
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
+
+    res = tl.load(
+        res_ptr + row * stride_res + offs,
+        mask_inner,
+        other=0.0,
+        eviction_policy=IN_EVICT,
+    )
+    inj = tl.load(inj_ptr + row * stride_inj + stream).to(tl.float32)
+    block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
+    if GATED:
+        g = tl.load(gate_ptr + row)
+        sh = tl.load(
+            shared_ptr + row * stride_shared + offs_inner, mask_inner, other=0.0
+        )
+        block = (block.to(tl.float32) + g * sh.to(tl.float32)).to(
+            block_ptr.dtype.element_ty
+        )
+
+    inj = 2.0 * tl.sigmoid(inj / HC)
+    out = (res.to(tl.float32) + block.to(tl.float32) * inj).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * stride_out + offs, out, mask=mask_inner)
+
+    out_f32 = out.to(tl.float32)
+    rrms = tl.rsqrt(tl.sum(out_f32 * out_f32) / HC_DIM + EPS)
+
+    if launch_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+    w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
+    y = out_f32 * rrms
     y += y * w.to(tl.float32)
     tl.store(y_ptr + row * stride_y + offs, y, mask_inner)
 
@@ -383,6 +468,33 @@ def hc_combine_norm(
 
     out = residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
+    if _hc_1d_combine_norm_enabled():
+        _hc_combine_norm_1d_kernel[(N * hc_count,)](
+            block_output,
+            residual,
+            injection_logits,
+            norm_weight,
+            out,
+            y,
+            block_output if shared is None else shared,
+            block_output if gate is None else gate,
+            block_output.stride(0),
+            residual.stride(0),
+            injection_logits.stride(0),
+            out.stride(0),
+            y.stride(0),
+            0 if shared is None else shared.stride(0),
+            hc_dim,
+            hc_count,
+            W_SHARED=norm_weight.numel() == hc_dim,
+            EPS=eps,
+            BLOCK_SIZE=triton.next_power_of_2(hc_dim),
+            GATED=shared is not None,
+            STREAM_IN=env_bool("FREETOKEN_SM89_WAVE_TUNE", True),
+            launch_pdl=_pdl_supported(),
+        )
+        return out, y
+
     BLOCK_SIZE = 512
     _hc_combine_norm_kernel[(N, hc_count)](
         block_output,
