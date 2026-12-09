@@ -531,6 +531,24 @@ def _tp_shard_fp8_expert(
     return tensor[lo : lo + n].contiguous()
 
 
+def _tp_shard_fp8_tensor_expert(
+    role: str, tensor: torch.Tensor, inter: int, tp_size: int, tp_rank: int
+) -> torch.Tensor:
+    """Slice one per-channel / per-tensor FP8 expert tensor along the intermediate axis for TP>1 (EP=1)."""
+    assert inter % tp_size == 0, f"fp8 expert I={inter} not divisible by TP={tp_size}"
+    n = inter // tp_size
+    lo = tp_rank * n
+    if role == "down":
+        return tensor[:, lo : lo + n].contiguous()
+    if role == "down_scale":
+        return tensor.contiguous()
+    if role.endswith("_scale"):
+        if tensor.numel() == 1:
+            return tensor.contiguous()
+        return tensor[lo : lo + n].contiguous()
+    return tensor[lo : lo + n].contiguous()
+
+
 def iter_expert_pieces(
     model_path,
     config,
@@ -541,29 +559,33 @@ def iter_expert_pieces(
     workers: int = 8,
     chunk: int = 8 << 20,
 ):
-    """Block-fp8 routed experts, one piece per expert: ``{gate, up, down}`` fp8 codes and their
-    ``_scale`` (block scale) companions, named as the checkpoint's dialect stores them. Supports
-    TP=1, TP>1 (intermediate-sharded when EP=1), and EP>1 (expert-sharded via ``--moe-ep``)."""
-    if kind is not QuantKind.FP8_BLOCK:
+    """Block-FP8 or per-channel/per-tensor FP8 routed experts, one piece per expert:
+    ``{gate, up, down}`` fp8 codes and their ``_scale`` companions, named as the checkpoint's
+    dialect stores them. Supports TP=1, TP>1 (intermediate-sharded when EP=1), EP>1
+    (expert-sharded via ``--moe-ep``), and partial ``layers`` for mixed-quant checkpoints."""
+    if kind not in (QuantKind.FP8_BLOCK, QuantKind.FP8_TENSOR):
         return None
     from freetoken.models.config import moe_ep_slice
     from freetoken.models.weight import experts_scattered, iter_expert_tensors_parallel
     from freetoken.moe.expert_pieces import per_expert_pieces
 
+    is_block = kind is QuantKind.FP8_BLOCK
     tp = get_tp_info()
     L, E, H, I, dense = _moe_dims(config)
     ep_size, ep_offset, local_experts = moe_ep_slice(
         E, moe_ep=getattr(config, "moe_ep", None)
     )
     tp_shard = ep_size == 1 and tp.size > 1
-    if tp_shard and (I % tp.size != 0 or (I // tp.size) % 128 != 0):
-        raise ValueError(
-            f"qwen3_5_moe fp8 expert TP={tp.size} needs intermediate {I} / {tp.size} divisible by 128; use --moe-ep"
-        )
+    if tp_shard:
+        if I % tp.size != 0 or (is_block and (I // tp.size) % 128 != 0):
+            raise ValueError(
+                f"qwen3_5_moe fp8 expert TP={tp.size} needs intermediate {I} / {tp.size}"
+                + (" divisible by 128" if is_block else "")
+                + "; use --moe-ep"
+            )
     keep = None if layers is None else set(layers)
-    scale = (
-        get_quant_config().stored_tensors(QuantKind.FP8_BLOCK)["weight_scale_inv"].name
-    )
+    scale_role = "weight_scale_inv" if is_block else "weight_scale"
+    scale = get_quant_config().stored_tensors(kind)[scale_role].name
     key_re = re.compile(_FP8_EXPERT_KEY_RE.format(scale=re.escape(scale)))
     suffix = {"weight": "", scale: "_scale"}
 
@@ -581,6 +603,8 @@ def iter_expert_pieces(
             return None
         return li, e - ep_offset, m["proj"] + suffix[m["kind"]]
 
+    shard_fn = _tp_shard_fp8_expert if is_block else _tp_shard_fp8_tensor_expert
+
     def _maybe_shard(tensors):
         if not tp_shard:
             yield from tensors
@@ -589,7 +613,7 @@ def iter_expert_pieces(
             where = locate(raw_name)
             if where is None:
                 continue
-            yield raw_name, _tp_shard_fp8_expert(where[2], tensor, I, tp.size, tp.rank)
+            yield raw_name, shard_fn(where[2], tensor, I, tp.size, tp.rank)
 
     if parallel is None:
         parallel = experts_scattered(model_path)

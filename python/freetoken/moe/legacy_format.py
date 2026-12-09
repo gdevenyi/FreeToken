@@ -30,6 +30,8 @@ LEGACY_FORMAT = {
     (QuantKind.NONE, "fused"): "bf16",
     (QuantKind.FP8_BLOCK, "triton"): "fp8_block",
     (QuantKind.FP8_BLOCK, "marlin"): "fp8_block_marlin",
+    (QuantKind.FP8_TENSOR, "triton"): "fp8_tensor",
+    (QuantKind.FP8_TENSOR, "marlin"): "fp8_tensor_marlin",
     (QuantKind.NVFP4, "triton"): "nvfp4",
     # same banks as triton, plus the resident input scales; a "nvfp4" file reads back as triton
     (QuantKind.NVFP4, "w4a4"): "nvfp4",

@@ -53,6 +53,8 @@ _BANK_SCHEMAS: dict[str, tuple[str, ...]] = {
     # reads the routed fp8 rows directly and dequantizes in the K-loop (no bf16 materialization).
     "fp8_block": ("gate_up", "gate_up_scale", "down", "down_scale"),
     "fp8_block_marlin": ("gate_up", "gate_up_scale", "down", "down_scale"),
+    "fp8_tensor": ("gate_up", "gate_up_scale", "down", "down_scale"),
+    "fp8_tensor_marlin": ("gate_up", "gate_up_scale", "down", "down_scale"),
     # GGUF experts in their own ggml type per layer: gate_up [L*E, 2I, row_bytes] (gate rows, then up rows), down [L*E, H, row_bytes]; a whole-layer float layer loads and runs bf16
     "gguf": ("gate_up", "down"),
     # GGUF experts whose NVFP4 tensors carry per-expert scales: global [L*E, 4] fp32 (gate, up, down, 1) weight_scale_2
@@ -115,6 +117,7 @@ _BANK_BYTES_PER_EXPERT = {
         )
         * 2
     ),
+    "fp8_tensor": lambda H, I: 3 * I * H + (2 * I + H) * 4,
     "nvfp4": lambda H, I: 2 * I * (H // 2 + H // 16 + 4) + H * (I // 2 + I // 16 + 4),
     "mxfp4": lambda H, I: 2 * I * (H // 2 + H // 32 + 2) + H * (I // 2 + I // 32 + 2),
     "ds_fp4": lambda H, I: 2 * I * (H // 2 + H // 32) + H * (I // 2 + I // 32),
