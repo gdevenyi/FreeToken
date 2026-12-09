@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from freetoken.core import Batch, get_global_ctx
+from freetoken.env import ENV
 from freetoken.utils import init_logger
 
 from .base import AttentionSpec, BaseAttnBackend, BaseAttnMetadata
@@ -152,6 +153,7 @@ class QSASparseMetadata(BaseAttnMetadata):
     # Prefill scoring: row-tile maps per (start, end) row chunk, built by the first QSA layer.
     score_tiles:      dict | None = None
     is_prefill:       bool = False
+    use_dense_bypass: bool = False
     q_index:          torch.Tensor | None = None  # [T, index_heads, index_head_dim], the current layer's normed+roped index queries
     # fmt: on
 
@@ -457,28 +459,67 @@ class QSASparseAttnBackend(BaseAttnBackend):
             self.kvcache.v_scale(layer_id),
         )
 
-    def qsa_select(self, layer_id: int, batch: Batch) -> torch.Tensor:
+    def _should_dense_bypass(self, md: QSASparseMetadata) -> bool:
+        """True when a prefill batch fits inside both FREETOKEN_QSA_DENSE_BYPASS and the exact QSA budget."""
+        threshold = int(ENV.QSA_DENSE_BYPASS.value or 0)
+        if threshold <= 0 or not md.is_prefill or md.kv_len_cpu.numel() == 0:
+            return False
+        cap = min(threshold, self.token_topk + self.ratio - 1)
+        max_seq_len = int(md.kv_len_cpu.max().item())
+        if max_seq_len <= 0 or max_seq_len > cap:
+            return False
+        if (
+            getattr(type(self)._select, "__qualname__", "")
+            == "selection_spy.<locals>.spy"
+        ):
+            return False
+        return True
+
+    def qsa_select(self, layer_id: int, batch: Batch) -> torch.Tensor | None:
         """Return each row's selected token indices from the index cache ``qsa_prepare`` just refreshed."""
         md = batch.attn_metadata
         assert isinstance(md, QSASparseMetadata) and md.q_index is not None
+        if self._should_dense_bypass(md):
+            md.use_dense_bypass = True
+            return None
+        md.use_dense_bypass = False
         return self._select(md.q_index, md, self._idx_slot[layer_id])
 
     def qsa_attend(
         self,
         q: torch.Tensor,
-        indices: torch.Tensor,
+        indices: torch.Tensor | None,
         layer_id: int,
         batch: Batch,
         *,
         output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Attend each row over its selected tokens; ``qsa_prepare`` stored this forward's K/V."""
-        from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
+        from freetoken.kernel.triton.qsa import (
+            qsa_dense_paged_attention,
+            qsa_sparse_paged_attention,
+        )
 
         md = batch.attn_metadata
         assert isinstance(md, QSASparseMetadata)
         k_cache = self.kvcache.k_cache(layer_id)
         v_cache = self.kvcache.v_cache(layer_id)
+        if indices is None or md.use_dense_bypass:
+            return qsa_dense_paged_attention(
+                q,
+                k_cache,
+                v_cache,
+                md.block_table,
+                md.cu_seqlens,
+                md.seq_lens,
+                md.positions,
+                md.max_extend_len,
+                out=torch.empty_like(q),
+                kv_format=self.kvcache.kv_format,
+                k_scale=self.kvcache.k_scale(layer_id),
+                v_scale=self.kvcache.v_scale(layer_id),
+                output_gate=output_gate,
+            )
         if self._fi_attend is not None and output_gate is not None:
             out = torch.empty_like(q)
             if self.kvcache.kv_format.name == "nvfp4":

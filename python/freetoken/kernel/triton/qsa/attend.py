@@ -628,4 +628,374 @@ def qsa_sparse_paged_attention(
     return out
 
 
-__all__ = ["qsa_sparse_paged_attention"]
+@triton.jit
+def _qsa_dense_paged_gqa_kernel(
+    q_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    k_scale_ptr,
+    v_scale_ptr,
+    block_table_ptr,
+    cu_seqlens_ptr,
+    seq_lens_ptr,
+    positions_ptr,
+    output_ptr,
+    gate_ptr,
+    stride_q_row,
+    stride_q_head,
+    stride_k_block,
+    stride_k_token,
+    stride_k_head,
+    stride_v_block,
+    stride_v_token,
+    stride_v_head,
+    stride_k_scale,
+    stride_v_scale,
+    stride_table_req,
+    stride_output_row,
+    stride_output_head,
+    stride_gate_row,
+    stride_gate_head,
+    num_cache_blocks,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    KV_FMT: tl.constexpr,
+    SINGLE_PAGE_TILE: tl.constexpr,
+    HAS_GATE: tl.constexpr = False,
+) -> None:
+    """Q-tiled dense causal paged GQA over QSA KV pools (supports bf16, fp8, int8, nvfp4 + fused output_gate)."""
+    req = tl.program_id(0)
+    q_head = tl.program_id(1)
+    q_block = tl.program_id(2)
+    kv_head = q_head // GROUP_SIZE
+
+    q_start = tl.load(cu_seqlens_ptr + req)
+    q_end = tl.load(cu_seqlens_ptr + req + 1)
+    q_len = q_end - q_start
+    row_start = q_block * BLOCK_M
+    if row_start >= q_len:
+        return
+
+    kv_len = tl.load(seq_lens_ptr + req)
+    m_offsets = row_start + tl.arange(0, BLOCK_M)
+    m_mask = m_offsets < q_len
+    q_rows = (q_start + m_offsets).to(tl.int64)
+    dim_offsets = tl.arange(0, HEAD_DIM)
+    n_offsets = tl.arange(0, BLOCK_N)
+
+    q_pos = tl.load(positions_ptr + q_rows, mask=m_mask, other=-1)
+    max_pos = tl.max(q_pos, axis=0)
+    kv_end = tl.minimum(kv_len, tl.maximum(max_pos + 1, 0))
+    if kv_end <= 0:
+        tl.store(
+            output_ptr
+            + q_rows[:, None] * stride_output_row
+            + q_head * stride_output_head
+            + dim_offsets[None, :],
+            tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32).to(
+                output_ptr.dtype.element_ty
+            ),
+            mask=m_mask[:, None],
+        )
+        return
+
+    query = tl.load(
+        q_ptr
+        + q_rows[:, None] * stride_q_row
+        + q_head * stride_q_head
+        + dim_offsets[None, :],
+        mask=m_mask[:, None],
+        other=0.0,
+    )
+
+    max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
+    normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+    softmax_scale_log2: tl.constexpr = (HEAD_DIM**-0.5) * 1.4426950408889634
+    req64 = req.to(tl.int64)
+
+    for start_n in range(0, kv_end, BLOCK_N):
+        kv_pos = start_n + n_offsets
+        in_kv = kv_pos < kv_end
+        if SINGLE_PAGE_TILE:
+            logical_page = start_n // PAGE_SIZE
+            page_in_table = logical_page < PAGE_TABLE_WIDTH
+            physical_page = tl.load(
+                block_table_ptr
+                + req64 * stride_table_req
+                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                mask=page_in_table,
+                other=-1,
+            )
+            page_ok = (
+                page_in_table
+                & (physical_page >= 0)
+                & (physical_page < num_cache_blocks)
+            )
+            valid_n = in_kv & page_ok
+            safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+            page_offset = (start_n % PAGE_SIZE) + n_offsets
+            k_row_base = (
+                safe_page * stride_k_block
+                + page_offset * stride_k_token
+                + kv_head * stride_k_head
+            )
+            v_row_base = (
+                safe_page * stride_v_block
+                + page_offset * stride_v_token
+                + kv_head * stride_v_head
+            )
+            scale_rows = safe_page * PAGE_SIZE + page_offset
+        else:
+            logical_page = kv_pos // PAGE_SIZE
+            page_offset = kv_pos % PAGE_SIZE
+            page_in_table = in_kv & (logical_page < PAGE_TABLE_WIDTH)
+            physical_page = tl.load(
+                block_table_ptr
+                + req64 * stride_table_req
+                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                mask=page_in_table,
+                other=-1,
+            )
+            valid_n = (
+                page_in_table
+                & (physical_page >= 0)
+                & (physical_page < num_cache_blocks)
+            )
+            safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+            k_row_base = (
+                safe_page * stride_k_block
+                + page_offset * stride_k_token
+                + kv_head * stride_k_head
+            )
+            v_row_base = (
+                safe_page * stride_v_block
+                + page_offset * stride_v_token
+                + kv_head * stride_v_head
+            )
+            scale_rows = safe_page * PAGE_SIZE + page_offset
+
+        if KV_FMT == "none":
+            keys = tl.trans(
+                tl.load(
+                    k_cache_ptr + k_row_base[:, None] + dim_offsets[None, :],
+                    mask=valid_n[:, None],
+                    other=0.0,
+                )
+            )
+            values = tl.load(
+                v_cache_ptr + v_row_base[:, None] + dim_offsets[None, :],
+                mask=valid_n[:, None],
+                other=0.0,
+            )
+        elif KV_FMT == "nvfp4":
+            slot_rows = scale_rows[:, None]
+            keys = tl.trans(
+                kv_tile_fp4(
+                    k_cache_ptr + k_row_base[:, None],
+                    k_scale_ptr
+                    + slot_rows * stride_k_scale
+                    + kv_head * (HEAD_DIM // 16),
+                    valid_n,
+                    HEAD_DIM,
+                )
+            )
+            values = kv_tile_fp4(
+                v_cache_ptr + v_row_base[:, None],
+                v_scale_ptr + slot_rows * stride_v_scale + kv_head * (HEAD_DIM // 16),
+                valid_n,
+                HEAD_DIM,
+            )
+        else:
+            keys = tl.trans(
+                kv_tile(
+                    k_cache_ptr + k_row_base[:, None] + dim_offsets[None, :],
+                    valid_n[:, None],
+                    KV_FMT,
+                )
+            )
+            values = kv_tile(
+                v_cache_ptr + v_row_base[:, None] + dim_offsets[None, :],
+                valid_n[:, None],
+                KV_FMT,
+            )
+
+        key_scales = kv_row_scale(
+            k_scale_ptr + scale_rows * stride_k_scale + kv_head, valid_n, KV_FMT
+        )
+        value_scales = kv_row_scale(
+            v_scale_ptr + scale_rows * stride_v_scale + kv_head, valid_n, KV_FMT
+        )
+        scores = tl.dot(query, keys)
+        scores *= softmax_scale_log2
+        causal = valid_n[None, :] & (kv_pos[None, :] <= q_pos[:, None])
+        scores = tl.where(causal, scores * key_scales[None, :], -1.0e20)
+        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.where(causal, tl.math.exp2(scores - next_max[:, None]), 0.0)
+        accumulator = tl.dot(
+            (probabilities * value_scales[None, :]).to(values.dtype),
+            values,
+            acc=accumulator * alpha[:, None],
+        )
+        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
+        max_value = next_max
+
+    has_values = normalizer > 0
+    normalized_output = tl.where(
+        has_values[:, None],
+        accumulator / tl.maximum(normalizer[:, None], 1.0e-20),
+        0.0,
+    )
+    out_vals = normalized_output.to(output_ptr.dtype.element_ty)
+    if HAS_GATE:
+        g = tl.load(
+            gate_ptr
+            + q_rows[:, None] * stride_gate_row
+            + q_head * stride_gate_head
+            + dim_offsets[None, :],
+            mask=m_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        out_vals = (out_vals.to(tl.float32) * tl.sigmoid(g)).to(
+            output_ptr.dtype.element_ty
+        )
+    tl.store(
+        output_ptr
+        + q_rows[:, None] * stride_output_row
+        + q_head * stride_output_head
+        + dim_offsets[None, :],
+        out_vals,
+        mask=m_mask[:, None],
+    )
+
+
+def qsa_dense_paged_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    max_extend_len: int,
+    out: torch.Tensor | None = None,
+    kv_format: KVFormat = NONE,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+    output_gate: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Q-tiled dense causal paged GQA over QSA pools for short-context prefill bypass (KL=0.0)."""
+    if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
+        raise ValueError("QSA dense attention received invalid Q/K/V shapes")
+    if block_table.ndim != 2 or cu_seqlens.ndim != 1 or seq_lens.ndim != 1:
+        raise ValueError("QSA dense attention metadata has invalid shapes")
+    if (
+        positions.dtype != torch.int32
+        or positions.shape != (q.shape[0],)
+        or positions.stride(0) != 1
+    ):
+        raise ValueError("QSA dense attention positions must be contiguous int32 [T]")
+    num_reqs = seq_lens.shape[0]
+    if cu_seqlens.shape[0] != num_reqs + 1 or block_table.shape[0] != num_reqs:
+        raise ValueError("QSA dense attention request counts disagree")
+    if (
+        k_cache.shape[3] != kv_format.elem_dim(q.shape[2])
+        or q.shape[1] % k_cache.shape[2]
+    ):
+        raise ValueError("QSA dense attention requires valid grouped-query heads")
+    head_dim = q.shape[2]
+    assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
+    if not kv_format.quantized:
+        assert q.dtype == k_cache.dtype == v_cache.dtype
+    k_scale_arg, v_scale_arg, stride_k_scale, stride_v_scale = kv_scale_args(
+        kv_format,
+        k_cache,
+        v_cache,
+        k_scale,
+        v_scale,
+        q,
+        shape=(k_cache.shape[0] * k_cache.shape[1], k_cache.shape[2]),
+    )
+    assert block_table.dtype == cu_seqlens.dtype == seq_lens.dtype == torch.int32
+    assert q.stride(2) == k_cache.stride(3) == v_cache.stride(3) == 1
+    assert block_table.stride(1) == cu_seqlens.stride(0) == seq_lens.stride(0) == 1
+    if out is None:
+        out = torch.empty_like(q)
+    assert out.shape == q.shape and out.dtype == q.dtype and out.stride(2) == 1
+    has_gate = output_gate is not None
+    if has_gate:
+        assert (
+            output_gate.shape == q.shape
+            and output_gate.dtype == q.dtype
+            and output_gate.stride(2) == 1
+        )
+        gate_arg = output_gate
+        stride_gate_row, stride_gate_head = output_gate.stride(0), output_gate.stride(1)
+    else:
+        gate_arg = out
+        stride_gate_row, stride_gate_head = 0, 0
+    if not q.shape[0] or not num_reqs or max_extend_len <= 0:
+        return out
+
+    group_size = q.shape[1] // k_cache.shape[2]
+    if kv_format.name == "nvfp4":
+        block_m, block_n, num_warps = 32, 16, 4
+    elif kv_format.quantized:
+        block_m, block_n, num_warps = 32, (32 if head_dim <= 256 else 16), 4
+    else:
+        if max_extend_len > 1024 and head_dim <= 256:
+            block_m, block_n, num_warps = 64, 32, 8
+        else:
+            block_m, block_n, num_warps = 32, 32, 4
+
+    page_size = k_cache.shape[1]
+    grid = (num_reqs, q.shape[1], triton.cdiv(max_extend_len, block_m))
+    _qsa_dense_paged_gqa_kernel[grid](
+        q,
+        k_cache,
+        v_cache,
+        k_scale_arg,
+        v_scale_arg,
+        block_table,
+        cu_seqlens,
+        seq_lens,
+        positions,
+        out,
+        gate_arg,
+        q.stride(0),
+        q.stride(1),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        k_cache.stride(2),
+        v_cache.stride(0),
+        v_cache.stride(1),
+        v_cache.stride(2),
+        stride_k_scale,
+        stride_v_scale,
+        block_table.stride(0),
+        out.stride(0),
+        out.stride(1),
+        stride_gate_row,
+        stride_gate_head,
+        k_cache.shape[0],
+        PAGE_SIZE=page_size,
+        PAGE_TABLE_WIDTH=block_table.shape[1],
+        GROUP_SIZE=group_size,
+        HEAD_DIM=head_dim,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        KV_FMT=kv_format.name,
+        SINGLE_PAGE_TILE=(page_size % block_n == 0),
+        HAS_GATE=has_gate,
+        num_warps=num_warps,
+        num_stages=1,
+    )
+    return out
+
+
+__all__ = ["qsa_dense_paged_attention", "qsa_sparse_paged_attention"]
