@@ -45,6 +45,7 @@ from freetoken.models.nvfp4_banks import (
     Nvfp4ExpertSourceSpec,
 )
 from freetoken.models.qwen3_vl.weight import rename_vl_prefix
+from freetoken.models.qwen4_exp.hc import inject_apart
 from freetoken.models.register import get_model_spec
 from freetoken.moe.host_banks import HostBank, build_shared_bank, read_range_into
 from freetoken.utils import (
@@ -211,7 +212,9 @@ class _DenseReader:
             keep = {"in_proj_qkvz", "in_proj_ba"} if split else {"in_proj"}
             candidates = [c for c in candidates if c[0] in keep]
         fused, idx = candidates[0]
-        if fused in _PAD_TO and not parent.endswith(_HC_WITH_INJECT):
+        if fused in _PAD_TO and (
+            not parent.endswith(_HC_WITH_INJECT) or inject_apart(self.quant, parent)
+        ):
             return module, 0, 1
         return f"{parent}.{fused}", idx, len(self.groups[fused])
 
@@ -343,9 +346,9 @@ class _DenseReader:
         target: str, parts: list[dict[str, torch.Tensor]], scheme: QuantScheme | None
     ) -> list[tuple[str, torch.Tensor]]:
         pad_to = _PAD_TO.get(target.rpartition(".")[2], 0)
-        if pad_to and scheme is not None:
+        if pad_to and scheme is not None and scheme.kind is not QuantKind.INT8_GROUP:
             raise ValueError(
-                f"{target}: qwen4_exp pads this fusion to {pad_to} rows and reads it bf16 only, the checkpoint's quant config declares {scheme}"
+                f"{target}: qwen4_exp pads this fusion to {pad_to} rows and reads it bf16 or int8-group only, the checkpoint's quant config declares {scheme}"
             )
         out = []
         for role in parts[0]:
