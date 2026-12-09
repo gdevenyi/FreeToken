@@ -128,6 +128,10 @@ class ParallelLMHead(VocabParallelEmbedding):
             _register_split(self, 0, num_embeddings, self._group)
         # set by keep_rows: a head over a subset of the rows, and the token id of each of its rows
         self.kept_rows: tuple[ParallelLMHead, torch.Tensor] | None = None
+        # set by SpecRunner on TP>1 when FREETOKEN_DFLASH_SPARSE_VERIFY=1: verify forwards return this rank's
+        # local vocab shard [N, num_embeddings_tp] so verify_step can run a ~10 KiB top-k all-gather instead of
+        # gathering 20-24 MiB of BF16 logits inside every verify CUDA graph replay.
+        self._defer_verify_gather: bool = False
 
     def finalize(self) -> None:
         if self.quant_method is not None:
@@ -235,6 +239,12 @@ class ParallelLMHead(VocabParallelEmbedding):
             indices = batch.attn_metadata.get_last_indices(bs)
             x = x[indices].contiguous()
             del indices
+        elif (
+            getattr(self, "_defer_verify_gather", False)
+            and self.tp_size > 1
+            and getattr(batch, "phase", None) == "verify"
+        ):
+            return self._local_logits(x)
         return self.logits(x)
 
     def _local_logits(self, x: torch.Tensor) -> torch.Tensor:
@@ -245,13 +255,13 @@ class ParallelLMHead(VocabParallelEmbedding):
             )
         return self.quant_method.apply(self, x)
 
-    def logits(self, x: torch.Tensor) -> torch.Tensor:
-        """``num_embeddings`` logits for each row of ``x``; reads no batch state."""
-        logits = self._local_logits(x)
+    def gather_local_logits(self, local_logits: torch.Tensor) -> torch.Tensor:
+        """All-gather per-rank vocab-shard logits ``[N, num_embeddings_tp]`` into ``[N, num_embeddings]``."""
         if self.tp_size == 1:
-            return logits
-        input_shape = logits.shape
-        output_tensor = self._group.all_gather(logits)
+            return local_logits[:, : self.num_embeddings]
+        local_logits = local_logits.contiguous()
+        input_shape = local_logits.shape
+        output_tensor = self._group.all_gather(local_logits)
 
         # keyed on rows, not batch size: a verify batch has several rows per request
         if input_shape[0] == 1:
@@ -263,3 +273,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             input_shape[:1] + (self.tp_size * input_shape[1],)
         )
         return output_tensor[:, : self.num_embeddings]
+
+    def logits(self, x: torch.Tensor) -> torch.Tensor:
+        """``num_embeddings`` logits for each row of ``x``; reads no batch state."""
+        return self.gather_local_logits(self._local_logits(x))

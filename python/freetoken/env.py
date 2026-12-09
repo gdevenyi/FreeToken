@@ -141,6 +141,10 @@ class EnvClassSingleton:
     THINKING_TEMPERATURE = EnvStr("")
     THINKING_MAX_CODEBLOCKS = EnvInt(0)
 
+    # speculative decoding optimizations (opt/spec-decode)
+    # TP>1 sparse top-k all-gather for verify logits (falls back to full gather when grammar/logprobs/penalties/top_k>64 need it)
+    DFLASH_SPARSE_VERIFY = EnvBool(True)
+
     def __new__(cls):
         # single instance
         if cls._instance is None:

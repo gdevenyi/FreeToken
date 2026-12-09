@@ -11,6 +11,13 @@ from freetoken.engine.spec_protocol import SpecForwardOutput
 
 from .proposer import DraftContext, Proposer, SpecProposal
 from .rejection import reject, reject_with_draft_probs
+from .sparse_verify import (
+    gather_sparse_verify_support,
+    sparse_reject,
+    sparse_reject_with_draft_probs,
+    sparse_verify_eligibility,
+    sparse_verify_enabled,
+)
 
 if TYPE_CHECKING:
     from freetoken.core import Batch, Req
@@ -60,6 +67,15 @@ class SpecRunner:
             | None
         ) = None
         self._propose_buf_idx = 0
+        self._sparse_verify_head = None
+        self._sparse_verify_count = 0
+        if self._comm is not None and sparse_verify_enabled():
+            from freetoken.layers.embedding import ParallelLMHead
+
+            lm_head = getattr(getattr(engine, "model", None), "lm_head", None)
+            if isinstance(lm_head, ParallelLMHead) and lm_head.tp_size > 1:
+                lm_head._defer_verify_gather = True
+                self._sparse_verify_head = lm_head
 
     def _ensure_propose_bufs(self, bs: int):
         bufs = getattr(self, "_propose_bufs", None)
@@ -203,17 +219,52 @@ class SpecRunner:
         batch.features = self.feature_sink(batch)
         logits = engine.forward_logits(batch)[: bs * width]
         proposal, self._proposal = self._proposal, None
-        if proposal is not None and proposal.draft_support_probs is not None:
-            out, emitted = reject_with_draft_probs(
-                logits,
-                drafts,
-                proposal.draft_support_ids,
-                proposal.draft_support_probs,
-                sample_args,
-                engine.sampler,
-            )
-        else:
-            out, emitted = reject(logits, drafts, sample_args, engine.sampler)
+        head = getattr(self, "_sparse_verify_head", None) or getattr(
+            getattr(engine, "model", None), "lm_head", None
+        )
+        is_local_shard = (
+            head is not None
+            and getattr(head, "tp_size", 1) > 1
+            and logits.shape[-1] == head.num_embeddings_tp
+            and head.num_embeddings_tp < head.num_embeddings
+        )
+        used_sparse = False
+        if is_local_shard:
+            eligible, max_top_k = sparse_verify_eligibility(batch, sample_args, head)
+            if eligible:
+                sup_vals, sup_ids = gather_sparse_verify_support(
+                    logits, head, max_top_k, self._comm
+                )
+                if proposal is not None and proposal.draft_support_probs is not None:
+                    out, emitted = sparse_reject_with_draft_probs(
+                        sup_vals,
+                        sup_ids,
+                        drafts,
+                        proposal.draft_support_ids,
+                        proposal.draft_support_probs,
+                        sample_args,
+                        engine.sampler,
+                    )
+                else:
+                    out, emitted = sparse_reject(
+                        sup_vals, sup_ids, drafts, sample_args, engine.sampler
+                    )
+                used_sparse = True
+                self._sparse_verify_count = getattr(self, "_sparse_verify_count", 0) + 1
+            else:
+                logits = head.gather_local_logits(logits)
+        if not used_sparse:
+            if proposal is not None and proposal.draft_support_probs is not None:
+                out, emitted = reject_with_draft_probs(
+                    logits,
+                    drafts,
+                    proposal.draft_support_ids,
+                    proposal.draft_support_probs,
+                    sample_args,
+                    engine.sampler,
+                )
+            else:
+                out, emitted = reject(logits, drafts, sample_args, engine.sampler)
         packed = torch.cat([out, emitted.unsqueeze(1)], dim=1)
         if self._comm is not None:
             packed_i32 = (
@@ -227,8 +278,10 @@ class SpecRunner:
         # through a pageable temporary and block the host
         host = self._host.view(-1)[: bs * (width + 1)].view(bs, width + 1)
         host.copy_(packed, non_blocking=True)
-        logprobs = engine.sampler.compute_verify_logprobs(
-            logits, out, sample_args, width
+        logprobs = (
+            None
+            if used_sparse
+            else engine.sampler.compute_verify_logprobs(logits, out, sample_args, width)
         )
         copy_done = torch.cuda.Event()
         copy_done.record(engine.stream)
