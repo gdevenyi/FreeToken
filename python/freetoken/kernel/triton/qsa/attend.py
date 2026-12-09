@@ -943,15 +943,16 @@ def qsa_dense_paged_attention(
         return out
 
     group_size = q.shape[1] // k_cache.shape[2]
+    num_warps = 8 if head_dim >= 256 else 4
     if kv_format.name == "nvfp4":
-        block_m, block_n, num_warps = 32, 16, 4
+        block_m, block_n = 32, 16
     elif kv_format.quantized:
-        block_m, block_n, num_warps = 32, (32 if head_dim <= 256 else 16), 4
+        block_m, block_n = 32, (32 if head_dim <= 256 else 16)
     else:
-        if max_extend_len > 1024 and head_dim <= 256:
+        if max_extend_len > 1024 and head_dim < 256:
             block_m, block_n, num_warps = 64, 32, 8
         else:
-            block_m, block_n, num_warps = 32, 32, 4
+            block_m, block_n = 32, 32
 
     page_size = k_cache.shape[1]
     grid = (num_reqs, q.shape[1], triton.cdiv(max_extend_len, block_m))

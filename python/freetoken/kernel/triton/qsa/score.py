@@ -642,7 +642,7 @@ def _qsa_plan_shared_prefix_kernel(
     MAX_REQS_PER_GROUP: tl.constexpr = GROUP_ROWS // ROWS_PER_REQ
 
     num_groups = 0
-    for leader in range(0, num_requests):
+    for leader in range(num_requests):
         already = tl.load(req_assigned_ptr + leader)
         sl_l = tl.load(seq_lens_ptr + leader)
         pos_l = tl.load(

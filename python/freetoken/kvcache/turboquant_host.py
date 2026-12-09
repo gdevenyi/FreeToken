@@ -63,7 +63,7 @@ def _generator(seed: int, dim: int, purpose: int) -> torch.Generator:
     return torch.Generator(device="cpu").manual_seed(mixed)
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def haar_rotation(seed: int, dim: int, purpose: int = ROTATION) -> torch.Tensor:
     """Return a deterministic Haar-distributed orthogonal ``[dim, dim]`` float64 matrix."""
     gaussian = torch.randn(
@@ -73,7 +73,7 @@ def haar_rotation(seed: int, dim: int, purpose: int = ROTATION) -> torch.Tensor:
     return q * torch.sign(torch.diagonal(r)).unsqueeze(0)
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def lloyd_max_codebook(dim: int, bits: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``(centroids, thresholds)`` of the optimal symmetric ``bits``-bit scalar quantizer
     for a rotated coordinate in ``sqrt(dim)``-scaled units."""
@@ -110,7 +110,7 @@ def lloyd_max_codebook(dim: int, bits: int) -> tuple[torch.Tensor, torch.Tensor]
     return centroids, 0.5 * (centroids[1:] + centroids[:-1])
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def codebook_distortion(dim: int, bits: int) -> float:
     """Expected ``||x - x_hat||^2 / ||x||^2`` of the Lloyd-Max codebook (Theorem 1)."""
     centroids, thresholds = lloyd_max_codebook(dim, bits)
@@ -185,8 +185,9 @@ class TurboQuantLayout:
         """Byte offsets of every region inside one compressed plane, plus total ``end``."""
         offsets: dict[str, int] = {}
         cursor = 0
+        group_names = "AB" if self.fractional else "A"
         for g_name, g_dim, (w0, w1) in zip(
-            "AB", self.group_dims, self.bit_planes, strict=True
+            group_names, self.group_dims, self.bit_planes, strict=True
         ):
             offsets[f"{g_name}0"] = cursor
             cursor += _align_up(self.rows * g_dim * w0 // 8, _ALIGNMENT)
@@ -1159,7 +1160,8 @@ def _thp_defrag_allows_madvise(
     ):
         return True
     try:
-        text = open(sysfs_path, encoding="utf-8").read()
+        with open(sysfs_path, encoding="utf-8") as fh:
+            text = fh.read()
     except OSError:
         return False
     return "[defer]" in text or "[never]" in text

@@ -105,8 +105,7 @@ def qsa_union_group_map(
         if hi <= lo:
             continue
         nb = (max(kv_lens[req_id], 0) + compress_ratio - 1) // compress_ratio
-        if nb > max_nb:
-            max_nb = nb
+        max_nb = max(max_nb, nb)
         for r in range(lo, hi, group_rows):
             row0s.append(r)
             nrows.append(min(group_rows, hi - r))
@@ -650,17 +649,13 @@ def qsa_union_paged_attention(
         ),
     )
 
-    # Tile shapes verified safe for sm_89 99 KiB opt-in SMEM and 255 regs/thread.
+    # Tile shapes verified via sm_89 ptxas (fits 99 KiB opt-in SMEM, eliminates D=128/256 spills).
     split_d = (head_dim >= 256) and (kv_format.name != "nvfp4")
+    num_warps = 8 if bm >= 64 else 4
     if kv_format.name == "nvfp4":
         block_blks = max(1, 16 // compress_ratio)
-        num_warps = 8 if bm >= 64 else 4
-    elif split_d:
-        block_blks = max(1, 32 // compress_ratio)
-        num_warps = 8 if bm >= 64 else 4
     else:
         block_blks = max(1, 32 // compress_ratio)
-        num_warps = 4
 
     groups_per_chunk = max(1, min(n_groups, _QSA_UNION_MAX_BM_BYTES // (nb_words * 4)))
     for g0 in range(0, n_groups, groups_per_chunk):
