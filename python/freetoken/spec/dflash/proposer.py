@@ -19,7 +19,9 @@ from freetoken.engine.sample import (
 from freetoken.kernel.triton.dflash import ring_attention_workspace
 from freetoken.models.dflash.config import tp_heads
 from freetoken.models.gguf.reader import is_gguf_path
+from freetoken.spec.adaptive import dflash_early_commit_enabled
 from freetoken.spec.dflash.window import DFlashWindow
+from freetoken.spec.gumbel import gumbel_argmax_support, gumbel_verify_enabled
 from freetoken.spec.proposer import (
     DraftContext,
     Proposer,
@@ -135,6 +137,11 @@ def _draft_entry(config) -> tuple[str, str]:
 
 
 class DFlashProposer(Proposer):
+    # Supports --speculative-max-batch-size / FREETOKEN_SPEC_MAX_BATCH: 1-row no-draft verify
+    # steps still inject their tapped context row into dflash_ring and window so context stays
+    # continuous when batch size drops back below the cap.
+    one_row_verify = True
+
     @classmethod
     def num_steps(cls, config) -> tuple[int, int]:
         # one forward drafts [bonus, mask x k], and the draft is trained on blocks of block_size
@@ -280,10 +287,23 @@ class DFlashProposer(Proposer):
         self._seen: dict[
             int, int
         ] = {}  # table row -> uid of the request whose chunks its ring holds
+        self._ring_written_hi: dict[int, int] = {}
         self._prefill_sink: DFlashPrefillSink | None = None
         self.dflash_ring = self.window = self.aux_buf = None
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._inject_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._inject_graphs_narrow: dict[int, torch.cuda.CUDAGraph] = {}
+        self._inject_in_narrow: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
+        self._inject_graph_pool = None
+        self._early_commit_enabled = dflash_early_commit_enabled()
+        self._early_commit_stream: torch.cuda.Stream | None = None
+        self._taps_ready_event: torch.cuda.Event | None = None
+        self._early_commit_done: torch.cuda.Event | None = None
+        self._early_commit_inflight: bool = False
+        self._early_committed_batch: Batch | None = None
+        self._gumbel_seeds_ref: dict[int, int] | None = None
         self._graph_grammar_bufs: tuple[torch.Tensor, torch.Tensor] | None = None
         state = self.draft.state_dict()
         size_bytes = sum(t.nbytes for t in state.values())
@@ -366,17 +386,45 @@ class DFlashProposer(Proposer):
             dtype=self.dtype,
             device=ctx.device,
         )
+        if ctx.device.type == "cuda" and self._early_commit_enabled:
+            self._early_commit_stream = torch.cuda.Stream(device=ctx.device)
+            self._taps_ready_event = torch.cuda.Event()
+            self._early_commit_done = torch.cuda.Event()
+            self._early_commit_inflight = False
+            self._early_committed_batch = None
+
+    def wait_early_commit(self, stream: torch.cuda.Stream | None = None) -> None:
+        """Order ``stream`` (or host if ``stream is None``) after any in-flight early context commit."""
+        if not getattr(self, "_early_commit_inflight", False):
+            return
+        done = getattr(self, "_early_commit_done", None)
+        if done is not None:
+            if stream is not None:
+                stream.wait_event(done)
+            else:
+                done.synchronize()
+        self._early_commit_inflight = False
 
     def detach(self, *, keep_kv: bool) -> None:
         # the ring is keyed by table row and position, not by KV slot, and a rebuild finds no request running
-        self._graphs, self._inject_graphs = {}, {}
+        self.wait_early_commit(None)
+        self._graphs, self._inject_graphs, self._inject_graphs_narrow = {}, {}, {}
+        self._inject_in_narrow = None
+        self._inject_graph_pool = None
+        self._early_commit_stream = None
+        self._taps_ready_event = None
+        self._early_commit_done = None
+        self._early_commit_inflight = False
+        self._early_committed_batch = None
         self._graph_grammar_bufs = None
         self.dflash_ring = self.window = self.aux_buf = None
         self._seen.clear()
+        self._ring_written_hi.clear()
         super().detach(keep_kv=keep_kv)
 
     def release(self, req: Req) -> None:
         self._seen.pop(req.table_idx, None)
+        self._ring_written_hi.pop(req.table_idx, None)
 
     # ------------------------------------------------------------------ draft step
 
@@ -441,6 +489,67 @@ class DFlashProposer(Proposer):
                 matcher.rollback(accepted)
         return masked
 
+    def _sample_path_gumbel(
+        self,
+        candidate_ids: torch.Tensor,
+        unary_logits: torch.Tensor,
+        pred: torch.Tensor,
+        pending: torch.Tensor,
+        temperature: torch.Tensor,
+        greedy: torch.Tensor,
+        uniforms: torch.Tensor,
+        gumbel_seeds: torch.Tensor,
+        gumbel_mask: torch.Tensor,
+        starts: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Walk the DFlash2 candidate lattice with coupled Philox4x32 Gumbel-Max on unseeded non-greedy rows."""
+        bs, slots, top_k = candidate_ids.shape
+        dev = candidate_ids.device
+        sel = self.draft.candidate_selector
+        state = sel.hidden_projection.forward(pred).float()
+        pre = sel.predecessor_codebook
+        suc = sel.successor_codebook
+        tokens = torch.empty((bs, slots), dtype=torch.int64, device=dev)
+        q_out = torch.empty((bs, slots, top_k), dtype=torch.float32, device=dev)
+        prev = pending.to(torch.int64)
+        temp_col = temperature.float().clamp_min(1e-6).unsqueeze(1)
+        g_mask = greedy.bool()
+        use_gumbel = gumbel_mask.bool() & (~g_mask)
+        cols = torch.arange(top_k, device=dev).unsqueeze(0)
+
+        for slot in range(slots):
+            cids = candidate_ids[:, slot]  # [bs, K]
+            w = pre[prev].float() * state[:, slot]  # [bs, R]
+            keys = suc[cids].float()  # [bs, K, R]
+            scores = unary_logits[:, slot].float() + (keys * w.unsqueeze(1)).sum(dim=-1)
+            probs = torch.softmax(scores / temp_col, dim=-1)
+
+            # Greedy choice (lowest candidate index on tie, matching _selector_kernel).
+            best_idx = scores.argmax(dim=-1, keepdim=True)
+            greedy_tok = cids.gather(1, best_idx).squeeze(1)
+            greedy_q = torch.zeros_like(probs).scatter_(1, best_idx, 1.0)
+
+            # Seeded / standard inverse-CDF fallback choice.
+            cdf = probs.cumsum(dim=-1)
+            cdf[:, -1] = 1.0
+            u_slot = uniforms[:, slot].unsqueeze(1)
+            idx_cdf = (u_slot >= cdf).sum(dim=-1).clamp(max=top_k - 1)
+            valid = (cols <= idx_cdf.unsqueeze(1)) & (probs > 0)
+            safe_idx = torch.where(valid, cols, torch.zeros_like(cols)).amax(dim=-1)
+            cdf_tok = cids.gather(1, safe_idx.unsqueeze(1)).squeeze(1)
+
+            # Coupled Philox4x32 Gumbel-Max choice on unseeded non-greedy rows.
+            gumbel_tok = gumbel_argmax_support(probs, cids, gumbel_seeds, starts + slot)
+
+            chosen = torch.where(
+                g_mask, greedy_tok, torch.where(use_gumbel, gumbel_tok, cdf_tok)
+            )
+            q_slot = torch.where(g_mask.unsqueeze(1), greedy_q, probs)
+            tokens[:, slot] = chosen
+            q_out[:, slot] = q_slot
+            prev = chosen
+        return tokens, q_out
+
     def _select_and_sync(
         self,
         candidate_ids: torch.Tensor,
@@ -452,6 +561,9 @@ class DFlashProposer(Proposer):
         uniforms: torch.Tensor | None = None,
         *,
         reqs: list[Req] | None = None,
+        gumbel_seeds: torch.Tensor | None = None,
+        gumbel_mask: torch.Tensor | None = None,
+        starts: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if reqs is not None and (self._tp_info is None or self._tp_info.is_primary()):
             unary_logits = self._mask_candidates_with_grammar(
@@ -459,9 +571,34 @@ class DFlashProposer(Proposer):
             )
         if uniforms is None:
             uniforms = torch.rand(pred.shape[:2], device=pred.device)
-        tokens, q = self.draft.candidate_selector.sample_path(
-            candidate_ids, unary_logits, pred, pending, temperature, greedy, uniforms
-        )
+        if (
+            gumbel_seeds is not None
+            and gumbel_mask is not None
+            and starts is not None
+            and (self._tp_info is None or self._tp_info.is_primary())
+        ):
+            tokens, q = self._sample_path_gumbel(
+                candidate_ids,
+                unary_logits,
+                pred,
+                pending,
+                temperature,
+                greedy,
+                uniforms,
+                gumbel_seeds,
+                gumbel_mask,
+                starts,
+            )
+        else:
+            tokens, q = self.draft.candidate_selector.sample_path(
+                candidate_ids,
+                unary_logits,
+                pred,
+                pending,
+                temperature,
+                greedy,
+                uniforms,
+            )
         if self._comm is not None:
             # every rank verifies the same drafts but walked its own path: rank 0's go to all, here so that every graph replay sends them
             tokens_i32 = (
@@ -482,6 +619,8 @@ class DFlashProposer(Proposer):
         uniforms: torch.Tensor | None = None,
         *,
         reqs: list[Req] | None = None,
+        gumbel_seeds: torch.Tensor | None = None,
+        gumbel_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         hidden = self.draft.forward_block(pending, starts, rows, self.dflash_ring)
         # row 0 of each block is the pending token; rows 1..k predict the drafts
@@ -496,6 +635,9 @@ class DFlashProposer(Proposer):
             greedy,
             uniforms,
             reqs=reqs,
+            gumbel_seeds=gumbel_seeds,
+            gumbel_mask=gumbel_mask,
+            starts=starts,
         )
         return tokens, candidate_ids, q, pred, unary_logits
 
@@ -509,9 +651,19 @@ class DFlashProposer(Proposer):
         uniforms: torch.Tensor | None = None,
         *,
         reqs: list[Req] | None = None,
+        gumbel_seeds: torch.Tensor | None = None,
+        gumbel_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         tokens, candidate_ids, q, _, _ = self._draft_with_candidates(
-            pending, starts, rows, temperature, greedy, uniforms, reqs=reqs
+            pending,
+            starts,
+            rows,
+            temperature,
+            greedy,
+            uniforms,
+            reqs=reqs,
+            gumbel_seeds=gumbel_seeds,
+            gumbel_mask=gumbel_mask,
         )
         return tokens, candidate_ids, q
 
@@ -528,8 +680,10 @@ class DFlashProposer(Proposer):
         if self.window is not None:
             self.window.write(ctx, positions, slots)
 
-    def capture_graphs(self, bs_list: list[int], pool) -> None:
-        """One graph per batch size for the draft step (block forward + selector) and one for the verify's context inject."""
+    def capture_graphs(
+        self, bs_list: list[int], pool, rows_per_req: int | None = None
+    ) -> None:
+        """Capture per-batch-size draft and context-inject graphs (plus narrow 1-row inject graphs when ``rows_per_req == 1``)."""
         if not bs_list:
             return
         ctx, dev, k, top_k = (
@@ -538,6 +692,43 @@ class DFlashProposer(Proposer):
             self.k,
             self.draft_config.selector_top_k,
         )
+        inject_stream = self._early_commit_stream or ctx.stream
+        # Inject graphs running on an auxiliary stream use their own private mempool so
+        # concurrent replay can never alias scratch memory with ctx.stream graphs.
+        use_private_inject_pool = self._early_commit_stream is not None
+        inject_pool = self._inject_graph_pool if use_private_inject_pool else pool
+
+        if rows_per_req == 1:
+            max_bs = max(bs_list)
+            dummy = (ctx.dummy_req_narrow or ctx.dummy_req).table_idx
+            self._inject_in_narrow = (
+                torch.zeros(max_bs, dtype=torch.int32, device=dev),
+                torch.full((max_bs,), dummy, dtype=torch.int64, device=dev),
+                torch.zeros(max_bs, dtype=torch.int64, device=dev),
+            )
+
+            def inject_narrow(bs: int) -> None:
+                self._inject(
+                    self.aux_buf[:bs], *(t[:bs] for t in self._inject_in_narrow)
+                )
+
+            for bs in sorted(bs_list, reverse=True):
+                with torch.cuda.stream(inject_stream):
+                    inject_narrow(bs)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=inject_pool, stream=inject_stream):
+                    inject_narrow(bs)
+                if inject_pool is None:
+                    inject_pool = graph.pool()
+                self._inject_graphs_narrow[bs] = graph
+            if use_private_inject_pool:
+                self._inject_graph_pool = inject_pool
+                inject_stream.synchronize()
+            logger.info_rank0(
+                f"speculative decoding: DFlash narrow 1-row inject graphs captured for bs {sorted(self._inject_graphs_narrow)}"
+            )
+            return
+
         max_bs, dummy = max(bs_list), ctx.dummy_req.table_idx
         self._in = (
             torch.zeros(max_bs, dtype=torch.int64, device=dev),  # bonus
@@ -552,8 +743,8 @@ class DFlashProposer(Proposer):
             torch.zeros(max_bs, k, top_k, dtype=torch.int64, device=dev),
             torch.zeros(max_bs, k, top_k, dtype=torch.float32, device=dev),
         )
-        # Static post-graph buffers for grammar-constrained candidate filtering so constrained
-        # and mixed batches still replay the captured DFlash transformer + LM-head graph.
+        # Static post-graph buffers for grammar-constrained / Gumbel-coupled candidate filtering so
+        # constrained, Gumbel, and mixed batches still replay the captured DFlash transformer + LM-head graph.
         self._graph_grammar_bufs = (
             torch.zeros(max_bs, k, self.hidden, dtype=self.dtype, device=dev),
             torch.zeros(max_bs, k, top_k, dtype=torch.float32, device=dev),
@@ -579,18 +770,32 @@ class DFlashProposer(Proposer):
             self._inject(self.aux_buf[:n], *(t[:n] for t in self._inject_in))
 
         for bs in sorted(bs_list, reverse=True):
-            for fn, graphs in ((draft, self._graphs), (inject, self._inject_graphs)):
-                # outside the graph: triton compiles and the scratch is allocated here
-                with torch.cuda.stream(ctx.stream):
-                    fn(bs)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, pool=pool, stream=ctx.stream):
-                    fn(bs)
-                if pool is None:
-                    pool = graph.pool()
-                graphs[bs] = graph
+            # Capture draft graph on ctx.stream.
+            with torch.cuda.stream(ctx.stream):
+                draft(bs)
+            d_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(d_graph, pool=pool, stream=ctx.stream):
+                draft(bs)
+            if pool is None:
+                pool = d_graph.pool()
+            self._graphs[bs] = d_graph
+
+            # Capture inject graph on inject_stream (private pool when early-commit aux stream is active).
+            with torch.cuda.stream(inject_stream):
+                inject(bs)
+            i_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(i_graph, pool=inject_pool, stream=inject_stream):
+                inject(bs)
+            if inject_pool is None:
+                inject_pool = i_graph.pool()
+            self._inject_graphs[bs] = i_graph
+
+        if use_private_inject_pool:
+            self._inject_graph_pool = inject_pool
+            inject_stream.synchronize()
         logger.info_rank0(
             f"speculative decoding: DFlash draft graphs captured for bs {sorted(self._graphs)}"
+            + (" (early-commit aux stream)" if use_private_inject_pool else "")
         )
 
     def _draft_uniforms(
@@ -666,12 +871,81 @@ class DFlashProposer(Proposer):
                 if hi > lo:
                     draft_head.note_tokens(ids[lo:hi].tolist())
 
+    def _maybe_recover_ring(self, reqs: list[Req]) -> None:
+        """Rebuild any missing context-ring tail positions from ``self.window`` before drafting."""
+        window = getattr(self, "window", None)
+        ring = getattr(self, "dflash_ring", None)
+        if window is None or ring is None:
+            return
+        written = getattr(self, "_ring_written_hi", None)
+        if written is None:
+            return
+        W = int(self.draft_config.window)
+        restore: list[tuple[int, int, int, int]] = []
+        for req in reqs:
+            row = req.table_idx
+            have_hi = written.get(row)
+            need_hi = int(req.cached_len)
+            if have_hi is not None and have_hi < need_hi:
+                lo = max(have_hi, max(0, need_hi - W + 1))
+                if lo < need_hi:
+                    restore.append((gdn_slot(req), lo, need_hi, row))
+                written[row] = need_hi
+        if not restore:
+            return
+        self.draft.store_context(
+            torch.cat(
+                [window.read(slot, lo, hi - lo) for slot, lo, hi, _ in restore], dim=0
+            ),
+            make_device_tensor(
+                [p for _, lo, hi, _ in restore for p in range(lo, hi)],
+                torch.int32,
+                self.device,
+            ),
+            make_device_tensor(
+                [row for _, lo, hi, row in restore for _ in range(lo, hi)],
+                torch.int64,
+                self.device,
+            ),
+            ring,
+        )
+
+    def _gumbel_inputs(
+        self, reqs: list[Req], greedy: list[bool]
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Build ``(gumbel_seeds [bs] int64, gumbel_mask [bs] bool)`` when coupled Gumbel verify is active."""
+        seeds_ref = getattr(self, "_gumbel_seeds_ref", None)
+        if seeds_ref is None or not gumbel_verify_enabled() or all(greedy):
+            return None, None
+        seeds_list: list[int] = []
+        mask_list: list[bool] = []
+        any_gumbel = False
+        for req, g in zip(reqs, greedy):
+            if not g and req.sampling_params.seed is None and req.uid in seeds_ref:
+                seeds_list.append(int(seeds_ref[req.uid]))
+                mask_list.append(True)
+                any_gumbel = True
+            else:
+                seeds_list.append(0)
+                mask_list.append(False)
+        if not any_gumbel:
+            return None, None
+        return (
+            make_device_tensor(seeds_list, torch.int64, self.device),
+            make_device_tensor(mask_list, torch.bool, self.device),
+        )
+
     def propose(
         self, reqs: list[Req], rows: torch.Tensor, pending: torch.Tensor
     ) -> SpecProposal:
+        ctx = getattr(self, "ctx", None)
+        self.wait_early_commit(ctx.stream if ctx is not None else None)
+        self._maybe_recover_ring(reqs)
         self._stage_draft_head_context(reqs, is_prefill=False)
         bs = len(reqs)
         greedy = [r.sampling_params.is_greedy for r in reqs]
+        gumbel_seeds, gumbel_mask = self._gumbel_inputs(reqs, greedy)
+        use_gumbel = gumbel_seeds is not None
         tp_info = getattr(self, "_tp_info", None)
         tp_size = getattr(tp_info, "size", 1) if tp_info is not None else 1
         if tp_size > 1:
@@ -681,16 +955,24 @@ class DFlashProposer(Proposer):
                 getattr(r.sampling_params, "structured_output", None) is not None
                 for r in reqs
             )
+            has_post_select = has_active_grammar or (
+                gumbel_verify_enabled()
+                and any(
+                    not g and r.sampling_params.seed is None
+                    for r, g in zip(reqs, greedy)
+                )
+            )
         else:
             has_active_grammar = any(
                 getattr(r, "grammar_matcher", None) is not None
                 and not getattr(r, "grammar_waiting_reasoning_end", False)
                 for r in reqs
             )
+            has_post_select = has_active_grammar or use_gumbel
         has_graph_grammar_bufs = getattr(self, "_graph_grammar_bufs", None) is not None
         padded = (
             next((b for b in sorted(self._graphs) if b >= bs), None)
-            if (not has_active_grammar or has_graph_grammar_bufs)
+            if (not has_post_select or has_graph_grammar_bufs)
             else None
         )
         total = padded or bs
@@ -720,6 +1002,8 @@ class DFlashProposer(Proposer):
                 to(flags),
                 uniforms,
                 reqs=reqs if has_active_grammar else None,
+                gumbel_seeds=gumbel_seeds,
+                gumbel_mask=gumbel_mask,
             )
         else:
             bonus, g_starts, g_rows, g_temps, g_flags, g_uniforms = self._in
@@ -735,7 +1019,7 @@ class DFlashProposer(Proposer):
             g_uniforms[:padded].copy_(uniforms)
             self._graphs[padded].replay()
             tokens, cand, q = (t[:bs] for t in self._out)
-            if has_active_grammar and self._graph_grammar_bufs is not None:
+            if has_post_select and self._graph_grammar_bufs is not None:
                 pred_buf, unary_buf = self._graph_grammar_bufs
                 tokens, cand, q = self._select_and_sync(
                     cand,
@@ -745,7 +1029,10 @@ class DFlashProposer(Proposer):
                     g_temps[:bs],
                     g_flags[:bs],
                     g_uniforms[:bs],
-                    reqs=reqs,
+                    reqs=reqs if has_active_grammar else None,
+                    gumbel_seeds=gumbel_seeds,
+                    gumbel_mask=gumbel_mask,
+                    starts=g_starts[:bs],
                 )
         return SpecProposal(tokens) if all(greedy) else SpecProposal(tokens, cand, q)
 
@@ -753,6 +1040,8 @@ class DFlashProposer(Proposer):
 
     def feature_sink(self, batch: Batch) -> DFlashPrefillSink | DFlashVerifySink:
         if batch.phase == "verify":
+            ctx = getattr(self, "ctx", None)
+            self.wait_early_commit(ctx.stream if ctx is not None else None)
             return DFlashVerifySink(self.taps, self.aux_buf, self.hidden)
         # a later block reads at most the ring's length of rows behind it
         idx, spans, off = [], [], 0
@@ -774,13 +1063,16 @@ class DFlashProposer(Proposer):
         )
         return self._prefill_sink
 
-    def post_verify(
-        self, batch: Batch, out: torch.Tensor, emitted: torch.Tensor
-    ) -> None:
-        """Every verify row's context into the ring and the window; the rows past the accepted ones are overwritten by the next block before anything reads them."""
-        padded, block = batch.padded_size, self.block
-        n = padded * block
-        rows = batch.active_table_idx.repeat_interleave(block)
+    def _run_inject(self, batch: Batch) -> None:
+        """Inject ``batch.rows_per_req`` (``self.block`` or ``1`` on narrow steps) context rows into ring + window."""
+        padded = batch.padded_size
+        width = int(getattr(batch, "rows_per_req", None) or self.block)
+        n = padded * width
+        rows = (
+            batch.active_table_idx
+            if width == 1
+            else batch.active_table_idx.repeat_interleave(width)
+        )
         slots = None
         if self.window is not None:
             _, _, _, h_slots_b, d_slots = self._ensure_propose_host_bufs(padded)
@@ -791,20 +1083,66 @@ class DFlashProposer(Proposer):
                 h_s[i] = gdn_slot(r)
             d_s = d_slots[:padded]
             d_s.copy_(h_s, non_blocking=self.device.type == "cuda")
-            slots = d_s.repeat_interleave(block)
-        graph = self._inject_graphs.get(padded)
+            slots = d_s if width == 1 else d_s.repeat_interleave(width)
+        narrow = width == 1 and self.block > 1
+        graph = (
+            self._inject_graphs_narrow.get(padded)
+            if narrow
+            else self._inject_graphs.get(padded)
+        )
         if graph is None:
             self._inject(self.aux_buf[:n], batch.positions[:n], rows, slots)
             return
-        g_pos, g_rows, g_slots = self._inject_in
+        g_pos, g_rows, g_slots = self._inject_in_narrow if narrow else self._inject_in
         g_pos[:n].copy_(batch.positions[:n])
         g_rows[:n].copy_(rows)
         if slots is not None:
             g_slots[:n].copy_(slots)
         graph.replay()
 
+    def start_early_commit(
+        self, batch: Batch, main_stream: torch.cuda.Stream | None
+    ) -> bool:
+        """Overlap DFlash2 context KV commit on the auxiliary CUDA stream right after target forward_logits."""
+        aux_stream = getattr(self, "_early_commit_stream", None)
+        taps_ev = getattr(self, "_taps_ready_event", None)
+        done_ev = getattr(self, "_early_commit_done", None)
+        if (
+            not getattr(self, "_early_commit_enabled", False)
+            or aux_stream is None
+            or taps_ev is None
+            or done_ev is None
+            or main_stream is None
+            or self.aux_buf is None
+        ):
+            return False
+        taps_ev.record(main_stream)
+        aux_stream.wait_event(taps_ev)
+        with torch.cuda.stream(aux_stream):
+            self._run_inject(batch)
+        done_ev.record(aux_stream)
+        self._early_commit_inflight = True
+        self._early_committed_batch = batch
+        return True
+
+    def post_verify(
+        self, batch: Batch, out: torch.Tensor, emitted: torch.Tensor
+    ) -> None:
+        """Every verify row's context into the ring and the window; rows past accepted ones are overwritten next step."""
+        width = int(getattr(batch, "rows_per_req", None) or self.block)
+        written = getattr(self, "_ring_written_hi", None)
+        if written is not None:
+            for req in batch.reqs:
+                written[req.table_idx] = int(req.cached_len) + width
+        if getattr(self, "_early_committed_batch", None) is batch:
+            self._early_committed_batch = None
+            return
+        self._run_inject(batch)
+
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
         """The chunk's context rows into the ring and the window; a prefix hit's first chunk first rebuilds the ring from the restored window, and a tracked request's window is copied to its snapshot slot."""
+        ctx_obj = getattr(self, "ctx", None)
+        self.wait_early_commit(ctx_obj.stream if ctx_obj is not None else None)
         sink, self._prefill_sink = self._prefill_sink, None
         self._stage_draft_head_context(batch.reqs, is_prefill=True)
         if sink.got != sink.wanted_layers:
@@ -815,9 +1153,12 @@ class DFlashProposer(Proposer):
         ctx = self.draft.context_rows(sink.aux)
         window, W = self.window, self.draft_config.window
         pos, rows, slots, restore = [], [], [], []
+        written = getattr(self, "_ring_written_hi", None)
         for req, (s, e, m) in zip(batch.reqs, sink.spans):
             row, first = req.table_idx, self._seen.get(req.table_idx) != req.uid
             self._seen[row] = req.uid
+            if written is not None:
+                written[row] = e
             # a first chunk past position 0 continues a restored snapshot; the prompt's own rows cover the first block's window only when at least W-1 of them follow
             if first and s > 0 and window is not None and req.prompt_len - s < W - 1:
                 restore.append((gdn_slot(req), max(0, s - W + 1), s, row))

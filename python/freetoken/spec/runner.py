@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import secrets
+import time
 from typing import TYPE_CHECKING
 
 import torch
@@ -9,6 +11,13 @@ import torch
 from freetoken.distributed import get_parallel
 from freetoken.engine.spec_protocol import SpecForwardOutput
 
+from .adaptive import (
+    AdaptiveDraftController,
+    adaptive_draft_enabled,
+    is_moe_target,
+    resolve_spec_max_batch,
+)
+from .gumbel import gumbel_reject, gumbel_verify_enabled, sparse_gumbel_reject
 from .proposer import DraftContext, Proposer, SpecProposal
 from .rejection import reject, reject_with_draft_probs
 from .sparse_verify import (
@@ -76,6 +85,34 @@ class SpecRunner:
             if isinstance(lm_head, ParallelLMHead) and lm_head.tp_size > 1:
                 lm_head._defer_verify_gather = True
                 self._sparse_verify_head = lm_head
+        self._adaptive = AdaptiveDraftController(
+            enabled=adaptive_draft_enabled(),
+            algorithm=str(
+                getattr(config, "speculative_algorithm", "dflash") or "dflash"
+            ),
+            max_k=self.k,
+            is_moe=is_moe_target(config),
+        )
+        self._gumbel_seeds: dict[int, int] = {}
+        if hasattr(self.proposer, "_gumbel_seeds_ref"):
+            self.proposer._gumbel_seeds_ref = self._gumbel_seeds
+        self._pending_round: dict | None = None
+        self._last_drafted_count: int = 0
+        self._last_draft_cpu_ms: float = 0.0
+        self._timing_events: tuple | None = (
+            (
+                torch.cuda.Event(enable_timing=True),
+                torch.cuda.Event(enable_timing=True),
+                torch.cuda.Event(enable_timing=True),
+                torch.cuda.Event(enable_timing=True),
+            )
+            if self.device.type == "cuda"
+            else None
+        )
+        self._timing_has_draft: bool = False
+        self._adaptive_skipped_drafts: int = 0
+        self._timing_host_bufs: list[torch.Tensor] | None = None
+        self._timing_host_idx: int = 0
 
     def _ensure_propose_bufs(self, bs: int):
         bufs = getattr(self, "_propose_bufs", None)
@@ -107,11 +144,17 @@ class SpecRunner:
                 f"{config.speculative_algorithm}, got {config.speculative_num_steps}"
             )
         gate = getattr(config, "speculative_max_batch_size", None)
+        if gate is None:
+            env_gate = resolve_spec_max_batch(config)
+            if env_gate is not None and getattr(proposer_cls, "one_row_verify", False):
+                if env_gate < config.max_running_req:
+                    override("speculative_max_batch_size", env_gate)
+                    gate = env_gate
         if gate is not None:
             if not getattr(proposer_cls, "one_row_verify", False):
                 # the mtp name can resolve to another proposer (a family's spec_drafts), e.g. SharedKVMTPProposer
                 raise ValueError(
-                    "--speculative-max-batch-size needs a draft that extends one row per request (MTPProposer); "
+                    "--speculative-max-batch-size needs a draft that extends one row per request (MTPProposer/DFlashProposer); "
                     f"{proposer_cls.__name__} does not"
                 )
             if gate < 1:
@@ -185,8 +228,91 @@ class SpecRunner:
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
         self.proposer.on_prefill(batch, next_tokens_gpu)
 
+    def _ensure_gumbel_seeds(self, reqs: list[Req]) -> None:
+        seeds = getattr(self, "_gumbel_seeds", None)
+        if seeds is None:
+            return
+        for req in reqs:
+            if req.uid not in seeds:
+                # 63-bit positive random seed (rank 0 decides both draft and verify via TP all_reduce).
+                seeds[req.uid] = secrets.randbits(63)
+
+    def _measure_pending_timings(self) -> tuple[float, float]:
+        """Read non-blocking (draft_ms, verify_ms) for the previously completed step."""
+        pending = getattr(self, "_pending_round", None)
+        if pending is None:
+            return 0.0, 0.0
+        events = getattr(self, "_timing_events", None)
+        if events is not None and self.device.type == "cuda":
+            d_s, d_e, v_s, v_e = events
+            try:
+                if v_e.query():
+                    v_ms = float(v_s.elapsed_time(v_e))
+                    d_ms = (
+                        float(d_s.elapsed_time(d_e))
+                        if pending["has_draft"] and d_e.query()
+                        else 0.0
+                    )
+                    return d_ms, v_ms
+            except Exception:  # noqa: BLE001
+                pass
+        return float(pending["cpu_draft_ms"]), float(pending["cpu_verify_ms"])
+
+    def _flush_pending_round(
+        self, override_timings: tuple[float, float] | None = None
+    ) -> None:
+        """Feed the already-completed previous step into ``AdaptiveDraftController`` (zero GPU sync)."""
+        adaptive = getattr(self, "_adaptive", None)
+        pending = getattr(self, "_pending_round", None)
+        if adaptive is None or not adaptive.enabled or pending is None:
+            self._pending_round = None
+            return
+        self._pending_round = None
+        d_ms, v_ms = (
+            self._measure_pending_timings()
+            if override_timings is None
+            else override_timings
+        )
+        accepted = [int(x) for x in pending["emitted_host"].tolist()]
+        adaptive.observe_round(
+            batch_size=int(pending["bs"]),
+            total_drafted=int(pending["total_drafted"]),
+            total_verify_tokens=int(pending["total_verify"]),
+            draft_ms=d_ms,
+            verify_ms=v_ms,
+            accepted_per_req=accepted,
+        )
+
+    def _flush_tp_synced_round(self) -> None:
+        """Observe the TP-broadcast previous round whose timing host copy already finished."""
+        synced = getattr(self, "_tp_synced_round", None)
+        if synced is None:
+            return
+        self._tp_synced_round = None
+        adaptive = getattr(self, "_adaptive", None)
+        if adaptive is None or not adaptive.enabled:
+            return
+        t_host = synced["timing_host"]
+        d_ms = float(int(t_host[0].item())) * 1e-3
+        v_ms = float(int(t_host[1].item())) * 1e-3
+        accepted = synced["accepted_list"]
+        adaptive.observe_round(
+            batch_size=int(synced["bs"]),
+            total_drafted=int(synced["total_drafted"]),
+            total_verify_tokens=int(synced["total_verify"]),
+            draft_ms=d_ms,
+            verify_ms=v_ms,
+            accepted_per_req=accepted,
+        )
+
     def propose_into(self, reqs: list[Req], token_pool: torch.Tensor) -> None:
         """Draft k tokens per request into token_pool after its pending token at cached_len."""
+        if self._comm is None:
+            self._flush_pending_round()
+        else:
+            self._flush_tp_synced_round()
+        if gumbel_verify_enabled():
+            self._ensure_gumbel_seeds(reqs)
         bs = len(reqs)
         h_rows_b, h_cols_b, d_rows_b, d_cols_b, k_offs = self._ensure_propose_bufs(bs)
         buf_i = getattr(self, "_propose_buf_idx", 0)
@@ -200,7 +326,42 @@ class SpecRunner:
         cols = d_cols_b[:bs]
         rows.copy_(h_rows, non_blocking=nb)
         cols.copy_(h_cols, non_blocking=nb)
-        self._proposal = self.proposer.propose(reqs, rows, token_pool[rows, cols])
+        pending = token_pool[rows, cols]
+
+        adaptive = getattr(self, "_adaptive", None)
+        budget = (
+            adaptive.draft_budget_for_batch(bs, self.k)
+            if adaptive is not None and adaptive.enabled
+            else self.k
+        )
+        if budget == 0:
+            # Option A gated off drafting for this batch bucket: skip GPU drafter completely.
+            self._proposal = None
+            self._last_drafted_count = 0
+            self._last_draft_cpu_ms = 0.0
+            self._timing_has_draft = False
+            self._adaptive_skipped_drafts = (
+                getattr(self, "_adaptive_skipped_drafts", 0) + 1
+            )
+            draft_cols = cols.unsqueeze(1) + k_offs
+            token_pool[rows.unsqueeze(1), draft_cols] = pending.unsqueeze(1).expand(
+                bs, self.k
+            )
+            return
+
+        events = getattr(self, "_timing_events", None)
+        stream = (
+            getattr(self.engine, "stream", None) if self.engine is not None else None
+        )
+        t0 = time.perf_counter()
+        if events is not None and stream is not None:
+            events[0].record(stream)
+        self._proposal = self.proposer.propose(reqs, rows, pending)
+        if events is not None and stream is not None:
+            events[1].record(stream)
+        self._last_draft_cpu_ms = (time.perf_counter() - t0) * 1000.0
+        self._last_drafted_count = bs * self.k
+        self._timing_has_draft = True
         draft_cols = cols.unsqueeze(1) + k_offs
         token_pool[rows.unsqueeze(1), draft_cols] = self._proposal.draft_token_ids.to(
             token_pool.dtype
@@ -212,12 +373,41 @@ class SpecRunner:
         engine = self.engine
         # k + 1, or 1 on a step past --speculative-max-batch-size (no drafts, no proposal)
         bs, width = batch.size, batch.rows_per_req
+        if width == 1:
+            if self._comm is None:
+                self._flush_pending_round()
+            else:
+                self._flush_tp_synced_round()
+            self._last_drafted_count = 0
+            self._last_draft_cpu_ms = 0.0
+            self._timing_has_draft = False
+        use_gumbel = (
+            gumbel_verify_enabled()
+            and sample_args.temperatures is not None
+            and not sample_args.all_non_greedy_seeded
+        )
+        if use_gumbel:
+            self._ensure_gumbel_seeds(batch.reqs)
         # each request's rows read its pending token then its drafts
         drafts = batch.input_ids[: bs * width].view(bs, width)[:, 1:].to(torch.int64)
         if self._tp_info.is_primary():
             engine.sampler.attach_verify_grammar(batch, sample_args, drafts)
         batch.features = self.feature_sink(batch)
+
+        events = getattr(self, "_timing_events", None)
+        t_v0 = time.perf_counter()
+        if events is not None and engine.stream is not None:
+            events[2].record(engine.stream)
         logits = engine.forward_logits(batch)[: bs * width]
+        if events is not None and engine.stream is not None:
+            events[3].record(engine.stream)
+        verify_cpu_ms = (time.perf_counter() - t_v0) * 1000.0
+
+        # Overlap DFlash2 context KV commit on aux CUDA stream with verify all-gather & rejection.
+        start_early = getattr(self.proposer, "start_early_commit", None)
+        if start_early is not None:
+            start_early(batch, engine.stream)
+
         proposal, self._proposal = self._proposal, None
         head = getattr(self, "_sparse_verify_head", None) or getattr(
             getattr(engine, "model", None), "lm_head", None
@@ -228,6 +418,20 @@ class SpecRunner:
             and logits.shape[-1] == head.num_embeddings_tp
             and head.num_embeddings_tp < head.num_embeddings
         )
+        gumbel_seeds_t = gumbel_starts_t = None
+        if use_gumbel:
+            seeds_map = getattr(self, "_gumbel_seeds", {})
+            gumbel_seeds_t = torch.tensor(
+                [int(seeds_map.get(r.uid, 0)) for r in batch.reqs],
+                dtype=torch.int64,
+                device=logits.device,
+            )
+            gumbel_starts_t = torch.tensor(
+                [int(r.cached_len) for r in batch.reqs],
+                dtype=torch.int64,
+                device=logits.device,
+            )
+
         used_sparse = False
         if is_local_shard:
             eligible, max_top_k = sparse_verify_eligibility(batch, sample_args, head)
@@ -235,7 +439,20 @@ class SpecRunner:
                 sup_vals, sup_ids = gather_sparse_verify_support(
                     logits, head, max_top_k, self._comm
                 )
-                if proposal is not None and proposal.draft_support_probs is not None:
+                if (
+                    use_gumbel
+                    and gumbel_seeds_t is not None
+                    and gumbel_starts_t is not None
+                ):
+                    out, emitted = sparse_gumbel_reject(
+                        sup_vals,
+                        sup_ids,
+                        drafts,
+                        sample_args,
+                        gumbel_seeds_t,
+                        gumbel_starts_t,
+                    )
+                elif proposal is not None and proposal.draft_support_probs is not None:
                     out, emitted = sparse_reject_with_draft_probs(
                         sup_vals,
                         sup_ids,
@@ -254,7 +471,20 @@ class SpecRunner:
             else:
                 logits = head.gather_local_logits(logits)
         if not used_sparse:
-            if proposal is not None and proposal.draft_support_probs is not None:
+            if (
+                use_gumbel
+                and gumbel_seeds_t is not None
+                and gumbel_starts_t is not None
+            ):
+                out, emitted = gumbel_reject(
+                    logits,
+                    drafts,
+                    sample_args,
+                    engine.sampler,
+                    gumbel_seeds_t,
+                    gumbel_starts_t,
+                )
+            elif proposal is not None and proposal.draft_support_probs is not None:
                 out, emitted = reject_with_draft_probs(
                     logits,
                     drafts,
@@ -265,14 +495,63 @@ class SpecRunner:
                 )
             else:
                 out, emitted = reject(logits, drafts, sample_args, engine.sampler)
+
         packed = torch.cat([out, emitted.unsqueeze(1)], dim=1)
+        adaptive = getattr(self, "_adaptive", None)
+        sync_prev_timing = (
+            self._comm is not None
+            and adaptive is not None
+            and adaptive.enabled
+            and getattr(self, "_pending_round", None) is not None
+        )
+        prev_for_tp = None
+        timing_host = None
         if self._comm is not None:
-            packed_i32 = (
-                packed.to(torch.int32).contiguous()
-                if self._tp_info.is_primary()
-                else torch.zeros(packed.shape, dtype=torch.int32, device=packed.device)
-            )
-            packed = self._comm.all_reduce(packed_i32).to(packed.dtype)
+            if sync_prev_timing:
+                prev_for_tp = self._pending_round
+                self._pending_round = None
+                # Previous step's copy_done already finished in _drain_verify; snapshot accepted
+                # counts before this step overwrites self._host.
+                prev_for_tp["accepted_list"] = [
+                    int(x) for x in prev_for_tp["emitted_host"].tolist()
+                ]
+                if self._tp_info.is_primary():
+                    d_ms, v_ms = self._measure_pending_timings_for(prev_for_tp)
+                    d_us = max(0, min(1_000_000_000, int(round(d_ms * 1000.0))))
+                    v_us = max(0, min(1_000_000_000, int(round(v_ms * 1000.0))))
+                    trailer = torch.tensor(
+                        [d_us, v_us], dtype=torch.int32, device=packed.device
+                    )
+                    flat_i32 = torch.cat(
+                        [packed.to(torch.int32).reshape(-1), trailer], dim=0
+                    ).contiguous()
+                else:
+                    flat_i32 = torch.zeros(
+                        packed.numel() + 2, dtype=torch.int32, device=packed.device
+                    )
+                reduced = self._comm.all_reduce(flat_i32)
+                packed = reduced[:-2].view_as(packed).to(packed.dtype)
+                timing_dev = reduced[-2:]
+                if getattr(self, "_timing_host_bufs", None) is None:
+                    pin = self.device.type == "cuda"
+                    self._timing_host_bufs = [
+                        torch.zeros(2, dtype=torch.int32, pin_memory=pin)
+                        for _ in range(2)
+                    ]
+                    self._timing_host_idx = 0
+                t_idx = self._timing_host_idx
+                self._timing_host_idx = 1 - t_idx
+                timing_host = self._timing_host_bufs[t_idx]
+                timing_host.copy_(timing_dev, non_blocking=True)
+            else:
+                packed_i32 = (
+                    packed.to(torch.int32).contiguous()
+                    if self._tp_info.is_primary()
+                    else torch.zeros(
+                        packed.shape, dtype=torch.int32, device=packed.device
+                    )
+                )
+                packed = self._comm.all_reduce(packed_i32).to(packed.dtype)
             out, emitted = packed[:, :width], packed[:, width]
         # one contiguous block of the pinned buffer: a strided slice (width < k + 1) would make the non-blocking copy go
         # through a pageable temporary and block the host
@@ -285,6 +564,23 @@ class SpecRunner:
         )
         copy_done = torch.cuda.Event()
         copy_done.record(engine.stream)
+
+        if adaptive is not None and adaptive.enabled:
+            if prev_for_tp is not None and timing_host is not None:
+                prev_for_tp["timing_host"] = timing_host
+                self._tp_synced_round = prev_for_tp
+            self._pending_round = {
+                "bs": bs,
+                "total_drafted": getattr(self, "_last_drafted_count", 0),
+                "total_verify": bs * width,
+                "emitted_host": host[:, width].clone()
+                if self.device.type != "cuda"
+                else host[:, width],
+                "has_draft": getattr(self, "_timing_has_draft", False),
+                "cpu_draft_ms": getattr(self, "_last_draft_cpu_ms", 0.0),
+                "cpu_verify_ms": verify_cpu_ms,
+            }
+
         # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
         self.proposer.post_verify(batch, out, emitted)
         if logprobs is None:
@@ -299,5 +595,24 @@ class SpecRunner:
             logprobs[2],
         )
 
+    def _measure_pending_timings_for(self, pending: dict) -> tuple[float, float]:
+        events = getattr(self, "_timing_events", None)
+        if events is not None and self.device.type == "cuda":
+            d_s, d_e, v_s, v_e = events
+            try:
+                if v_e.query():
+                    v_ms = float(v_s.elapsed_time(v_e))
+                    d_ms = (
+                        float(d_s.elapsed_time(d_e))
+                        if pending["has_draft"] and d_e.query()
+                        else 0.0
+                    )
+                    return d_ms, v_ms
+            except Exception:  # noqa: BLE001
+                pass
+        return float(pending["cpu_draft_ms"]), float(pending["cpu_verify_ms"])
+
     def release(self, req: Req) -> None:
+        if hasattr(self, "_gumbel_seeds"):
+            self._gumbel_seeds.pop(req.uid, None)
         self.proposer.release(req)

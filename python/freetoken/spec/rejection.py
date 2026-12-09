@@ -14,6 +14,10 @@ import torch
 if TYPE_CHECKING:
     from freetoken.engine.sample import BatchSamplingArgs, Sampler
 
+from .gumbel import gumbel_reject
+
+__all__ = ["gumbel_reject", "reject", "reject_with_draft_probs"]
+
 
 def reject(
     logits: torch.Tensor,  # [bs*(k+1), V], k+1 rows per request
@@ -80,7 +84,12 @@ def reject_with_draft_probs(
         # Target-deterministic chain verification using the exact same vectorized inverse-CDF
         # path as Sampler.sample() and Sampler.sample_verify() so spec-on == spec-off.
         s_idx, y = sampler.sample_seeded_verify_subset(prepared, args, width)
-        em_s = (drafts.index_select(0, s_idx) == y[:, :k]).to(torch.int64).cumprod(dim=1).sum(dim=1)
+        em_s = (
+            (drafts.index_select(0, s_idx) == y[:, :k])
+            .to(torch.int64)
+            .cumprod(dim=1)
+            .sum(dim=1)
+        )
         out.index_copy_(0, s_idx, y)
         emitted.index_copy_(0, s_idx, em_s)
     return out, emitted

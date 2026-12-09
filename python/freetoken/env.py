@@ -150,6 +150,14 @@ class EnvClassSingleton:
     DFLASH_VOCAB_PATH = EnvStr("")
     # Default static compressed draft vocab size when FREETOKEN_DFLASH_VOCAB_PATH is unset (BPE frequency prefix + special tail)
     DFLASH_VOCAB_SIZE = EnvInt(106496)
+    # Adaptive speculative draft controller (batch-bucket EMA + calibrated survival pruning + 16-round refresh); 0 = fixed-k (for deterministic KLD)
+    ADAPTIVE_DRAFT = EnvBool(True)
+    # Speculative batch-size cap: "0" = off (CLI only), positive int (e.g. "4"), or "auto" (=4 on MoE targets with >=64 experts)
+    SPEC_MAX_BATCH = EnvStr("0")
+    # Overlap DFlash2 context KV commit on an auxiliary CUDA stream right after target forward_logits completes
+    DFLASH_EARLY_COMMIT = EnvBool(True)
+    # Permutation-invariant Philox4x32 Gumbel-Max coupled speculative drafting and verification (KL=0.0)
+    GUMBEL_VERIFY = EnvBool(False)
 
     def __new__(cls):
         # single instance

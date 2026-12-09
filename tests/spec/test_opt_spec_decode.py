@@ -519,3 +519,356 @@ def test_compressed_draft_head_q4_and_vocab_q4_dynamic_context_and_tp2(tmp_path)
     assert int(i1[0, 0]) == 90
     assert float(v1[0, 0]) > float(v0[0, 0])
     assert int(i0[0, 0]) < 64
+
+
+# ==============================================================================
+# P0 #4: Adaptive Draft Controller, MoE Batch Cap, Early Commit, Philox Gumbel-Max
+# ==============================================================================
+
+
+def test_adaptive_draft_controller_option_a_and_b():
+    """Verify Option A EMA+hysteresis+probe, Option B sum-level calibration, dead-band, 16-round refresh, and PAVA."""
+    from freetoken.spec.adaptive import AdaptiveDraftController, pava_nondecreasing
+
+    # Disabled controller is pure passthrough (deterministic fixed-k / KLD mode).
+    off = AdaptiveDraftController(
+        enabled=False, algorithm="dflash", max_k=7, is_moe=True
+    )
+    assert off.draft_budget_for_batch(1, 7) == 7
+    assert off.choose_single_verify_len([0.05, 0.05, 0.05]) == 3
+    assert off.choose_batch_verify_lens([[0.1, 0.1], [0.9, 0.9]]) == [2, 2]
+
+    # PAVA enforces non-decreasing latencies.
+    assert pava_nondecreasing([3.0, 2.0, 5.0], [1.0, 1.0, 1.0]) == [2.5, 2.5, 5.0]
+
+    # Option B sum-level calibration regression (matches warp34 38359cf).
+    ctrl = AdaptiveDraftController(
+        enabled=True, algorithm="dflash", max_k=7, is_moe=True
+    )
+    ctrl.draft_ms[1] = 1.0
+    for t, ms in [(1, 3.6), (2, 4.2), (3, 4.8), (4, 5.5), (8, 7.3)]:
+        ctrl.verify_ms[t] = ms
+        ctrl.verify_seen[t] = 4
+    ctrl.prob_calibration = 0.7
+    confs = [0.46, 0.68, 0.56, 0.72, 0.73, 0.35, 0.31]
+    assert ctrl.choose_single_verify_len(confs) == 3
+
+    # 16-round forced full-block refresh overrides pruning on round 15, 31, ...
+    ctrl.rounds_observed = 15
+    assert ctrl.choose_single_verify_len(confs) == 7
+
+    # Measure-before-prune: unmeasured full block returns full length.
+    fresh = AdaptiveDraftController(
+        enabled=True, algorithm="dflash", max_k=7, is_moe=True
+    )
+    assert fresh.choose_single_verify_len([0.05] * 7) == 7
+
+    # 5% trim dead-band keeps full block on flat dense curve.
+    dense = AdaptiveDraftController(
+        enabled=True, algorithm="dflash", max_k=7, is_moe=False
+    )
+    dense.draft_ms[1] = 2.3
+    for t in range(1, 9):
+        dense.verify_ms[t] = 13.0 * (1.0 + 0.006 * (t - 1))
+        dense.verify_seen[t] = 4
+    dense.prob_calibration = 0.9
+    assert (
+        dense.choose_single_verify_len([0.35, 0.19, 0.66, 0.12, 0.55, 0.39, 0.10]) == 7
+    )
+
+    # Batched global survival ranking preserves contiguous prefix per request and favors confident req.
+    batched = AdaptiveDraftController(
+        enabled=True, algorithm="dflash", max_k=4, is_moe=True
+    )
+    batched.draft_ms[2] = 0.8
+    for t in range(2, 11):
+        batched.verify_ms[t] = 3.0 + 0.8 * (t - 2)
+        batched.verify_seen[t] = 4
+    keep = batched.choose_batch_verify_lens(
+        [[0.05, 0.05, 0.05, 0.05], [0.95, 0.95, 0.95, 0.95]]
+    )
+    assert keep[1] > keep[0]
+
+    # Option A drops to budget=0 on sustained 0 acceptance, then probes after 16 zero rounds.
+    opt_a = AdaptiveDraftController(
+        enabled=True, algorithm="dflash", max_k=7, is_moe=True
+    )
+    for _ in range(12):
+        opt_a.observe_round(
+            batch_size=8,
+            total_drafted=8 * 7,
+            total_verify_tokens=8 * 8,
+            draft_ms=1.5,
+            verify_ms=12.0,
+            accepted_per_req=[0] * 8,
+        )
+    assert opt_a.current_steps_for_batch(8) == 0
+    assert opt_a.draft_budget_for_batch(8, 7) == 0
+    for _ in range(16):
+        opt_a.observe_round(
+            batch_size=8,
+            total_drafted=0,
+            total_verify_tokens=8,
+            draft_ms=0.0,
+            verify_ms=4.0,
+            accepted_per_req=[0] * 8,
+        )
+    assert opt_a.draft_budget_for_batch(8, 7) > 0  # periodic probe fires!
+
+
+def test_dflash_one_row_verify_spec_max_batch_and_ring_recovery(monkeypatch):
+    """DFlashProposer unlocks --speculative-max-batch-size / FREETOKEN_SPEC_MAX_BATCH and recovers context ring."""
+    import freetoken.spec.runner as runner_mod
+    from freetoken.kvcache.linear_state_pool import LinearStatePool
+    from freetoken.models.config import LinearGatedDeltaGroupConfig
+    from freetoken.spec.dflash.proposer import DFlashProposer
+    from freetoken.spec.dflash.window import DFlashWindow
+    from freetoken.spec.runner import SpecRunner
+
+    assert DFlashProposer.one_row_verify is True
+
+    # Verify FREETOKEN_SPEC_MAX_BATCH=auto caps MoE (>=64 experts) at 4, leaves dense None.
+    stub_cls = SimpleNamespace(
+        adjust_config=lambda c, o: None,
+        num_steps=lambda c: (7, 7),
+        one_row_verify=True,
+        __name__="DFlashProposer",
+    )
+    monkeypatch.setattr(runner_mod, "proposer_class", lambda c: stub_cls)
+    monkeypatch.setenv("FREETOKEN_SPEC_MAX_BATCH", "auto")
+
+    moe_cfg = SimpleNamespace(
+        speculative_algorithm="dflash",
+        speculative_num_steps=7,
+        max_running_req=8,
+        speculative_max_batch_size=None,
+        model_config=SimpleNamespace(num_experts=512),
+    )
+    SpecRunner.adjust_config(moe_cfg, lambda k, v: setattr(moe_cfg, k, v))
+    assert moe_cfg.speculative_max_batch_size == 4
+
+    dense_cfg = SimpleNamespace(
+        speculative_algorithm="dflash",
+        speculative_num_steps=7,
+        max_running_req=8,
+        speculative_max_batch_size=None,
+        model_config=SimpleNamespace(num_experts=0),
+    )
+    SpecRunner.adjust_config(dense_cfg, lambda k, v: setattr(dense_cfg, k, v))
+    assert dense_cfg.speculative_max_batch_size is None
+
+    monkeypatch.setenv("FREETOKEN_SPEC_MAX_BATCH", "3")
+    explicit_cfg = SimpleNamespace(
+        speculative_algorithm="dflash",
+        speculative_num_steps=7,
+        max_running_req=8,
+        speculative_max_batch_size=None,
+        model_config=SimpleNamespace(num_experts=0),
+    )
+    SpecRunner.adjust_config(explicit_cfg, lambda k, v: setattr(explicit_cfg, k, v))
+    assert explicit_cfg.speculative_max_batch_size == 3
+
+    # Verify narrow 1-row post_verify + context-ring gap recovery from DFlashWindow.
+    W, H, BLOCK = 8, 8, 4
+    R = DFlashWindow.length(W, BLOCK)
+    grp = LinearGatedDeltaGroupConfig(
+        name="linear",
+        layer_ids=(0,),
+        num_key_heads=1,
+        num_value_heads=2,
+        key_head_dim=4,
+        value_head_dim=4,
+        conv_kernel_dim=2,
+        output_gate="silu",
+    )
+    specs = DFlashWindow.slot_specs(R, H)
+    pool = LinearStatePool(
+        group=grp,
+        num_slots=4,
+        dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        tp_size=1,
+        slot_states=specs,
+    )
+    window = DFlashWindow({s.name: pool.slot_state(s.name) for s in specs}, R, H)
+
+    stored_calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    proposer = DFlashProposer.__new__(DFlashProposer)
+    proposer.device = torch.device("cpu")
+    proposer.block = BLOCK
+    proposer.k = BLOCK - 1
+    proposer.hidden = H
+    proposer.window = window
+    proposer.dflash_ring = SimpleNamespace(ring_len=R)
+    proposer.draft_config = SimpleNamespace(window=W)
+    proposer.aux_buf = torch.randn(16, H, dtype=torch.bfloat16)
+    proposer._inject_graphs = {}
+    proposer._inject_graphs_narrow = {}
+    proposer._ring_written_hi = {0: 5}
+    proposer._early_committed_batch = None
+    proposer.draft = SimpleNamespace(
+        context_rows=lambda f: f,
+        store_context=lambda ctx, pos, rows, ring: stored_calls.append(
+            (ctx.clone(), pos.clone(), rows.clone())
+        ),
+    )
+
+    # 1) Narrow 1-row post_verify injects exactly 1 row per request (not `block` rows!).
+    req0 = _make_req(0, SamplingParams())
+    req0.table_idx = 0
+    req0.cached_len = 5
+    req0.linear_slot_idx = 1
+    req1 = _make_req(1, SamplingParams())
+    req1.table_idx = 1
+    req1.cached_len = 3
+    req1.linear_slot_idx = 2
+    batch_narrow = Batch(reqs=[req0, req1], phase="verify", rows_per_req=1)
+    batch_narrow.padded_reqs = [req0, req1]
+    batch_narrow.active_table_idx = torch.tensor([0, 1], dtype=torch.int64)
+    batch_narrow.positions = torch.tensor([5, 3], dtype=torch.int32)
+    proposer.post_verify(batch_narrow, torch.zeros(2, 1), torch.zeros(2))
+    assert len(stored_calls) == 1
+    assert stored_calls[0][1].tolist() == [5, 3]
+    assert stored_calls[0][2].tolist() == [0, 1]
+    assert proposer._ring_written_hi[0] == 6 and proposer._ring_written_hi[1] == 4
+
+    # 2) Simulate a gap in ring (e.g. positions 6..8 present in window, ring_written_hi lagged at 6).
+    extra_ctx = torch.randn(3, H, dtype=torch.bfloat16)
+    window.write(
+        extra_ctx,
+        torch.tensor([6, 7, 8], dtype=torch.int32),
+        torch.tensor([1, 1, 1], dtype=torch.int64),
+    )
+    req0.cached_len = 9
+    proposer._maybe_recover_ring([req0])
+    assert len(stored_calls) == 2
+    assert stored_calls[1][1].tolist() == [6, 7, 8]
+    torch.testing.assert_close(stored_calls[1][0], extra_ctx)
+    assert proposer._ring_written_hi[0] == 9
+
+
+def test_philox_gumbel_max_exact_distribution_and_coupling_boost():
+    """Philox4x32 Gumbel-Max preserves exact target distribution (KL=0.0), preserves seeded rows, and boosts accept rate."""
+    from freetoken.spec.gumbel import (
+        gumbel_argmax_support,
+        gumbel_reject,
+        gumbel_select_candidates,
+        philox_gumbel_noise,
+        philox_uniform_scalar,
+        sparse_gumbel_reject,
+    )
+    from freetoken.spec.rejection import reject
+
+    # 1) Scalar vs vectorized Philox consistency and open-interval bounds.
+    seed, pos = 0x123456789ABCDEF, 42
+    ids = torch.arange(16, dtype=torch.int64)
+    vec_g = philox_gumbel_noise(
+        torch.tensor(seed, dtype=torch.int64),
+        torch.tensor(pos, dtype=torch.int64),
+        ids,
+    )
+    for vid in range(16):
+        u = philox_uniform_scalar(seed, pos, vid)
+        assert 0.0 < u < 1.0
+        # 24-bit vectorized uniform matches 52-bit scalar within ~1e-5 on Gumbel scale.
+        scalar_g = -torch.log(-torch.log(torch.tensor(u, dtype=torch.float64))).float()
+        assert abs(float(vec_g[vid]) - float(scalar_g)) < 5e-4
+
+    # 2) Permutation invariance: permuting candidate order does not change Gumbel-Max winner.
+    p_row = torch.tensor([[0.15, 0.35, 0.25, 0.25]])
+    sids = torch.tensor([[10, 20, 30, 40]])
+    perm = torch.tensor([[2, 0, 3, 1]])
+    w1 = gumbel_argmax_support(p_row, sids, torch.tensor([seed]), torch.tensor([pos]))
+    w2 = gumbel_argmax_support(
+        p_row.gather(1, perm),
+        sids.gather(1, perm),
+        torch.tensor([seed]),
+        torch.tensor([pos]),
+    )
+    assert int(w1[0]) == int(w2[0])
+
+    # 3) Exact target marginal distribution (KL=0.0) on both dense & sparse Gumbel verify + 100% self-coupling.
+    torch.manual_seed(99)
+    V, k, N = 8, 2, 30_000
+    target_logits = torch.randn(k + 1, V) * 1.4
+    target_p = torch.softmax(target_logits, dim=-1)
+    seeds = torch.arange(1, N + 1, dtype=torch.int64) * 2654435761
+    starts = torch.full((N,), 10, dtype=torch.int64)
+
+    # Coupled drafts drawn from identical distribution q == p MUST accept 100% of drafts!
+    cands = (
+        torch.arange(V, dtype=torch.int64).view(1, 1, V).expand(N, k, V).contiguous()
+    )
+    draft_scores = target_logits[:k].unsqueeze(0).expand(N, k, V).contiguous()
+    coupled_drafts, _ = gumbel_select_candidates(
+        cands,
+        draft_scores,
+        torch.ones(N),
+        torch.zeros(N, dtype=torch.bool),
+        seeds,
+        starts,
+    )
+    args = BatchSamplingArgs(temperatures=torch.ones(N))
+    sampler = Sampler(device=torch.device("cpu"), vocab_size=V)
+    dense_out, dense_em = gumbel_reject(
+        target_logits.repeat(N, 1), coupled_drafts, args, sampler, seeds, starts
+    )
+    assert int((dense_em == k).sum()) == N  # 100% coupled acceptance when q == p!
+
+    # Compare empirical marginals against exact target_p (KL = 0.0).
+    for slot in range(k + 1):
+        emp = torch.bincount(dense_out[:, slot], minlength=V).float() / N
+        assert (emp - target_p[slot]).abs().max() < 0.015
+
+    # Sparse Gumbel verify MUST match dense Gumbel verify bit-for-bit when top_k covers support!
+    sup_vals, sup_ids = torch.topk(target_logits, k=V, dim=-1, sorted=True)
+    sp_out, sp_em = sparse_gumbel_reject(
+        sup_vals.repeat(N, 1), sup_ids.repeat(N, 1), coupled_drafts, args, seeds, starts
+    )
+    assert torch.equal(sp_out, dense_out)
+    assert torch.equal(sp_em, dense_em)
+
+    # Uncoupled independent drafts accept far less than coupled drafts on slightly perturbed q.
+    noisy_scores = draft_scores + 0.15 * torch.randn_like(draft_scores)
+    coupled_noisy, _ = gumbel_select_candidates(
+        cands,
+        noisy_scores,
+        torch.ones(N),
+        torch.zeros(N, dtype=torch.bool),
+        seeds,
+        starts,
+    )
+    uncoupled_noisy, _ = gumbel_select_candidates(
+        cands,
+        noisy_scores,
+        torch.ones(N),
+        torch.zeros(N, dtype=torch.bool),
+        seeds + 999999,
+        starts,
+    )
+    _, em_coupled = gumbel_reject(
+        target_logits.repeat(N, 1), coupled_noisy, args, sampler, seeds, starts
+    )
+    _, em_uncoupled = gumbel_reject(
+        target_logits.repeat(N, 1), uncoupled_noisy, args, sampler, seeds, starts
+    )
+    assert float(em_coupled.float().mean()) > float(em_uncoupled.float().mean()) + 0.5
+
+    # Explicitly seeded rows keep bit-for-bit parity with standard inverse-CDF reject.
+    mixed_args = BatchSamplingArgs(
+        temperatures=torch.tensor([0.8, 0.8]),
+        seeded_rows=[(1, 7777, 5, 0.8, V, 1.0)],
+        all_non_greedy_seeded=False,
+    )
+    d2 = torch.zeros((2, k), dtype=torch.int64)
+    ref_out, ref_em = reject(target_logits.repeat(2, 1), d2, mixed_args, sampler)
+    g_out, g_em = gumbel_reject(
+        target_logits.repeat(2, 1),
+        d2,
+        mixed_args,
+        sampler,
+        torch.tensor([111, 222]),
+        torch.tensor([5, 5]),
+    )
+    assert torch.equal(g_out[1], ref_out[1])
+    assert int(g_em[1]) == int(ref_em[1])
