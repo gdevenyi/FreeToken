@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import bisect
 import importlib.util
+import itertools
 import json
 import os
 import threading
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 from transformers import PreTrainedTokenizerBase
 
+from freetoken.env import ENV
 from freetoken.message import TokenizeMsg, UserMsg
 from freetoken.utils import init_logger
 
@@ -32,7 +37,14 @@ from .inline_system import (
     normalize_inline_system,
     probe_inline_system,
 )
-from .pieces import encode_pieces, piece_encoder, warm
+from .pieces import (
+    _MAX_PIECES,
+    _PIECE_CHARS,
+    encode_pieces,
+    piece_cuts,
+    piece_encoder,
+    warm,
+)
 from .qwen4_encoding import load_qwen4_encoder_if_needed
 
 logger = init_logger(__name__)
@@ -204,6 +216,428 @@ def _inject_leading_directive(
     return [{"role": "system", "content": directive}, *copied]
 
 
+_PREFIX_CACHE_MIN_CHARS = 2048
+_PREFIX_CACHE_MIN_PREFIX_CHARS = 512
+_PREFIX_CACHE_MAX_ENTRIES = 16
+_PREFIX_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_LCP_BLOCK = 2048
+
+
+def _common_prefix_len(a: str, b: str) -> int:
+    """Exact longest common prefix length in Unicode code points using C-level slice memcmp."""
+    if a == b:
+        return len(a)
+    n = min(len(a), len(b))
+    i = 0
+    while i + _LCP_BLOCK <= n and a[i : i + _LCP_BLOCK] == b[i : i + _LCP_BLOCK]:
+        i += _LCP_BLOCK
+    lo = i
+    hi = min(n, i + _LCP_BLOCK)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _probe_word(backend: Any) -> str:
+    added = backend.get_added_tokens_decoder()
+    cap = min(int(backend.get_vocab_size(with_added_tokens=False)), 512)
+    for tid in range(cap):
+        if tid in added:
+            continue
+        try:
+            s = backend.decode([tid], skip_special_tokens=True)
+        except Exception:  # noqa: BLE001
+            continue
+        if s and s.isascii() and s.isalnum():
+            return s
+    return "a"
+
+
+@dataclass
+class _PrefixEntry:
+    text: str
+    ids: list[int]
+    barriers: list[tuple[int, int]]  # (char_start, tok_idx)
+    barrier_chars: list[int]
+    approx_bytes: int
+
+
+@dataclass
+class _PrefixHit:
+    cut: int
+    barrier_id: int
+    lcp: int
+    hit_len: int
+    prefix_ids: list[int]
+    prefix_barriers: list[tuple[int, int]]
+
+
+class PrefixCache:
+    """Bounded thread-safe LRU incremental prefix cache for multi-turn tokenization.
+
+    Ported from tessera ``frontend/tokenize/src/prefix_cache.rs`` (#2690 / ``bfe5c919``):
+    splices multi-turn prompts ONLY at verified non-normalized added special-token
+    boundaries (``not normalized and not lstrip and not rstrip and not single_word``),
+    verified at load time with ``_verify_tokenizer`` and at runtime via
+    ``tail_ids[0] == barrier_id`` and exact prefix length ``cut <= lcp - max_added_len``.
+    Produces 100% bit-identical token IDs (``KL=0.0``).
+    """
+
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        *,
+        min_cache_chars: int = _PREFIX_CACHE_MIN_CHARS,
+        min_prefix_chars: int = _PREFIX_CACHE_MIN_PREFIX_CHARS,
+        max_entries: int = _PREFIX_CACHE_MAX_ENTRIES,
+        max_cache_bytes: int = _PREFIX_CACHE_MAX_BYTES,
+    ) -> None:
+        self.min_cache_chars = min_cache_chars
+        self.min_prefix_chars = min_prefix_chars
+        self.max_entries = max_entries
+        self.max_cache_bytes = max_cache_bytes
+        self._lock = threading.Lock()
+        self._entries: list[_PrefixEntry] = []
+        self._backend: Any = None
+        self.safe_barriers: set[int] = set()
+        self._sample_barrier: str | None = None
+        self.max_added_len: int = 0
+        self.exact_hits: int = 0
+        self.prefix_hits: int = 0
+        self.misses: int = 0
+
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if backend is None or getattr(tokenizer, "split_special_tokens", False):
+            return
+        if not hasattr(backend, "get_added_tokens_decoder") or not hasattr(
+            backend, "encode"
+        ):
+            return
+        try:
+            added = backend.get_added_tokens_decoder()
+        except Exception:  # noqa: BLE001
+            return
+
+        sample_barrier: str | None = None
+        max_added_len = 0
+        safe: set[int] = set()
+        for tid, tok in added.items():
+            content = getattr(tok, "content", "") or ""
+            if len(content) > max_added_len:
+                max_added_len = len(content)
+            if (
+                content
+                and not getattr(tok, "normalized", True)
+                and not getattr(tok, "lstrip", True)
+                and not getattr(tok, "rstrip", True)
+                and not getattr(tok, "single_word", True)
+            ):
+                safe.add(int(tid))
+                if sample_barrier is None or len(content) < len(sample_barrier):
+                    sample_barrier = content
+
+        self._backend = backend
+        self.safe_barriers = safe
+        self._sample_barrier = sample_barrier
+        self.max_added_len = max_added_len
+        self._verify_tokenizer(backend)
+
+    @property
+    def active(self) -> bool:
+        return self._backend is not None and bool(self.safe_barriers)
+
+    def _verify_tokenizer(self, backend: Any) -> None:
+        if not self._sample_barrier:
+            self.safe_barriers.clear()
+            return
+        plain = _probe_word(backend)
+        barrier = self._sample_barrier
+        for sep in ("", " "):
+            prefix = f"{plain}{sep}"
+            tail = f"{barrier}{sep}{plain}"
+            full = f"{prefix}{tail}"
+            try:
+                e_full = backend.encode(full, add_special_tokens=False).ids
+                e_pre = backend.encode(prefix, add_special_tokens=False).ids
+                e_tail = backend.encode(tail, add_special_tokens=False).ids
+            except Exception:  # noqa: BLE001
+                self.safe_barriers.clear()
+                return
+            if list(e_pre) + list(e_tail) != list(e_full):
+                self.safe_barriers.clear()
+                return
+
+    def _extract_barriers(
+        self,
+        ids: list[int],
+        offsets: list[tuple[int, int]],
+        char_base: int,
+        tok_base: int,
+    ) -> list[tuple[int, int]]:
+        safe = self.safe_barriers
+        out: list[tuple[int, int]] = []
+        for i, (tid, (s, e)) in enumerate(zip(ids, offsets)):
+            if e > s and tid in safe:
+                out.append((char_base + s, tok_base + i))
+        return out
+
+    def _lookup_exact(self, text: str) -> list[int] | None:
+        with self._lock:
+            for idx, entry in enumerate(self._entries):
+                if entry.text == text:
+                    if idx != 0:
+                        self._entries.insert(0, self._entries.pop(idx))
+                    self.exact_hits += 1
+                    return list(entry.ids)
+        return None
+
+    def _lookup_prefix(self, text: str) -> _PrefixHit | None:
+        with self._lock:
+            best_idx = -1
+            best_lcp = 0
+            for idx, entry in enumerate(self._entries):
+                lcp = _common_prefix_len(entry.text, text)
+                if lcp >= self.min_prefix_chars and lcp > best_lcp:
+                    best_idx = idx
+                    best_lcp = lcp
+            if best_idx < 0:
+                return None
+            entry = self._entries[best_idx]
+            limit = max(0, best_lcp - self.max_added_len)
+            part = bisect.bisect_right(entry.barrier_chars, limit)
+            for bi in range(part - 1, -1, -1):
+                b_char, b_tok = entry.barriers[bi]
+                if b_tok > 0 and b_char >= self.min_prefix_chars:
+                    return _PrefixHit(
+                        cut=b_char,
+                        barrier_id=entry.ids[b_tok],
+                        lcp=best_lcp,
+                        hit_len=len(entry.text),
+                        prefix_ids=entry.ids[:b_tok],
+                        prefix_barriers=entry.barriers[:bi],
+                    )
+        return None
+
+    def _encode_suffix(
+        self, text: str, hit: _PrefixHit
+    ) -> tuple[list[int], list[tuple[int, int]]] | None:
+        enc = self._backend.encode(text[hit.cut :], add_special_tokens=False)
+        tail_ids = enc.ids
+        if not tail_ids or tail_ids[0] != hit.barrier_id:
+            return None
+        ids = hit.prefix_ids + list(tail_ids)
+        barriers = hit.prefix_barriers + self._extract_barriers(
+            tail_ids, enc.offsets, hit.cut, len(hit.prefix_ids)
+        )
+        return ids, barriers
+
+    def _encode_full(
+        self, text: str, piece_backend: Any | None
+    ) -> tuple[list[int], list[tuple[int, int]]]:
+        if piece_backend is not None and len(text) >= _PIECE_CHARS * 2:
+            bounds = [
+                0,
+                *piece_cuts(text, min(_MAX_PIECES, len(text) // _PIECE_CHARS)),
+                len(text),
+            ]
+            if len(bounds) > 2:
+                encodings = piece_backend.encode_batch(
+                    [text[a:b] for a, b in itertools.pairwise(bounds)],
+                    add_special_tokens=False,
+                )
+                ids: list[int] = []
+                barriers: list[tuple[int, int]] = []
+                tok_base = 0
+                for (a, _), enc in zip(itertools.pairwise(bounds), encodings):
+                    piece_ids = enc.ids
+                    barriers.extend(
+                        self._extract_barriers(piece_ids, enc.offsets, a, tok_base)
+                    )
+                    ids.extend(piece_ids)
+                    tok_base += len(piece_ids)
+                return ids, barriers
+        enc = self._backend.encode(text, add_special_tokens=False)
+        ids = list(enc.ids)
+        barriers = self._extract_barriers(ids, enc.offsets, 0, 0)
+        return ids, barriers
+
+    def _store(
+        self,
+        text: str,
+        ids: list[int],
+        barriers: list[tuple[int, int]],
+        replace_hint: tuple[int, int, int] | None,
+    ) -> None:
+        approx_bytes = len(text) + len(ids) * 4 + len(barriers) * 16
+        if approx_bytes > self.max_cache_bytes:
+            return
+        entry = _PrefixEntry(
+            text=text,
+            ids=ids,
+            barriers=barriers,
+            barrier_chars=[b[0] for b in barriers],
+            approx_bytes=approx_bytes,
+        )
+        with self._lock:
+            # Update matching conversation slot in place to prevent multi-turn lane thrash.
+            if replace_hint is not None:
+                cut, lcp, hit_len = replace_hint
+                if lcp * 4 >= hit_len * 3:
+                    for pos, cur in enumerate(self._entries):
+                        if len(cur.text) == hit_len and cur.text[:cut] == text[:cut]:
+                            self._entries.pop(pos)
+                            break
+            self._entries.insert(0, entry)
+            total = sum(e.approx_bytes for e in self._entries)
+            while len(self._entries) > self.max_entries or (
+                total > self.max_cache_bytes and len(self._entries) > 1
+            ):
+                old = self._entries.pop()
+                total -= old.approx_bytes
+
+    def encode(
+        self, text: str, *, piece_backend: Any | None = None
+    ) -> torch.Tensor | None:
+        if (
+            not ENV.TOKENIZE_PREFIX_CACHE.current()
+            or not self.active
+            or len(text) < self.min_cache_chars
+        ):
+            return None
+        exact = self._lookup_exact(text)
+        if exact is not None:
+            return torch.from_numpy(np.asarray(exact, dtype=np.int32))
+        hit = self._lookup_prefix(text)
+        if hit is not None:
+            spliced = self._encode_suffix(text, hit)
+            if spliced is not None:
+                ids, barriers = spliced
+                with self._lock:
+                    self.prefix_hits += 1
+                self._store(text, ids, barriers, (hit.cut, hit.lcp, hit.hit_len))
+                return torch.from_numpy(np.asarray(ids, dtype=np.int32))
+        with self._lock:
+            self.misses += 1
+        ids, barriers = self._encode_full(text, piece_backend)
+        self._store(text, ids, barriers, None)
+        return torch.from_numpy(np.asarray(ids, dtype=np.int32))
+
+
+@dataclass
+class _SegmentCacheEntry:
+    seg_keys: list[tuple[str, bool]]
+    seg_offsets: list[int]  # cumulative token count after each segment
+    ids: list[int]
+    approx_bytes: int
+
+
+class SegmentPrefixCache:
+    """Verified LRU segment-prefix cache for ``Qwen4FastChatEncoder`` segment lists.
+
+    Each ``EncodeSegment(text, allow_special)`` is encoded independently by
+    ``Qwen4FastChatEncoder.to_tokens``, so matching leading ``(text, allow_special)``
+    segments is 100% bit-exact (``KL=0.0``) across multi-turn Qwen4 conversations.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_cache_chars: int = _PREFIX_CACHE_MIN_CHARS,
+        max_entries: int = _PREFIX_CACHE_MAX_ENTRIES,
+        max_cache_bytes: int = _PREFIX_CACHE_MAX_BYTES,
+    ) -> None:
+        self.min_cache_chars = min_cache_chars
+        self.max_entries = max_entries
+        self.max_cache_bytes = max_cache_bytes
+        self._lock = threading.Lock()
+        self._entries: list[_SegmentCacheEntry] = []
+        self.exact_hits: int = 0
+        self.prefix_hits: int = 0
+        self.misses: int = 0
+
+    def encode_segments(self, encoder: Any, segments: list[Any]) -> torch.Tensor:
+        if not ENV.TOKENIZE_PREFIX_CACHE.current():
+            return encoder.to_tokens(segments)
+        non_empty = [seg for seg in segments if seg.text]
+        total_chars = sum(len(seg.text) for seg in non_empty)
+        if total_chars < self.min_cache_chars:
+            return encoder.to_tokens(segments)
+        seg_keys = [(seg.text, bool(seg.allow_special)) for seg in non_empty]
+        best_prefix_segs = 0
+        prefix_ids: list[int] = []
+        prefix_offsets: list[int] = []
+        replace_len: int | None = None
+
+        with self._lock:
+            for idx, entry in enumerate(self._entries):
+                if entry.seg_keys == seg_keys:
+                    if idx != 0:
+                        self._entries.insert(0, self._entries.pop(idx))
+                    self.exact_hits += 1
+                    return torch.from_numpy(np.asarray(entry.ids, dtype=np.int32))
+            best_idx = -1
+            for idx, entry in enumerate(self._entries):
+                limit = min(len(entry.seg_keys), len(seg_keys))
+                k = 0
+                while k < limit and entry.seg_keys[k] == seg_keys[k]:
+                    k += 1
+                if k > best_prefix_segs:
+                    best_prefix_segs = k
+                    best_idx = idx
+            if best_idx >= 0 and best_prefix_segs > 0:
+                entry = self._entries[best_idx]
+                tok_cut = entry.seg_offsets[best_prefix_segs - 1]
+                prefix_ids = entry.ids[:tok_cut]
+                prefix_offsets = entry.seg_offsets[:best_prefix_segs]
+                if best_prefix_segs * 4 >= len(entry.seg_keys) * 3:
+                    replace_len = len(entry.seg_keys)
+
+        ids = list(prefix_ids)
+        seg_offsets = list(prefix_offsets)
+        for seg in non_empty[best_prefix_segs:]:
+            ids.extend(
+                encoder.encode_segment(seg.text, allow_special=seg.allow_special)
+            )
+            seg_offsets.append(len(ids))
+
+        approx_bytes = total_chars + len(ids) * 4 + len(seg_offsets) * 16
+        with self._lock:
+            if best_prefix_segs > 0:
+                self.prefix_hits += 1
+            else:
+                self.misses += 1
+            if approx_bytes <= self.max_cache_bytes:
+                if replace_len is not None:
+                    for pos, cur in enumerate(self._entries):
+                        if (
+                            len(cur.seg_keys) == replace_len
+                            and cur.seg_keys[:best_prefix_segs]
+                            == seg_keys[:best_prefix_segs]
+                        ):
+                            self._entries.pop(pos)
+                            break
+                self._entries.insert(
+                    0,
+                    _SegmentCacheEntry(
+                        seg_keys=seg_keys,
+                        seg_offsets=seg_offsets,
+                        ids=ids,
+                        approx_bytes=approx_bytes,
+                    ),
+                )
+                total = sum(e.approx_bytes for e in self._entries)
+                while len(self._entries) > self.max_entries or (
+                    total > self.max_cache_bytes and len(self._entries) > 1
+                ):
+                    old = self._entries.pop()
+                    total -= old.approx_bytes
+        return torch.from_numpy(np.asarray(ids, dtype=np.int32))
+
+
 class TokenizeManager:
     def __init__(
         self,
@@ -228,6 +662,9 @@ class TokenizeManager:
         self._inline_system_modes: dict[str, str] = {}
         # a long prompt without auto-added special tokens is encoded in pieces in parallel where bit-exact
         self._pieces = piece_encoder(tokenizer)
+        # incremental verified PrefixCache (tessera #2690) for multi-turn prompts (KL=0.0)
+        self._prefix_cache = PrefixCache(tokenizer)
+        self._qwen4_segment_cache = SegmentPrefixCache()
 
     def warm(self) -> None:
         """Start the pieces encode's thread pool, so that the first long prompt does not."""
@@ -269,9 +706,17 @@ class TokenizeManager:
                 and explicit_special is None
             ):
                 messages, kwargs = self._prepare_chat_render(msg)
-                input_ids = self._qwen4_encoder.render_tokens(
-                    messages, msg.tools, kwargs
-                )
+                if ENV.TOKENIZE_PREFIX_CACHE.current():
+                    segments = self._qwen4_encoder.encode_from_kwargs(
+                        messages, msg.tools, kwargs
+                    )
+                    input_ids = self._qwen4_segment_cache.encode_segments(
+                        self._qwen4_encoder, segments
+                    )
+                else:
+                    input_ids = self._qwen4_encoder.render_tokens(
+                        messages, msg.tools, kwargs
+                    )
             else:
                 prompt = self.render_prompt(msg)
                 # A jinja chat template owns every special token (HF's apply_chat_template
@@ -291,12 +736,18 @@ class TokenizeManager:
                         if isinstance(bos, str) and bos and prompt.startswith(bos):
                             add_special = False
                 input_ids = (
-                    encode_pieces(self._pieces, prompt)
-                    if not add_special
-                    and isinstance(prompt, str)
-                    and self._pieces is not None
+                    self._prefix_cache.encode(prompt, piece_backend=self._pieces)
+                    if not add_special and isinstance(prompt, str)
                     else None
                 )
+                if input_ids is None:
+                    input_ids = (
+                        encode_pieces(self._pieces, prompt)
+                        if not add_special
+                        and isinstance(prompt, str)
+                        and self._pieces is not None
+                        else None
+                    )
                 if input_ids is None:
                     input_ids = self.tokenizer.encode(  # type: ignore
                         prompt, return_tensors="pt", add_special_tokens=add_special

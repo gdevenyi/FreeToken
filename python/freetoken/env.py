@@ -17,16 +17,34 @@ T = TypeVar("T")
 class EnvVar(BaseEnv, Generic[T]):
     def __init__(self, default_value: T, fn: Callable[[str], T]):
         self.value = default_value
+        self.default_value = default_value
         self.fn = fn
+        self._name: str | None = None
+        self._initial_raw: str | None = None
         super().__init__()
 
     def _init(self, name: str) -> None:
+        self._name = name
         env_value = os.getenv(name)
+        self._initial_raw = env_value
         if env_value is not None:
             try:
                 self.value = self.fn(env_value)
             except Exception:
                 pass
+
+    def current(self) -> T:
+        """Read current value, honoring runtime env updates (e.g. tests) as well as direct ``.value`` overrides."""
+        if self._name is not None:
+            raw = os.getenv(self._name)
+            if raw != self._initial_raw:
+                if raw is None:
+                    return self.default_value
+                try:
+                    return self.fn(raw)
+                except Exception:
+                    return self.default_value
+        return self.value
 
     def __bool__(self) -> bool:
         return bool(self.value)
@@ -88,6 +106,8 @@ class EnvClassSingleton:
     QSA_SELECTION_STATS = EnvInt(0)
     # max persisting L2 cache window in MiB pinned over the CUDA graph activation pool on sm_80/sm_89+ GPUs (>=16 MiB L2 cap); 0 = off
     L2_PERSIST_MB = EnvInt(32)
+    # incremental verified PrefixCache tokenizer splice at non-normalized special-token barriers (tessera #2690)
+    TOKENIZE_PREFIX_CACHE = EnvBool(True)
 
     def __new__(cls):
         # single instance
