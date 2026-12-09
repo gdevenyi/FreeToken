@@ -5,6 +5,7 @@ Hash windows are pure functions of ``req.input_ids`` + ``device_len`` (prefix hi
 
 from __future__ import annotations
 
+import mmap
 import os
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -14,12 +15,12 @@ from typing import Sequence
 import safetensors
 import torch
 
-from freetoken.mm import MM_PAD_SHIFT_VALUE, restore_placeholder
-
 from freetoken.core import Batch
 from freetoken.kernel.pinned import alloc_pinned_tensor
+from freetoken.mm import MM_PAD_SHIFT_VALUE, restore_placeholder
 from freetoken.utils import init_logger
 
+from .ple import advise_ple_hugepages, ple_thp_enabled
 from .weight import (
     _PLE_SCALE_SUFFIX,
     _PLE_SHARD_RE,
@@ -30,14 +31,116 @@ from .weight import (
 
 _IO_URING_ENV = "FREETOKEN_PLE_IO_URING"
 _SYNC_ENV = "FREETOKEN_PLE_SYNC"  # auto | wait | gate
+_ODIRECT_ENV = "FREETOKEN_PLE_ODIRECT"
+_ODIRECT_ALIGN = 4096
 
 logger = init_logger(__name__)
 
 
+def ple_odirect_enabled() -> bool:
+    """Enable O_DIRECT for PLE disk reads / loading (FREETOKEN_PLE_ODIRECT, default 1)."""
+    raw = os.getenv(_ODIRECT_ENV)
+    if raw is not None:
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    from freetoken.env import ENV
+
+    return bool(ENV.PLE_ODIRECT)
+
+
+def open_ple_fd(path: str, *, use_direct: bool | None = None) -> tuple[int, bool]:
+    """Open a PLE backing file with O_DIRECT when enabled and supported, else buffered + FADV_RANDOM."""
+    want_direct = ple_odirect_enabled() if use_direct is None else bool(use_direct)
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    o_direct = getattr(os, "O_DIRECT", 0)
+    if want_direct and o_direct:
+        try:
+            fd = os.open(path, flags | o_direct)
+            return fd, True
+        except OSError:
+            pass
+    fd = os.open(path, flags)
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_RANDOM"):
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+        except OSError:
+            pass
+    return fd, False
+
+
+def read_ple_range(
+    path: str,
+    file_offset: int,
+    nbytes: int,
+    dst: bytearray | memoryview,
+    *,
+    dest_offset: int = 0,
+    use_direct: bool | None = None,
+    drop_cache: bool = True,
+) -> tuple[int, bool]:
+    """Read ``nbytes`` at ``file_offset`` into ``dst[dest_offset:]`` using O_DIRECT (with aligned
+    bounce buffer when needed) or buffered pread + POSIX_FADV_DONTNEED fallback.
+    Returns ``(bytes_read, used_direct)``.
+    """
+    mv = memoryview(dst).cast("B")
+    if dest_offset + nbytes > len(mv):
+        raise ValueError(
+            f"destination holds {len(mv)} bytes, need {dest_offset + nbytes}"
+        )
+    if nbytes == 0:
+        return 0, False
+    fd, is_direct = open_ple_fd(path, use_direct=use_direct)
+    try:
+        if is_direct:
+            head = file_offset % _ODIRECT_ALIGN
+            aligned_off = file_offset - head
+            span = (
+                (head + nbytes + _ODIRECT_ALIGN - 1) // _ODIRECT_ALIGN
+            ) * _ODIRECT_ALIGN
+            bounce = mmap.mmap(-1, span)
+            try:
+                bmv = memoryview(bounce)
+                done = 0
+                need = head + nbytes
+                while done < need:
+                    got = os.preadv(fd, [bmv[done:span]], aligned_off + done)
+                    if got <= 0:
+                        raise OSError(
+                            f"short O_DIRECT PLE read: {done} of {need} bytes at {aligned_off}"
+                        )
+                    done += got
+                mv[dest_offset : dest_offset + nbytes] = bmv[head : head + nbytes]
+            finally:
+                bounce.close()
+        else:
+            done = 0
+            while done < nbytes:
+                chunk = os.pread(fd, nbytes - done, file_offset + done)
+                if not chunk:
+                    raise OSError(
+                        f"short buffered PLE read: {done} of {nbytes} bytes at {file_offset}"
+                    )
+                mv[dest_offset + done : dest_offset + done + len(chunk)] = chunk
+                done += len(chunk)
+            if (
+                drop_cache
+                and hasattr(os, "posix_fadvise")
+                and hasattr(os, "POSIX_FADV_DONTNEED")
+            ):
+                try:
+                    os.posix_fadvise(fd, file_offset, nbytes, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+    finally:
+        os.close(fd)
+    return nbytes, is_direct
+
+
 def _context(ids: torch.Tensor, position: int, eos: int) -> list[int]:
     """The two token ids before ``position``; eos pads past the start."""
-    return [int(ids[position - 2]) if position >= 2 else eos,
-            int(ids[position - 1]) if position >= 1 else eos]
+    return [
+        int(ids[position - 2]) if position >= 2 else eos,
+        int(ids[position - 1]) if position >= 1 else eos,
+    ]
 
 
 @dataclass(frozen=True)
@@ -83,10 +186,14 @@ def source_from_safetensors(folder: str) -> PleRowSource:
                 continue
             shard_dtype = _PLE_ST_DTYPES.get(meta["dtype"])
             if shard_dtype is None or dtype not in (None, shard_dtype):
-                raise ValueError(f"PLE shard {key} has dtype {meta['dtype']}, expected one of {sorted(_PLE_ST_DTYPES)} for every shard")
+                raise ValueError(
+                    f"PLE shard {key} has dtype {meta['dtype']}, expected one of {sorted(_PLE_ST_DTYPES)} for every shard"
+                )
             dtype = shard_dtype
             if rows and tuple(meta["shape"]) != (rows, cols):
-                raise ValueError(f"PLE shard {key} is {meta['shape']}, expected {[rows, cols]}")
+                raise ValueError(
+                    f"PLE shard {key} is {meta['shape']}, expected {[rows, cols]}"
+                )
             rows, cols = meta["shape"]
             if path not in path_idx:
                 path_idx[path] = len(paths)
@@ -96,15 +203,26 @@ def source_from_safetensors(folder: str) -> PleRowSource:
                 raise ValueError(f"duplicate PLE shard {idx} in {path}")
             shards[idx] = (path_idx[path], base + meta["data_offsets"][0])
     if sorted(shards) != list(range(len(shards))) or not shards:
-        raise ValueError(f"PLE shard indices are not contiguous 0..N-1: {sorted(shards)[:8]}")
+        raise ValueError(
+            f"PLE shard indices are not contiguous 0..N-1: {sorted(shards)[:8]}"
+        )
     if scale is None:
         if dtype is torch.float8_e4m3fn:
             raise ValueError("PLE table has no weight_scale")
         scale = torch.tensor(1.0)
     order = [shards[i] for i in range(len(shards))]
     row_bytes = cols * dtype.itemsize
-    return PleRowSource(paths, [f for f, _ in order], [b for _, b in order], rows, row_bytes, row_bytes, float(scale),
-                        row_values=cols, row_dtype=dtype)
+    return PleRowSource(
+        paths,
+        [f for f, _ in order],
+        [b for _, b in order],
+        rows,
+        row_bytes,
+        row_bytes,
+        float(scale),
+        row_values=cols,
+        row_dtype=dtype,
+    )
 
 
 def source_from_gguf(model_path: str) -> PleRowSource:
@@ -116,7 +234,17 @@ def source_from_gguf(model_path: str) -> PleRowSource:
     info = ple_table_info(model_path)
     values, rows = info.ne
     nbytes = row_bytes(info.ggml_type, values)
-    return PleRowSource([info.path], [0], [info.offset], rows, nbytes, nbytes, 1.0, info.ggml_type, values)
+    return PleRowSource(
+        [info.path],
+        [0],
+        [info.offset],
+        rows,
+        nbytes,
+        nbytes,
+        1.0,
+        info.ggml_type,
+        values,
+    )
 
 
 def resolve_row_source(model_path: str) -> PleRowSource:
@@ -150,7 +278,11 @@ class DiskRowTable:
         self._ggml_type = source.ggml_type
         self._row_bytes = source.row_bytes
         # float rows (fp8, or F32 / F16 / BF16 in a GGUF) are only cast; quantized ggml rows go through ggml
-        self._row_dtype = source.row_dtype if source.ggml_type is None else float_dtype(source.ggml_type)
+        self._row_dtype = (
+            source.row_dtype
+            if source.ggml_type is None
+            else float_dtype(source.ggml_type)
+        )
         self.dtype = dtype
         self.heads = int(hash_constants["num_ngram_heads"])
         self.scale = source.scale
@@ -179,8 +311,12 @@ class DiskRowTable:
         self._device = torch.device("cuda", torch.cuda.current_device())
         self._token_bytes = self.heads * self._row_bytes
         # allocated up front: pinned alloc inside stream capture is illegal; one replay consumes it at a time
-        self._graph_pinned = alloc_pinned_tensor(max_graph_rows * self._token_bytes, dtype=torch.uint8)
+        self._graph_pinned = alloc_pinned_tensor(
+            max_graph_rows * self._token_bytes, dtype=torch.uint8
+        )
         self._graph_pinned.zero_()  # padded decode lanes read whatever sits here
+        if ple_thp_enabled() and self._graph_pinned.numel() >= (2 << 20):
+            advise_ple_hugepages(self._graph_pinned)
         # outlives any one graph: a cache rebuild recaptures against the same pointer
         self._graph_dev = torch.empty(
             max_graph_rows * self._token_bytes, dtype=torch.uint8, device=self._device
@@ -192,12 +328,18 @@ class DiskRowTable:
         # the overlap scheduler fills batch k+1 while batch k's lookup copy may still be queued: the
         # eager staging alternates two pinned buffers, and each is rewritten only once the H2D copy
         # that last read it has run (``_eager_read[i]``, recorded right after that copy)
-        self._eager_pinned = [alloc_pinned_tensor(eager_bytes, dtype=torch.uint8) for _ in range(2)]
+        self._eager_pinned = [
+            alloc_pinned_tensor(eager_bytes, dtype=torch.uint8) for _ in range(2)
+        ]
         for buf in self._eager_pinned:
             buf.zero_()  # the warmup prefill stages nothing and reads whatever sits here
+            if ple_thp_enabled() and buf.numel() >= (2 << 20):
+                advise_ple_hugepages(buf)
         self._eager_read = [torch.cuda.Event(), torch.cuda.Event()]
         self._eager_slot = 0
-        self._eager_dev = torch.empty(eager_bytes, dtype=torch.uint8, device=self._device)
+        self._eager_dev = torch.empty(
+            eager_bytes, dtype=torch.uint8, device=self._device
+        )
         # probe picks flag-sync (graph WAITs at the consume, host fills then signals) or launch-gating
         from freetoken.kernel.row_store import probe_wait_sync
 
@@ -212,17 +354,24 @@ class DiskRowTable:
         logger.info_rank0(f"PLE disk backend: {self._store.io_backend()}, {sync}")
         self._worker = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-fill")
-            if self._wait_sync and torch.version.hip is not None else None
+            if self._wait_sync and torch.version.hip is not None
+            else None
         )
         self._pending: Future | None = None
         self._failed = False
 
-    def _fill_decode(self, histories: Sequence[Sequence[int]], bs: int, rows: int) -> None:
+    def _fill_decode(
+        self, histories: Sequence[Sequence[int]], bs: int, rows: int
+    ) -> None:
         try:
             self._readback_event.synchronize()
             tokens = self._token_readback[: bs * rows].to(torch.int64).tolist()
-            runs = [torch.tensor([*history, *tokens[i * rows : (i + 1) * rows]], dtype=torch.int64)
-                    for i, history in enumerate(histories)]
+            runs = [
+                torch.tensor(
+                    [*history, *tokens[i * rows : (i + 1) * rows]], dtype=torch.int64
+                )
+                for i, history in enumerate(histories)
+            ]
             self.fill(runs, graph=True)
         except BaseException:
             from freetoken.kernel.row_store import signal
@@ -231,7 +380,9 @@ class DiskRowTable:
             signal(self._flag)
             raise
 
-    def _start_fill(self, histories: Sequence[Sequence[int]], bs: int, rows: int) -> None:
+    def _start_fill(
+        self, histories: Sequence[Sequence[int]], bs: int, rows: int
+    ) -> None:
         @torch.inference_mode()
         def _complete() -> None:
             self._fill_decode(histories, bs, rows)
@@ -269,7 +420,11 @@ class DiskRowTable:
             pinned = self._eager_pinned[self._eager_slot]
         offset = 0
         for run in runs:
-            self._store.stage(run.data_ptr(), run.numel() - 2, pinned.data_ptr() + offset * self._token_bytes)
+            self._store.stage(
+                run.data_ptr(),
+                run.numel() - 2,
+                pinned.data_ptr() + offset * self._token_bytes,
+            )
             offset += run.numel() - 2
         self._store.flush(self._flag.data_ptr() if graph and self._wait_sync else 0)
 
@@ -281,24 +436,32 @@ class DiskRowTable:
     def _ple_context(self, ids: torch.Tensor, position: int) -> list[int]:
         if self.image_token_id is None:
             return _context(ids, position, self.eos_token_id)
-        return [self.image_token_id if t >= MM_PAD_SHIFT_VALUE else t for t in _context(ids, position, self.eos_token_id)]
+        return [
+            self.image_token_id if t >= MM_PAD_SHIFT_VALUE else t
+            for t in _context(ids, position, self.eos_token_id)
+        ]
 
     def host_fill_batch(self, batch: Batch, use_graph: bool):
         """Stage this batch's rows; returns the deferred fill for wait-sync without a worker."""
         if torch.version.hip is not None:
             self._await_pending()
             if self._failed:
-                raise RuntimeError("PLE disk table failed; recreate the engine before dispatch")
-        eos = self.eos_token_id
+                raise RuntimeError(
+                    "PLE disk table failed; recreate the engine before dispatch"
+                )
         # decode and verify: rows_per_req tokens per request on the device, the first at device_len - rows_per_req
         rows = getattr(batch, "rows_per_req", None) or 1
         # a verify step of one row per request (no drafts, --speculative-max-batch-size) is decode-shaped, not a prefill
         if batch.is_decode or batch.phase == "verify":
             reqs = list(batch.reqs)
-            histories = [self._ple_context(r.input_ids, r.device_len - rows) for r in reqs]
+            histories = [
+                self._ple_context(r.input_ids, r.device_len - rows) for r in reqs
+            ]
             if use_graph and self._wait_sync:
                 bs = batch.padded_size
-                self._token_readback[: bs * rows].copy_(batch.input_ids, non_blocking=True)
+                self._token_readback[: bs * rows].copy_(
+                    batch.input_ids, non_blocking=True
+                )
                 self._readback_event.record(torch.cuda.current_stream(self._device))
                 if self._worker is not None:
                     self._start_fill(histories, bs, rows)
@@ -310,15 +473,26 @@ class DiskRowTable:
                 return _complete
             # launch-gating: this D2H is the step's readback and orders the fill after sampling
             tokens = batch.input_ids.to("cpu").to(torch.int64).tolist()
-            runs = [torch.tensor([*history, *tokens[i * rows : (i + 1) * rows]], dtype=torch.int64)
-                    for i, history in enumerate(histories)]
+            runs = [
+                torch.tensor(
+                    [*history, *tokens[i * rows : (i + 1) * rows]], dtype=torch.int64
+                )
+                for i, history in enumerate(histories)
+            ]
             self.fill(runs, graph=use_graph)
             return None
         runs = [
-            torch.cat((
-                torch.tensor(self._ple_context(req.input_ids, req.cached_len), dtype=torch.int64),
-                self._ple_ids(req.input_ids[req.cached_len : req.device_len]).to(torch.int64),
-            ))
+            torch.cat(
+                (
+                    torch.tensor(
+                        self._ple_context(req.input_ids, req.cached_len),
+                        dtype=torch.int64,
+                    ),
+                    self._ple_ids(req.input_ids[req.cached_len : req.device_len]).to(
+                        torch.int64
+                    ),
+                )
+            )
             for req in batch.padded_reqs
         ]
         self.fill(runs, graph=False)
@@ -340,7 +514,9 @@ class DiskRowTable:
                 finally:
                     # The worker must finish before recording the event it waits on at the next fill.
                     if use_graph:
-                        self._graph_consumed.record(torch.cuda.current_stream(self._device))
+                        self._graph_consumed.record(
+                            torch.cuda.current_stream(self._device)
+                        )
             return
         yield
         # no try/finally: a failed launch leaves no WAIT pending, so the fill must not run
@@ -352,7 +528,9 @@ class DiskRowTable:
 
     # ---------------- device side (PLETableBackend protocol) ----------------
 
-    def lookup(self, row_ids: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+    def lookup(
+        self, row_ids: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
         rows = row_ids.shape[0]
         stream = torch.cuda.current_stream(self._device)
         capturing = torch.cuda.is_current_stream_capturing()
@@ -361,7 +539,9 @@ class DiskRowTable:
 
             wait_reset(stream, self._flag)
         pinned, dev = (
-            (self._graph_pinned, self._graph_dev) if capturing else (self._eager_pinned[self._eager_slot], self._eager_dev)
+            (self._graph_pinned, self._graph_dev)
+            if capturing
+            else (self._eager_pinned[self._eager_slot], self._eager_dev)
         )
         nbytes = rows * self._token_bytes
         dev[:nbytes].copy_(pinned[:nbytes], non_blocking=True)
@@ -373,7 +553,12 @@ class DiskRowTable:
         else:
             from freetoken.kernel import ggml
 
-            values = ggml.dequantize(dev[:nbytes].view(-1, self._row_bytes), self._ggml_type, self.head_dim, self.dtype)
+            values = ggml.dequantize(
+                dev[:nbytes].view(-1, self._row_bytes),
+                self._ggml_type,
+                self.head_dim,
+                self.dtype,
+            )
         if self.scale != 1.0:
             values = values * self.scale
         values = values.view(*row_ids.shape[:-1], -1)
@@ -383,4 +568,7 @@ class DiskRowTable:
         return out
 
     def prefetch(self, row_ids: torch.Tensor) -> None:
+        return None
+
+    def drop_prefetch(self) -> None:
         return None

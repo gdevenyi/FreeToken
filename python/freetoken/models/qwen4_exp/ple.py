@@ -18,7 +18,12 @@ gathers rows over UVA, optionally started early on a side stream (``PLELayer.sta
 
 from __future__ import annotations
 
+import ctypes
 import math
+import mmap
+import os
+import re
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
@@ -29,9 +34,127 @@ import torch.nn.functional as F
 from freetoken.core import get_global_ctx
 from freetoken.layers import BaseOP, LinearReplicated
 from freetoken.mm import restore_placeholder
+from freetoken.utils import init_logger
 
 from .config import PLE_CONV_STATE, PLE_NGRAM_STATE
 from .hc import GroupedPlusOneRMSNorm
+
+logger = init_logger(__name__)
+
+_MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", 14)
+_THP_SYSFS_ROOT = "/sys/kernel/mm/transparent_hugepage"
+_THP_BRACKET_RE = re.compile(r"\[([^\]]+)\]")
+_THP_WARNED = False
+
+
+def _ple_env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is not None:
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    from freetoken.env import ENV
+
+    attr = name.removeprefix("FREETOKEN_")
+    env_var = getattr(ENV, attr, None)
+    return bool(env_var) if env_var is not None else default
+
+
+def ple_fused_enabled() -> bool:
+    """Enable fused PLELayer decode/verify Triton kernel (FREETOKEN_PLE_FUSED, default 1)."""
+    return _ple_env_flag("FREETOKEN_PLE_FUSED", True)
+
+
+def ple_thp_enabled() -> bool:
+    """Enable MADV_HUGEPAGE on pinned PLE host buffers (FREETOKEN_PLE_THP, default 1)."""
+    return _ple_env_flag("FREETOKEN_PLE_THP", True)
+
+
+def _read_thp_mode(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            match = _THP_BRACKET_RE.search(fh.read())
+            return match.group(1) if match else None
+    except OSError:
+        return None
+
+
+def read_thp_policy(
+    sysfs_root: str = _THP_SYSFS_ROOT,
+) -> tuple[str | None, str | None, str | None]:
+    """Read Linux THP ``(enabled, defrag, shmem_enabled)`` active modes from sysfs."""
+    return (
+        _read_thp_mode(os.path.join(sysfs_root, "enabled")),
+        _read_thp_mode(os.path.join(sysfs_root, "defrag")),
+        _read_thp_mode(os.path.join(sysfs_root, "shmem_enabled")),
+    )
+
+
+def thp_advisable(sysfs_root: str = _THP_SYSFS_ROOT, *, is_shmem: bool = False) -> bool:
+    """True when ``madvise(MADV_HUGEPAGE)`` is supported and safe under the host THP defrag policy.
+
+    Guards against ``enabled=[never]`` (THP disabled), ``shmem_enabled=[never|deny]`` for
+    ``/dev/shm`` shared banks, and ``defrag=[always]`` (synchronous direct compaction stalls
+    when faulting multi-gigabyte tables).
+    """
+    if sys.platform != "linux":
+        return False
+    enabled, defrag, shmem_enabled = read_thp_policy(sysfs_root)
+    if enabled == "never":
+        return False
+    if defrag == "always":
+        return False
+    if is_shmem and shmem_enabled in ("never", "deny"):
+        return False
+    return enabled in ("always", "madvise")
+
+
+def advise_ple_hugepages(
+    buf: torch.Tensor | int,
+    nbytes: int | None = None,
+    *,
+    is_shmem: bool = False,
+    sysfs_root: str = _THP_SYSFS_ROOT,
+) -> bool:
+    """Advise ``MADV_HUGEPAGE`` on a pinned/mmap PLE host buffer while respecting the THP defrag guard."""
+    global _THP_WARNED
+    if not ple_thp_enabled() or not thp_advisable(sysfs_root, is_shmem=is_shmem):
+        return False
+    if isinstance(buf, torch.Tensor):
+        if buf.device.type != "cpu":
+            return False
+        addr = int(buf.data_ptr())
+        length = (
+            int(buf.numel() * buf.element_size()) if nbytes is None else int(nbytes)
+        )
+    else:
+        addr = int(buf)
+        length = int(nbytes or 0)
+    if addr == 0 or length <= 0:
+        return False
+    page_size = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
+    # Align inward to OS page boundaries so madvise never touches outside the allocation.
+    start = (addr + page_size - 1) & ~(page_size - 1)
+    end = (addr + length) & ~(page_size - 1)
+    if end <= start:
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        rc = libc.madvise(
+            ctypes.c_void_p(start),
+            ctypes.c_size_t(end - start),
+            ctypes.c_int(_MADV_HUGEPAGE),
+        )
+        if rc != 0:
+            err = ctypes.get_errno()
+            if not _THP_WARNED:
+                _THP_WARNED = True
+                logger.warning(
+                    f"PLE MADV_HUGEPAGE failed ({os.strerror(err)}); continuing with base pages"
+                )
+            return False
+        return True
+    except OSError:
+        return False
+
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
@@ -72,6 +195,8 @@ class PLETableBackend(Protocol):
 
     def prefetch(self, row_ids: torch.Tensor) -> None: ...
 
+    def drop_prefetch(self) -> None: ...
+
 
 class GpuResidentTable:
     """PLE table held whole in GPU memory; ``index_select`` oracle for the pinned-host backend."""
@@ -108,6 +233,9 @@ class GpuResidentTable:
     def prefetch(self, row_ids: torch.Tensor) -> None:
         return None
 
+    def drop_prefetch(self) -> None:
+        return None
+
 
 class ZeroTable:
     """Dummy-weight stand-in: every lookup reads zeros (dummy checkpoints ship no table)."""
@@ -131,6 +259,9 @@ class ZeroTable:
         )
 
     def prefetch(self, row_ids: torch.Tensor) -> None:
+        return None
+
+    def drop_prefetch(self) -> None:
         return None
 
 
@@ -202,7 +333,16 @@ class PinnedUVATable:
         else:
             self._table_ptr = int(weight.data_ptr())
             self._stream = None
-        self._staging: torch.Tensor | None = None
+        if ple_thp_enabled() and weight.numel() * weight.element_size() >= (2 << 20):
+            advise_ple_hugepages(weight)
+        # 2-in-flight double-buffered eager staging (zero host sync between resident prefill chunks)
+        self._staging: list[torch.Tensor | None] = [None, None]
+        self._staging_slot = 0
+        self._staging_done = (
+            [torch.cuda.Event(), torch.cuda.Event()]
+            if self._device.type == "cuda"
+            else None
+        )
         self._graph_staging: dict[int, torch.Tensor] = {}
         self._pending: tuple[torch.Tensor, torch.Tensor] | None = None
 
@@ -220,12 +360,17 @@ class PinnedUVATable:
                 )
                 self._graph_staging[rows] = buf
             return buf
-        buf = self._staging
+        slot = self._staging_slot
+        self._staging_slot ^= 1
+        if self._staging_done is not None and self._stream is not None:
+            # Order the side-stream overwrite after the compute stream finished consuming this slot.
+            self._stream.wait_event(self._staging_done[slot])
+        buf = self._staging[slot]
         if buf is None or buf.shape[0] < rows:
             buf = torch.empty(
                 (rows, self.head_dim), dtype=self.dtype, device=self._device
             )
-            self._staging = buf
+            self._staging[slot] = buf
         return buf[:rows]
 
     def _gather(self, row_ids: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
@@ -268,6 +413,8 @@ class PinnedUVATable:
     def prefetch(self, row_ids: torch.Tensor) -> None:
         if self._stream is None or row_ids.numel() == 0:
             return
+        if self._pending is not None:
+            self.drop_prefetch()
         dst = self._stage(row_ids.numel())
         self._stream.wait_stream(torch.cuda.current_stream(self._device))
         if not torch.cuda.is_current_stream_capturing():
@@ -275,6 +422,12 @@ class PinnedUVATable:
         with torch.cuda.stream(self._stream):
             self._gather(row_ids, dst)
         self._pending = (row_ids, dst)
+
+    def drop_prefetch(self) -> None:
+        """Join and discard any pending side-stream prefetch (called on aborted forwards)."""
+        pending, self._pending = self._pending, None
+        if pending is not None and self._stream is not None:
+            torch.cuda.current_stream(self._device).wait_stream(self._stream)
 
     def lookup(
         self, row_ids: torch.Tensor, out: torch.Tensor | None = None
@@ -287,6 +440,14 @@ class PinnedUVATable:
             rows = pending[1]
         else:
             rows = self._gather(row_ids, self._stage(row_ids.numel()))
+        if (
+            self._staging_done is not None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            used_slot = self._staging_slot ^ 1
+            self._staging_done[used_slot].record(
+                torch.cuda.current_stream(self._device)
+            )
         rows = rows.view(*row_ids.shape[:-1], -1)
         if out is None:
             return rows
@@ -715,6 +876,8 @@ class PLELayer(BaseOP):
             f"PLE conv history {self.state_len} exceeds CHUNK_SIZE {CHUNK_SIZE}"
         )
         self._pending: tuple[PLEMetadata, torch.Tensor] | None = None
+        self._prefill_idx_host: list[torch.Tensor | None] = [None, None]
+        self._prefill_idx_parity = 0
 
     def start_prefetch(self, batch: Batch, meta: PLEMetadata | None = None) -> None:
         """Hash this forward's n-grams and start the table gather on the side stream."""
@@ -723,6 +886,13 @@ class PLELayer(BaseOP):
         row_ids = self.ple_embedding.row_ids(meta)
         self._pending = (meta, row_ids)
         self.ple_embedding.table.prefetch(row_ids)
+
+    def drop_prefetch(self) -> None:
+        """Clear any pending prefetch state on this layer and its table backend."""
+        self._pending = None
+        table = getattr(self.ple_embedding, "_table", None)
+        if table is not None and hasattr(table, "drop_prefetch"):
+            table.drop_prefetch()
 
     def forward(
         self,
@@ -744,8 +914,55 @@ class PLELayer(BaseOP):
             row_ids = self.ple_embedding.row_ids(meta)
 
         embeddings = self.ple_embedding.table.lookup(row_ids).to(R.dtype)
-        key = self.norm_key.forward(self.key_proj.forward(embeddings))
+        key_raw = self.key_proj.forward(embeddings)
         value = self.value_proj.forward(embeddings)
+        states = conv_states if conv_states is not None else self._conv_state_slab(R)
+        fla = getattr(batch, "fla_metadata", None)
+
+        if (
+            ple_fused_enabled()
+            and R.is_cuda
+            and (meta.is_decode or meta.is_verify)
+            and (fla is None or fla.track_boundary_row is None)
+        ):
+            bs = int(meta.state_slots.numel())
+            rows = R.shape[0] // bs if bs > 0 else 0
+            from freetoken.kernel.triton.ple_fused import (
+                can_use_ple_fused,
+                ple_fused_decode_verify,
+            )
+
+            if (
+                bs > 0
+                and R.shape[0] == bs * rows
+                and can_use_ple_fused(self.hidden_size, rows)
+            ):
+                verify_hist = None
+                if meta.is_verify:
+                    handler = get_global_ctx().linear_state_pool.verify_handler(
+                        PLE_CONV_STATE
+                    )
+                    verify_hist = handler.history[self.layer_id]
+                return ple_fused_decode_verify(
+                    key_raw=key_raw,
+                    value=value,
+                    R=R,
+                    w_key=self.norm_key.weight,
+                    w_query=self.norm_query.weight,
+                    w_conv=self.norm_conv.weight,
+                    conv_w=self.conv1d.weight,
+                    states=states,
+                    state_slots=meta.state_slots,
+                    hc_count=self.hc_count,
+                    hidden_size=self.hidden_size,
+                    dilation=self.dilation,
+                    eps=self.norm_key.eps,
+                    is_verify=meta.is_verify,
+                    verify_history=verify_hist,
+                    fresh_slots=meta.fresh_slots,
+                )
+
+        key = self.norm_key.forward(key_raw)
         query = self.norm_query.forward(R)
         from freetoken.models.config import verify_invariant_enabled
 
@@ -763,9 +980,7 @@ class PLELayer(BaseOP):
             ) / math.sqrt(self.hidden_size)
             gate = torch.sigmoid(gate.sign() * gate.abs().clamp_min(1e-6).sqrt())
         gated = (gate * value.unsqueeze(-2)).flatten(-2)
-        states = conv_states if conv_states is not None else self._conv_state_slab(R)
         x = self.norm_conv.forward(gated)
-        fla = getattr(batch, "fla_metadata", None)
         if fla is not None and fla.track_boundary_row is not None:
             self._write_track_snapshot(states, x, fla)
         return gated + self._short_conv(x, meta, states)
@@ -898,9 +1113,22 @@ class PLELayer(BaseOP):
                 ((base + counts).unsqueeze(1) + span).reshape(-1),
             ]
         )
-        if torch.cuda.is_available():
-            packed = packed.pin_memory()
-        packed = packed.to(device, non_blocking=True)
+        if device.type == "cuda" and torch.cuda.is_available():
+            # Reusable double-buffered pinned host staging avoids per-chunk cudaHostAlloc stalls.
+            n_total = int(packed.numel())
+            slot = self._prefill_idx_parity
+            self._prefill_idx_parity ^= 1
+            host = self._prefill_idx_host[slot]
+            if host is None or host.numel() < n_total:
+                host = torch.empty(
+                    max(n_total, 4096), dtype=torch.int64, pin_memory=True
+                )
+                self._prefill_idx_host[slot] = host
+            staged = host[:n_total]
+            staged.copy_(packed)
+            packed = staged.to(device, non_blocking=True)
+        else:
+            packed = packed.to(device)
         n_out, n_state = out_index.numel(), len(lens) * state_len
         return (
             packed[:n_out],
@@ -1003,7 +1231,12 @@ __all__ = [
     "PLETableBackend",
     "PinnedUVATable",
     "ZeroTable",
+    "advise_ple_hugepages",
     "build_ple_metadata",
     "derive_ngram_hash_constants",
+    "ple_fused_enabled",
+    "ple_thp_enabled",
+    "read_thp_policy",
     "short_conv_reference",
+    "thp_advisable",
 ]

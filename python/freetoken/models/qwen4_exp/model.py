@@ -16,6 +16,7 @@ left to the next mix, which applies it with its own norm (``layer.combine`` appl
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -26,13 +27,24 @@ from freetoken.layers.fp8_dynamic import Fp8ParallelLMHead
 from freetoken.models.blocks import BaseLLMModel, embed_input_ids
 from freetoken.models.config import fp8_dense_scale, fp8_lmhead_scale
 from freetoken.models.qwen3_vl.vision import Qwen3VLVisionModel, QwenVLVisionMixin
-from freetoken.utils import nvtx_annotate
+from freetoken.utils import maybe_run_parallel, nvtx_annotate
 
-from .attention import Qwen4ExpAttention
+from .attention import QSAAttentionInputs, Qwen4ExpAttention
 from .config import PLE_NGRAM_STATE, use_fp8_dense, use_fp8_lmhead, use_int8_dense
 from .hc import GatedResidual
 from .moe import Qwen4ExpMoE
-from .ple import PLELayer
+from .ple import PLELayer, advise_ple_hugepages, ple_thp_enabled
+
+
+def last_chunk_crop_enabled() -> bool:
+    """Enable last-chunk prefill crop before final-layer o_proj/MoE (FREETOKEN_LAST_CHUNK_CROP, default 1)."""
+    raw = os.getenv("FREETOKEN_LAST_CHUNK_CROP")
+    if raw is not None:
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    from freetoken.env import ENV
+
+    return bool(ENV.LAST_CHUNK_CROP)
+
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
@@ -109,6 +121,66 @@ class Qwen4ExpDecoderLayer(BaseOP):
         _hidden, block_input, _inject = self.attn_hyper_connection.mix(hidden, pending)
         self.self_attn.forward_kv_only(block_input, batch)
 
+    @nvtx_annotate("Layer_{}_CROPPED", layer_id_field="_layer_id")
+    def forward_cropped(
+        self,
+        hidden: torch.Tensor,
+        batch: Batch,
+        pending: tuple[torch.Tensor, torch.Tensor] | None,
+        crop_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """Final-layer last-chunk prefill crop (llama.cpp 4c0ad42e6): updates KV/index state for all
+        tokens, then crops to ``crop_indices`` BEFORE ``o_proj`` and ``MoE`` so only last-token
+        rows pay final-layer output projection, MoE, and TP AllReduce."""
+        if self.ple is not None:
+            if pending is not None:
+                hidden = self.attn_hyper_connection.combine(hidden, *pending)
+                pending = None
+            hidden = hidden + self.ple.forward(hidden, batch)
+        hidden, block_input, inject = self.attn_hyper_connection.mix(hidden, pending)
+        attn_op = self.self_attn
+        backend = get_global_ctx().attn_backend
+        fused_gate = getattr(backend, "supports_fused_output_gate", False)
+        backend.qsa_plan(attn_op.layer_id, batch)
+        stream, events = attn_op._side_stream_and_events(block_input.device)
+        index, qkv = maybe_run_parallel(
+            lambda: attn_op.indexer.forward(block_input),
+            lambda: attn_op.qkv_proj.forward(block_input),
+            *events,
+            stream,
+        )
+        attn = QSAAttentionInputs(
+            qkv,
+            attn_op._local_num_q,
+            attn_op._local_num_kv,
+            attn_op.q_norm.weight,
+            attn_op.k_norm.weight,
+            attn_op.q_norm.eps,
+        )
+        q, gate = backend.qsa_prepare(attn, index, attn_op.layer_id, batch)
+        indices = backend.qsa_select(attn_op.layer_id, batch)
+        if fused_gate:
+            gated = backend.qsa_attend(
+                q,
+                indices,
+                attn_op.layer_id,
+                batch,
+                output_gate=gate.view(-1, attn_op._local_num_q, attn_op.head_dim),
+            ).reshape(-1, attn_op._local_qo_dim)
+        else:
+            o = backend.qsa_attend(q, indices, attn_op.layer_id, batch)
+            gated = o.reshape(-1, attn_op._local_qo_dim) * torch.sigmoid(gate)
+
+        # Crop to final-token rows before o_proj, mlp_hyper_connection, and MoE.
+        gated_c = gated.index_select(0, crop_indices)
+        hidden_c = hidden.index_select(0, crop_indices)
+        inject_c = inject.index_select(0, crop_indices)
+        block_output_c = attn_op.o_proj.forward(gated_c)
+        hidden_c, block_input_c, inject_c = self.mlp_hyper_connection.mix(
+            hidden_c, (block_output_c, inject_c)
+        )
+        return hidden_c, (self.mlp.forward_parts(block_input_c), inject_c)
+
     @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
     def forward(
         self,
@@ -184,6 +256,7 @@ class Qwen4ExpModel(BaseOP):
             if hidden.shape[0] <= 256
             else hidden.repeat(1, self.hc_count)
         )
+        orig_t = hidden.shape[0]
         meta = None
         if self._ple:
             from .ple import build_ple_metadata, commit_ngram_context
@@ -197,6 +270,7 @@ class Qwen4ExpModel(BaseOP):
         wanted = features.wanted_layers if features is not None else ()
         layers = self.layers.op_list
         last_idx = len(layers) - 1
+        ctx = get_global_ctx()
         kv_only_last = (
             batch.is_prefill
             and getattr(batch, "kld", None) is None
@@ -207,39 +281,72 @@ class Qwen4ExpModel(BaseOP):
             and (features is None or not getattr(features, "needs_final_hidden", True))
             and not layers[last_idx]._is_linear
             and layers[last_idx].ple is None
-            and hasattr(get_global_ctx().attn_backend, "qsa_store_kv_only")
+            and hasattr(ctx.attn_backend, "qsa_store_kv_only")
         )
+        crop_indices: torch.Tensor | None = None
+        if (
+            last_chunk_crop_enabled()
+            and batch.is_prefill
+            and not kv_only_last
+            and getattr(batch, "kld", None) is None
+            and features is None
+            and not layers[last_idx]._is_linear
+            and layers[last_idx].ple is None
+            and ctx.attn_backend is not None
+            and hasattr(layers[last_idx].self_attn, "o_proj")
+            and hasattr(layers[last_idx].self_attn, "qkv_proj")
+            and hasattr(layers[last_idx].self_attn, "indexer")
+            and getattr(batch, "attn_metadata", None) is not None
+            and hasattr(batch.attn_metadata, "get_last_indices")
+            and batch.size > 0
+        ):
+            cand = batch.attn_metadata.get_last_indices(batch.size)
+            if 0 < cand.numel() < orig_t:
+                crop_indices = cand.to(device=hidden.device, dtype=torch.long)
         if self.tap_via_attn_mix:
             assert last_idx not in wanted, "the last layer has no next layer to tap"
         pending = None
-        for i, layer in enumerate(layers):
-            if i == last_idx and kv_only_last:
-                layer.forward_kv_only(hidden, batch, pending)
-                break
-            if self.tap_via_attn_mix:
-                hidden, pending = layer.forward(
-                    hidden, batch, features if i - 1 in wanted else None, pending
-                )
-                continue
-            hidden, pending = layer.forward(hidden, batch, None, pending)
-            if i in wanted:
-                hidden, pending = layer.combine(hidden, pending), None
-                features.layer_output(i, hidden, num_streams=self.hc_count)
+        try:
+            for i, layer in enumerate(layers):
+                if i == last_idx and kv_only_last:
+                    layer.forward_kv_only(hidden, batch, pending)
+                    break
+                if i == last_idx and crop_indices is not None:
+                    hidden, pending = layer.forward_cropped(
+                        hidden, batch, pending, crop_indices
+                    )
+                    break
+                if self.tap_via_attn_mix:
+                    hidden, pending = layer.forward(
+                        hidden, batch, features if i - 1 in wanted else None, pending
+                    )
+                    continue
+                hidden, pending = layer.forward(hidden, batch, None, pending)
+                if i in wanted:
+                    hidden, pending = layer.combine(hidden, pending), None
+                    features.layer_output(i, hidden, num_streams=self.hc_count)
+        finally:
+            if self._ple:
+                for ple in self._ple:
+                    ple.drop_prefetch()
         if meta is not None and meta.is_verify:
             # the commit rolls the context by the accepted rows only
-            get_global_ctx().linear_state_pool.verify_handler(PLE_NGRAM_STATE).stash(
-                meta
-            )
+            ctx.linear_state_pool.verify_handler(PLE_NGRAM_STATE).stash(meta)
         elif meta is not None:
             # single writer: the layers only read the context, so a second PLE layer's
             # prefetch sees the un-rolled window
             commit_ngram_context(meta, getattr(batch, "fla_metadata", None))
         if kv_only_last:
             return torch.zeros(
-                (hidden.shape[0], self.embed_tokens.embedding_dim),
+                (orig_t, self.embed_tokens.embedding_dim),
                 dtype=hidden.dtype,
                 device=hidden.device,
             )
+        if crop_indices is not None:
+            cropped = self.hyper_connection_mixer.mix(hidden, pending)[1]
+            out = cropped.new_zeros((orig_t, self.embed_tokens.embedding_dim))
+            out.index_copy_(0, crop_indices, cropped)
+            return out
         if features is not None:
             if pending is not None:
                 hidden, pending = layers[-1].combine(hidden, pending), None
@@ -372,6 +479,7 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
 
         ple_device = ple_layers[0].ple_embedding.layer_multipliers.device
         ple_kwargs = {
+            "pin": False,
             "device": ple_device if ple_device.type == "cuda" else None,
             "tp_cpu_group": getattr(engine_config, "tp_cpu_group", None)
             or try_get_tp_cpu_group(),
@@ -397,6 +505,17 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
             table = load_ple_table(
                 engine_config.model_path, self._config.qwen4_args, **ple_kwargs
             )
+        # Advise MADV_HUGEPAGE before cudaHostRegister locks PFNs into GPU page tables.
+        if ple_thp_enabled():
+            tp_grp = ple_kwargs["tp_cpu_group"]
+            is_shmem = bool(
+                tp_grp is not None
+                and torch.distributed.is_initialized()
+                and torch.distributed.get_world_size(tp_grp) > 1
+            )
+            advise_ple_hugepages(table.bank.tensor, is_shmem=is_shmem)
+        if torch.cuda.is_available():
+            table.bank.pin()
         self._ple_table = table  # owns the pinned HostBank; keep it alive
         for ple in ple_layers:
             ple.ple_embedding.attach_table(
@@ -444,4 +563,5 @@ __all__ = [
     "Qwen4ExpForConditionalGeneration",
     "Qwen4ExpModel",
     "build_linear_mixer",
+    "last_chunk_crop_enabled",
 ]
