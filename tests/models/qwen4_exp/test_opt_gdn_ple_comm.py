@@ -104,7 +104,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 def test_env_toggles_and_defaults(monkeypatch):
     expected_defaults = {
         "GDN_DEFERRED_COMMIT": True,
-        "FLA_AUTOTUNE_SM89": True,
+        "FLA_AUTOTUNE_SM89": False,
         "GDN_HIGH_SM_SPLIT": True,
         "PLE_FUSED": True,
         "PLE_THP": True,
@@ -121,7 +121,7 @@ def test_env_toggles_and_defaults(monkeypatch):
 
     # Helpers respect defaults when env vars are unset
     assert gdn_deferred_commit_enabled() is True
-    assert fla_autotune_sm89_enabled() is True
+    assert fla_autotune_sm89_enabled() is False
     assert gdn_high_sm_split_enabled() is True
     assert ple_fused_enabled() is True
     assert ple_thp_enabled() is True
@@ -132,7 +132,7 @@ def test_env_toggles_and_defaults(monkeypatch):
 
     # Dynamic override ON/OFF
     monkeypatch.setenv("FREETOKEN_GDN_DEFERRED_COMMIT", "0")
-    monkeypatch.setenv("FREETOKEN_FLA_AUTOTUNE_SM89", "0")
+    monkeypatch.setenv("FREETOKEN_FLA_AUTOTUNE_SM89", "1")
     monkeypatch.setenv("FREETOKEN_GDN_HIGH_SM_SPLIT", "0")
     monkeypatch.setenv("FREETOKEN_PLE_FUSED", "0")
     monkeypatch.setenv("FREETOKEN_PLE_THP", "0")
@@ -142,7 +142,7 @@ def test_env_toggles_and_defaults(monkeypatch):
     monkeypatch.setenv("FREETOKEN_PCIE_AR_FUSED_NORM", "1")
 
     assert gdn_deferred_commit_enabled() is False
-    assert fla_autotune_sm89_enabled() is False
+    assert fla_autotune_sm89_enabled() is True
     assert gdn_high_sm_split_enabled() is False
     assert ple_fused_enabled() is False
     assert ple_thp_enabled() is False

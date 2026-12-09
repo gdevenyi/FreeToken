@@ -46,8 +46,8 @@ def _env_flag(name: str, default: bool) -> bool:
 
 
 def fla_autotune_sm89_enabled() -> bool:
-    """Enable SM89-tuned FLA Triton autotune in l2norm/chunk_o (FREETOKEN_FLA_AUTOTUNE_SM89, default 1)."""
-    return _env_flag("FREETOKEN_FLA_AUTOTUNE_SM89", True)
+    """Enable SM89-tuned FLA Triton autotune in l2norm/chunk_o (FREETOKEN_FLA_AUTOTUNE_SM89, default 0)."""
+    return _env_flag("FREETOKEN_FLA_AUTOTUNE_SM89", False)
 
 
 def gdn_high_sm_split_enabled() -> bool:

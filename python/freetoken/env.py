@@ -189,7 +189,8 @@ class EnvClassSingleton:
 
     # GDN linear-attention optimizations (P0 #7)
     GDN_DEFERRED_COMMIT = EnvBool(True)
-    FLA_AUTOTUNE_SM89 = EnvBool(True)
+    # Opt-in SM89 FLA Triton autotune (off by default: autotune keys on sequence length T and stalls fresh lengths)
+    FLA_AUTOTUNE_SM89 = EnvBool(False)
     GDN_HIGH_SM_SPLIT = EnvBool(True)
 
     # PLE n-gram & last-chunk prefill optimizations (P0 #10, #11b)
