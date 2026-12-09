@@ -13,7 +13,8 @@ from freetoken.kernel.fla.index import (
 )
 from freetoken.kernel.fla.op import exp, safe_exp
 from freetoken.kernel.fla.utils import (
-    autotune_cache_kwargs,
+    gdn_high_sm_split_enabled,
+    get_sm_count_safe,
     is_nvidia_hopper,
 )
 
@@ -22,31 +23,32 @@ CHUNK_SIZE = 64
 GDN_CHUNK_H_BV = int(os.getenv("SGLANG_GDN_CHUNK_H_BV", "32"))
 GDN_CHUNK_H_NUM_WARPS = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_WARPS", "4"))
 GDN_CHUNK_H_NUM_STAGES = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES", "2"))
+HIGH_SM_MIN_COUNT = 80
 
 
-@triton.autotune(
-    # Single hardcoded config. The kernel writes ht (final state) back into
-    # initial_state in-place; with multiple configs, triton's autotune benchmark
-    # phase invokes the kernel many times for timing and corrupts the cache pool,
-    # producing silently wrong output on the first user request. Restoring via
-    # `restore_value=["initial_state"]` works for unit tests but OOMs on
-    # production-scale models (e.g. Kimi-Linear-48B at default mem_fraction)
-    # because cloning the cache pool for each benchmark exceeds available memory.
-    # NT_BUCKET is kept in the autotune key for forward-compatibility (allows
-    # future per-bucket configs once the kernel is refactored to write final
-    # state to a separate output buffer). The env knobs keep this single-config
-    # property while allowing model/hardware-local validation of the selected
-    # tile without corrupting the state pool through multi-config autotune.
-    configs=[
-        triton.Config(
-            {"BV": GDN_CHUNK_H_BV},
-            num_warps=GDN_CHUNK_H_NUM_WARPS,
-            num_stages=GDN_CHUNK_H_NUM_STAGES,
-        )
-    ],
-    key=["H", "K", "V", "BT", "USE_GK", "NT_BUCKET"],
-    **autotune_cache_kwargs,
-)
+def select_chunk_h_bv(V: int, N: int, H: int, sm_count: int) -> int:
+    """Select BV tile size for chunk_delta_h without multi-config autotune (which corrupts
+    in-place initial_state). On high-SM GPUs (>=80 SMs, e.g. 142-SM sm_89 RTX 6000 Ada)
+    with TP=2 halved Hv where BV=32 under-fills SMs, split V into TILE_S=16 tiles
+    (project-maya 723bf8d6) to double CTA parallelism while keeping K-reductions bitwise
+    identical."""
+    explicit_bv = os.getenv("SGLANG_GDN_CHUNK_H_BV")
+    if explicit_bv:
+        return int(explicit_bv)
+    if (
+        gdn_high_sm_split_enabled()
+        and sm_count >= HIGH_SM_MIN_COUNT
+        and V >= 32
+        and V % 16 == 0
+        and (triton.cdiv(V, 32) * N * H) < sm_count
+    ):
+        return 16
+    return GDN_CHUNK_H_BV
+
+
+# No multi-config @triton.autotune here: the kernel mutates initial_state in place,
+# so Triton benchmark replays would corrupt the live GDN state pool. BV is chosen
+# deterministically per launch via select_chunk_h_bv().
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
@@ -361,8 +363,10 @@ def chunk_gated_delta_rule_fwd_h(
 
     v_new = torch.empty_like(u) if save_new_value else None
 
-    def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), N * H)
+    dev_idx = k.device.index if k.is_cuda and k.device.index is not None else 0
+    sm_count = get_sm_count_safe(dev_idx) if k.is_cuda else -1
+    bv = select_chunk_h_bv(V, N, H, sm_count)
+    grid = (triton.cdiv(V, bv), N * H)
 
     use_track_state = (
         initial_state is not None
@@ -389,6 +393,7 @@ def chunk_gated_delta_rule_fwd_h(
         K=K,
         V=V,
         BT=BT,
+        BV=bv,
         USE_G=g is not None,
         USE_GK=gk is not None,
         USE_INITIAL_STATE=initial_state is not None,
@@ -397,5 +402,7 @@ def chunk_gated_delta_rule_fwd_h(
         IS_VARLEN=cu_seqlens is not None,
         USE_TRACK_STATE=use_track_state,
         NT_BUCKET=(0 if NT <= 32 else (1 if NT <= 128 else 2)),
+        num_warps=GDN_CHUNK_H_NUM_WARPS,
+        num_stages=GDN_CHUNK_H_NUM_STAGES,
     )
     return h, v_new

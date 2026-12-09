@@ -237,6 +237,7 @@ class LinearStatePool:
     def to_host(self, src: int, dst: int) -> None:
         """Copy device slot ``src`` into bank slot ``dst`` (the caller then frees ``src``). Each layer row
         is contiguous on both sides, so every copy is a plain memcpy and no temporary is made."""
+        self.flush_deferred([src])
         if not self._host_wht_q8:
             self.host_copies.to_host(
                 [
@@ -268,6 +269,7 @@ class LinearStatePool:
 
     def from_host(self, src: int, dst: int) -> None:
         """Copy bank slot ``src`` into device slot ``dst``, on the caller's (engine) stream after ``fence_host_copies``."""
+        self.discard_deferred([dst])
         if not self._host_wht_q8:
             self.host_copies.from_host(
                 [
@@ -344,6 +346,7 @@ class LinearStatePool:
         """Restore the free-list to all non-padding slots. Idle-only: the caller (e.g. a
         CacheManager rebuild that discards the tree owning donated snapshots) must guarantee no
         running request holds a slot, otherwise live state would be handed out twice."""
+        self.discard_deferred(None)
         self._free_slots = list(range(1, self._num_slots))
 
     def rebuild(self, num_slots: int) -> None:
@@ -355,6 +358,7 @@ class LinearStatePool:
         live/snapshot state is dropped, so the caller must guarantee no running request
         holds a slot and the radix tree owning donated snapshots is discarded too.
         """
+        self.discard_deferred(None)
         n_layers, _, local_conv_dim, km1 = self.conv_states.shape
         _, _, local_v_heads, key_head_dim, value_head_dim = self.recurrent_states.shape
         conv_dtype, rec_dtype = self.conv_states.dtype, self.recurrent_states.dtype
@@ -376,6 +380,8 @@ class LinearStatePool:
         self.slot_states = self._alloc_slot_states(num_slots)
         self._num_slots = num_slots
         self._free_slots = list(range(1, num_slots))
+        if self.verify_scratch is not None:
+            self.verify_scratch.on_pool_rebuild(num_slots)
         self.reclaim_all_host_slots()  # the bank keeps its geometry; its tree is discarded too
 
     def free(self, slots) -> None:
@@ -384,10 +390,12 @@ class LinearStatePool:
             slots = slots.flatten().tolist()
         elif isinstance(slots, int):
             slots = [slots]
+        self.discard_deferred(slots)
         self._free_slots.extend(int(s) for s in slots)
 
     def clear_slots(self, slots) -> None:
         """Zero conv + recurrent state at ``slots`` across all linear layers (fresh sequence)."""
+        self.discard_deferred(slots)
         if isinstance(slots, (list, tuple)):
             slots = torch.as_tensor(slots, dtype=torch.long, device=self._device)
         self.conv_states[:, slots] = 0
@@ -398,6 +406,8 @@ class LinearStatePool:
     def copy_from(self, src: int, dst: int) -> None:
         """Copy a whole-sequence snapshot (conv + recurrent, all layers) from slot ``src`` to
         ``dst``. Used for COW-on-restore (donated snapshot -> fresh live slot)."""
+        self.flush_deferred([src])
+        self.discard_deferred([dst])
         self.conv_states[:, dst].copy_(self.conv_states[:, src])
         self.recurrent_states[:, dst].copy_(self.recurrent_states[:, src])
         for t in self.slot_states.values():
@@ -413,14 +423,32 @@ class LinearStatePool:
         return self.conv_states[self._local_index[layer_id], table_idx]
 
     def recurrent_state(self, layer_id: int, table_idx: int) -> torch.Tensor:
+        self.flush_deferred([table_idx])
         return self.recurrent_states[self._local_index[layer_id], table_idx]
 
     def reset(self, table_idx: int) -> None:
         """Zero a slot across all linear layers (new request takes this table_idx)."""
+        self.discard_deferred([table_idx])
         self.conv_states[:, table_idx].zero_()
         self.recurrent_states[:, table_idx].zero_()
         for spec in self._slot_specs:
             self.slot_states[spec.name][:, table_idx] = spec.fill_value
+
+    def has_deferred(self) -> bool:
+        """True if any slot has a deferred GDN spec-verify commit awaiting replay."""
+        return self.verify_scratch is not None and self.verify_scratch.has_pending()
+
+    def flush_deferred(self, slots=None) -> int:
+        """Materialize pending deferred GDN commits into ``recurrent_states`` (all slots if ``slots`` is None)."""
+        if self.verify_scratch is None or not self.verify_scratch.has_pending():
+            return 0
+        return self.verify_scratch.flush(self, slots)
+
+    def discard_deferred(self, slots=None) -> int:
+        """Drop pending deferred GDN commits without replaying (for slots being freed/reset/overwritten)."""
+        if self.verify_scratch is None or not self.verify_scratch.has_pending():
+            return 0
+        return self.verify_scratch.discard(slots)
 
     @property
     def num_linear_layers(self) -> int:
@@ -453,12 +481,7 @@ class LinearStatePool:
         """Advance live slot slots[i] over verify row i's first counts[i] tokens."""
         self.verify_scratch.commit(self, slots, counts)
         if slots and self._verify_handlers:
-            index = torch.tensor(
-                [slots, counts],
-                dtype=torch.int64,
-                pin_memory=self._device.type == "cuda",
-            )
-            index = index.to(self._device, non_blocking=True)
+            index = self.verify_scratch.stage_handler_index(slots, counts)
             for handler in self._verify_handlers.values():
                 handler.commit(self, *index)
 
@@ -473,33 +496,244 @@ class LinearStatePool:
         return int(per)
 
 
+def _normalize_slots(slots) -> list[int]:
+    if isinstance(slots, torch.Tensor):
+        return [int(s) for s in slots.flatten().tolist()]
+    if isinstance(slots, int):
+        return [int(slots)]
+    return [int(s) for s in slots]
+
+
 class LinearVerifyScratch:
     """Per-row scratch of a GDN verify: each row's recurrence inputs and conv window, keyed by verify-batch row.
 
     The verify leaves the live recurrent state untouched and rolls the live conv window as if every row were
-    accepted; ``commit`` replays the accepted rows into the recurrent state and restores the conv window that ends
-    at the last accepted row. Dense and indexed by batch row, never by pool slot.
+    accepted. Under ``FREETOKEN_GDN_DEFERRED_COMMIT=1`` (default), ``commit`` records the accepted
+    ``(row, count, bank)`` per slot and folds the replay into the start of the NEXT verify step (1 state
+    read + 1 write instead of 2 reads + 1 write, dropping the standalone ``gdn_state_replay`` launch),
+    automatically flushing before prefill, plain decode, copy/checkpoint, host demotion, or slot read.
+    All host->device commit metadata uses reusable double-buffered pinned staging (zero per-step
+    ``pin_memory=True`` allocations).
     """
 
     def __init__(self, pool: LinearStatePool, max_bs: int, rows_per_req: int) -> None:
-        num_layers, _, hv, k_dim, v_dim = pool.recurrent_states.shape
+        from freetoken.kernel.fla.utils import gdn_deferred_commit_enabled
+
+        num_layers, num_slots, hv, k_dim, v_dim = pool.recurrent_states.shape
         _, _, conv_dim, km1 = pool.conv_states.shape
         hk = pool._local_k_heads
         device = pool.recurrent_states.device
-        rows = (num_layers, max_bs, rows_per_req)
+        self._device = device
+        self._is_cuda = device.type == "cuda"
+        self._max_bs = max(1, int(max_bs))
+        self._rows_per_req = int(rows_per_req)
+        self._deferred_capable = gdn_deferred_commit_enabled()
+        num_banks = 2 if self._deferred_capable else 1
+        stash_prefix = (
+            (num_layers, num_banks, self._max_bs, rows_per_req)
+            if self._deferred_capable
+            else (num_layers, self._max_bs, rows_per_req)
+        )
         f32 = dict(dtype=torch.float32, device=device)
         self.stash = (
-            torch.zeros(*rows, hk, k_dim, **f32),
-            torch.zeros(*rows, hv, v_dim, **f32),
-            torch.zeros(*rows, hv, **f32),
-            torch.zeros(*rows, hv, **f32),
+            torch.zeros(*stash_prefix, hk, k_dim, **f32),
+            torch.zeros(*stash_prefix, hv, v_dim, **f32),
+            torch.zeros(*stash_prefix, hv, **f32),
+            torch.zeros(*stash_prefix, hv, **f32),
         )
         self.conv_window = torch.zeros(
-            (*rows, conv_dim, km1), dtype=pool.conv_states.dtype, device=device
+            (num_layers, self._max_bs, rows_per_req, conv_dim, km1),
+            dtype=pool.conv_states.dtype,
+            device=device,
         )
 
+        # Reusable double-buffered pinned host + device staging for commit metadata
+        self._meta_cap = self._max_bs
+        self._meta_host = [
+            torch.empty(3 * self._meta_cap, dtype=torch.int32, pin_memory=self._is_cuda)
+            for _ in range(2)
+        ]
+        self._meta_dev = torch.empty(
+            3 * self._meta_cap, dtype=torch.int32, device=device
+        )
+        self._meta_parity = 0
+
+        self._handler_cap = self._max_bs
+        self._handler_host = [
+            torch.empty(
+                2 * self._handler_cap, dtype=torch.int64, pin_memory=self._is_cuda
+            )
+            for _ in range(2)
+        ]
+        self._handler_dev = torch.empty(
+            2 * self._handler_cap, dtype=torch.int64, device=device
+        )
+        self._handler_parity = 0
+
+        # Deferred commit state: slot -> (row, count, bank)
+        self._pending: dict[int, tuple[int, int, int]] = {}
+        self._write_bank = 0
+        self._ctrl_parity = 0
+        self._alloc_deferred_ctrl(num_slots)
+
+    def _alloc_deferred_ctrl(self, num_slots: int) -> None:
+        if not self._deferred_capable:
+            self._ctrl_master = None
+            self._ctrl_host = None
+            self._ctrl_dev = None
+            self.deferred_meta = None
+            self.write_bank = None
+            return
+        ctrl_len = num_slots * 3 + 1
+        self._ctrl_master = torch.zeros(ctrl_len, dtype=torch.int32)
+        self._ctrl_host = [
+            torch.zeros(ctrl_len, dtype=torch.int32, pin_memory=self._is_cuda)
+            for _ in range(2)
+        ]
+        self._ctrl_dev = torch.zeros(ctrl_len, dtype=torch.int32, device=self._device)
+        self.deferred_meta = self._ctrl_dev[:-1].view(num_slots, 3)
+        self.write_bank = self._ctrl_dev[-1:]
+
+    def on_pool_rebuild(self, num_slots: int) -> None:
+        self._pending.clear()
+        self._write_bank = 0
+        self._alloc_deferred_ctrl(num_slots)
+
+    @property
+    def deferred_active(self) -> bool:
+        from freetoken.kernel.fla.utils import gdn_deferred_commit_enabled
+
+        return self._deferred_capable and gdn_deferred_commit_enabled()
+
+    def has_pending(self) -> bool:
+        return bool(self._pending)
+
+    def _sync_ctrl(self) -> None:
+        if (
+            self._ctrl_dev is None
+            or self._ctrl_host is None
+            or self._ctrl_master is None
+        ):
+            return
+        p = self._ctrl_parity
+        self._ctrl_parity ^= 1
+        self._ctrl_host[p].copy_(self._ctrl_master)
+        self._ctrl_dev.copy_(self._ctrl_host[p], non_blocking=self._is_cuda)
+
+    def _ensure_meta_cap(self, n: int) -> None:
+        if n <= self._meta_cap:
+            return
+        cap = max(n, self._meta_cap * 2)
+        self._meta_cap = cap
+        self._meta_host = [
+            torch.empty(3 * cap, dtype=torch.int32, pin_memory=self._is_cuda)
+            for _ in range(2)
+        ]
+        self._meta_dev = torch.empty(3 * cap, dtype=torch.int32, device=self._device)
+
+    def _stage_meta(
+        self, rows: list[int], slots: list[int], counts: list[int]
+    ) -> torch.Tensor:
+        """Stage int32 [3, n] commit metadata via double-buffered pinned host memory."""
+        n = len(slots)
+        self._ensure_meta_cap(n)
+        p = self._meta_parity
+        self._meta_parity ^= 1
+        host_flat = self._meta_host[p][: 3 * n]
+        h_np = host_flat.numpy()
+        h_np[0:n] = rows
+        h_np[n : 2 * n] = slots
+        h_np[2 * n : 3 * n] = counts
+        dev_flat = self._meta_dev[: 3 * n]
+        dev_flat.copy_(host_flat, non_blocking=self._is_cuda)
+        return dev_flat.view(3, n)
+
+    def stage_handler_index(self, slots: list[int], counts: list[int]) -> torch.Tensor:
+        """Stage int64 [2, n] verify-handler commit index via double-buffered pinned memory."""
+        n = len(slots)
+        if n > self._handler_cap:
+            cap = max(n, self._handler_cap * 2)
+            self._handler_cap = cap
+            self._handler_host = [
+                torch.empty(2 * cap, dtype=torch.int64, pin_memory=self._is_cuda)
+                for _ in range(2)
+            ]
+            self._handler_dev = torch.empty(
+                2 * cap, dtype=torch.int64, device=self._device
+            )
+        p = self._handler_parity
+        self._handler_parity ^= 1
+        host_flat = self._handler_host[p][: 2 * n]
+        h_np = host_flat.numpy()
+        h_np[0:n] = slots
+        h_np[n : 2 * n] = counts
+        dev_flat = self._handler_dev[: 2 * n]
+        dev_flat.copy_(host_flat, non_blocking=self._is_cuda)
+        return dev_flat.view(2, n)
+
     def input_stash(self, li: int) -> tuple:
+        if self._deferred_capable and not self.deferred_active:
+            return tuple(t[li, self._write_bank] for t in self.stash)
         return tuple(t[li] for t in self.stash)
+
+    def flush(self, pool: LinearStatePool, slots=None) -> int:
+        """Replay pending deferred GDN commits into ``pool.recurrent_states``."""
+        if not self._pending:
+            return 0
+        from freetoken.kernel.fla import gdn_state_replay
+
+        if slots is None:
+            target = list(self._pending.keys())
+        else:
+            want = set(_normalize_slots(slots))
+            target = [s for s in self._pending if s in want]
+        if not target:
+            return 0
+
+        by_bank: dict[int, tuple[list[int], list[int], list[int]]] = {}
+        for s in target:
+            row, cnt, bank = self._pending.pop(s)
+            rows_b, slots_b, counts_b = by_bank.setdefault(bank, ([], [], []))
+            rows_b.append(row)
+            slots_b.append(s)
+            counts_b.append(cnt)
+            if self._ctrl_master is not None:
+                base = s * 3
+                self._ctrl_master[base] = 0
+                self._ctrl_master[base + 1] = 0
+                self._ctrl_master[base + 2] = 0
+
+        for bank, (rows_b, slots_b, counts_b) in by_bank.items():
+            meta = self._stage_meta(rows_b, slots_b, counts_b)
+            gdn_state_replay(pool.recurrent_states, self.stash, meta, bank=bank)
+        self._sync_ctrl()
+        return len(target)
+
+    def discard(self, slots=None) -> int:
+        """Clear pending deferred GDN entries without replaying (slot freed/reset/overwritten)."""
+        if not self._pending:
+            return 0
+        if slots is None:
+            dropped = len(self._pending)
+            self._pending.clear()
+            if self._ctrl_master is not None:
+                self._ctrl_master[:-1].zero_()
+                self._sync_ctrl()
+            return dropped
+        want = set(_normalize_slots(slots))
+        dropped = 0
+        for s in want:
+            if s in self._pending:
+                del self._pending[s]
+                dropped += 1
+                if self._ctrl_master is not None:
+                    base = s * 3
+                    self._ctrl_master[base] = 0
+                    self._ctrl_master[base + 1] = 0
+                    self._ctrl_master[base + 2] = 0
+        if dropped:
+            self._sync_ctrl()
+        return dropped
 
     def commit(
         self, pool: LinearStatePool, slots: list[int], counts: list[int]
@@ -510,15 +744,42 @@ class LinearVerifyScratch:
         if not slots:
             return
         rows = list(range(len(slots)))
-        meta = torch.tensor(
-            [rows, slots, counts],
-            dtype=torch.int32,
-            pin_memory=pool.recurrent_states.is_cuda,
-        )
-        meta = meta.to(pool.recurrent_states.device, non_blocking=True)
-        gdn_state_replay(pool.recurrent_states, self.stash, meta)
+        meta = self._stage_meta(rows, slots, counts)
         row_idx, slot_idx, count = meta.long()
         pool.conv_states[:, slot_idx] = self.conv_window[:, row_idx, count - 1]
+
+        if not self.deferred_active:
+            if self._pending:
+                self.flush(pool)
+            bank = self._write_bank if self._deferred_capable else 0
+            gdn_state_replay(pool.recurrent_states, self.stash, meta, bank=bank)
+            return
+
+        # Deferred commit: the verify forward that just finished wrote to cur_bank and
+        # already replayed any prior pending commit for every slot in `slots`. Flush any
+        # pending slot NOT in `slots` before cur_bank's opposite bank is reused next step.
+        cur_bank = self._write_bank
+        slot_set = set(slots)
+        missed = [s for s in self._pending if s not in slot_set]
+        if missed:
+            self.flush(pool, missed)
+
+        assert self._ctrl_master is not None
+        for row_i, s, c in zip(rows, slots, counts):
+            s_i = int(s)
+            c_i = int(c)
+            if s_i <= 0 or c_i <= 0:
+                self._pending.pop(s_i, None)
+                continue
+            self._pending[s_i] = (row_i, c_i, cur_bank)
+            base = s_i * 3
+            self._ctrl_master[base] = row_i
+            self._ctrl_master[base + 1] = c_i
+            self._ctrl_master[base + 2] = cur_bank
+
+        self._write_bank = 1 - cur_bank
+        self._ctrl_master[-1] = self._write_bank
+        self._sync_ctrl()
 
 
 class _HostCopies:
@@ -715,12 +976,20 @@ def state_pool_bytes(config, num_slots: int | None = None) -> int:
 
 def verify_scratch_bytes(config, rows_per_req: int) -> int:
     """Bytes of the LinearVerifyScratch the engine builds for verify batches of ``rows_per_req`` rows per request (0 when it is 1)."""
+    from freetoken.kernel.fla.utils import gdn_deferred_commit_enabled
+
     group = config.model_config.linear_attention_group()
     if group is None or rows_per_req <= 1:
         return 0
     n_layers, conv_dim, hv, hk = _linear_local_dims(group, config.tp_info.size)
     rows = n_layers * config.max_running_req * rows_per_req
-    stash = rows * (hk * group.key_head_dim + hv * group.value_head_dim + 2 * hv) * 4
+    num_banks = 2 if gdn_deferred_commit_enabled() else 1
+    stash = (
+        num_banks
+        * rows
+        * (hk * group.key_head_dim + hv * group.value_head_dim + 2 * hv)
+        * 4
+    )
     window = rows * conv_dim * (group.conv_kernel_dim - 1) * config.dtype.itemsize
     handlers = sum(
         spec.verify.nbytes(

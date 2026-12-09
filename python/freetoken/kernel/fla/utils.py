@@ -34,6 +34,43 @@ autotune_cache_kwargs = (
 )
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is not None:
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    from freetoken.env import ENV
+
+    attr = name.removeprefix("FREETOKEN_")
+    env_var = getattr(ENV, attr, None)
+    return bool(env_var) if env_var is not None else default
+
+
+def fla_autotune_sm89_enabled() -> bool:
+    """Enable SM89-tuned FLA Triton autotune in l2norm/chunk_o (FREETOKEN_FLA_AUTOTUNE_SM89, default 1)."""
+    return _env_flag("FREETOKEN_FLA_AUTOTUNE_SM89", True)
+
+
+def gdn_high_sm_split_enabled() -> bool:
+    """Enable TILE_S=16 high-SM grid split for sm_89 TP=2 halved Hv (FREETOKEN_GDN_HIGH_SM_SPLIT, default 1)."""
+    return _env_flag("FREETOKEN_GDN_HIGH_SM_SPLIT", True)
+
+
+def gdn_deferred_commit_enabled() -> bool:
+    """Enable deferred GDN spec-verify commit (FREETOKEN_GDN_DEFERRED_COMMIT, default 1)."""
+    return _env_flag("FREETOKEN_GDN_DEFERRED_COMMIT", True)
+
+
+@lru_cache(maxsize=None)
+def get_sm_count_safe(device_index: int = 0) -> int:
+    """Return GPU SM count without warning spam on CPU-only hosts (-1 if unavailable)."""
+    if not torch.cuda.is_available():
+        return -1
+    try:
+        return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+    except Exception:
+        return -1
+
+
 @lru_cache(maxsize=1)
 def check_environments():
     """
@@ -343,9 +380,9 @@ if torch_release >= (2, 4):
         return device_torch_lib.device(index)
 
 else:
-    assert (
-        device == "cuda"
-    ), "Only cuda device is supported for PyTorch version < 2.4.0."
+    assert device == "cuda", (
+        "Only cuda device is supported for PyTorch version < 2.4.0."
+    )
     autocast_custom_fwd = device_torch_lib.amp.custom_fwd
     autocast_custom_bwd = device_torch_lib.amp.custom_bwd
 

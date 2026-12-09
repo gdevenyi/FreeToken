@@ -10,22 +10,34 @@ import triton.language as tl
 
 from freetoken.kernel.fla.index import prepare_chunk_indices
 from freetoken.kernel.fla.op import exp, safe_exp
-from freetoken.kernel.fla.utils import check_shared_mem, is_nvidia_hopper
+from freetoken.kernel.fla.utils import (
+    autotune_cache_kwargs,
+    check_shared_mem,
+    fla_autotune_sm89_enabled,
+    is_nvidia_hopper,
+)
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
 
+# SM89 (100 KiB SMEM/SM) tuned config set (exllamav3 f9979baf), including the
+# exact baseline (BK=128, BV=64, nw=4, ns=2) so autotune never regresses.
+_CHUNK_O_AUTOTUNE_CONFIGS = [
+    triton.Config({"BK": 128, "BV": 64}, num_warps=4, num_stages=2),
+    triton.Config({"BK": 128, "BV": 64}, num_warps=4, num_stages=3),
+    triton.Config({"BK": 128, "BV": 64}, num_warps=8, num_stages=2),
+    triton.Config({"BK": 64, "BV": 64}, num_warps=4, num_stages=2),
+    triton.Config({"BK": 64, "BV": 64}, num_warps=4, num_stages=3),
+    triton.Config({"BK": 64, "BV": 64}, num_warps=8, num_stages=2),
+    triton.Config({"BK": 64, "BV": 128}, num_warps=8, num_stages=2),
+    triton.Config({"BK": 32, "BV": 32}, num_warps=2, num_stages=3),
+]
+if check_shared_mem("ada"):
+    _CHUNK_O_AUTOTUNE_CONFIGS.append(
+        triton.Config({"BK": 128, "BV": 128}, num_warps=8, num_stages=3)
+    )
 
-# @triton.autotune(
-#     configs=[
-#         triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
-#         for BK in BKV_LIST
-#         for BV in BKV_LIST
-#         for num_warps in NUM_WARPS
-#         for num_stages in [2, 3, 4]
-#     ],
-#     key=["H", "K", "V", "BT"],
-# )
+
 @triton.jit(do_not_specialize=["T"])
 def chunk_fwd_kernel_o(
     q,
@@ -53,12 +65,14 @@ def chunk_fwd_kernel_o(
 
     if IS_VARLEN:
         i_tg = i_t
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
-            chunk_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int32)
+        i_n, i_t = (
+            tl.load(chunk_indices + i_t * 2).to(tl.int32),
+            tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
+        )
+        bos, eos = (
+            tl.load(cu_seqlens + i_n).to(tl.int32),
+            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+        )
         T = eos - bos
         NT = tl.cdiv(T, BT)
     else:
@@ -123,6 +137,13 @@ def chunk_fwd_kernel_o(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), boundary_check=(0, 1))
 
 
+chunk_fwd_kernel_o_autotuned = triton.autotune(
+    configs=_CHUNK_O_AUTOTUNE_CONFIGS,
+    key=["H", "K", "V", "BT"],
+    **autotune_cache_kwargs,
+)(chunk_fwd_kernel_o)
+
+
 def chunk_fwd_o(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -148,27 +169,48 @@ def chunk_fwd_o(
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), NT, B * H)
 
-    chunk_fwd_kernel_o[grid](
-        q,
-        k,
-        v,
-        h,
-        g,
-        o,
-        cu_seqlens,
-        chunk_indices,
-        scale,
-        T=T,
-        H=H,
-        Hg=Hg,
-        K=K,
-        V=V,
-        BT=BT,
-        BK=128,
-        BV=64,
-        USE_G=g is not None,
-        IS_VARLEN=cu_seqlens is not None,
-        num_warps=4,
-        num_stages=2,
-    )
+    if fla_autotune_sm89_enabled():
+        chunk_fwd_kernel_o_autotuned[grid](
+            q,
+            k,
+            v,
+            h,
+            g,
+            o,
+            cu_seqlens,
+            chunk_indices,
+            scale,
+            T=T,
+            H=H,
+            Hg=Hg,
+            K=K,
+            V=V,
+            BT=BT,
+            USE_G=g is not None,
+            IS_VARLEN=cu_seqlens is not None,
+        )
+    else:
+        chunk_fwd_kernel_o[grid](
+            q,
+            k,
+            v,
+            h,
+            g,
+            o,
+            cu_seqlens,
+            chunk_indices,
+            scale,
+            T=T,
+            H=H,
+            Hg=Hg,
+            K=K,
+            V=V,
+            BT=BT,
+            BK=128,
+            BV=64,
+            USE_G=g is not None,
+            IS_VARLEN=cu_seqlens is not None,
+            num_warps=4,
+            num_stages=2,
+        )
     return o

@@ -369,10 +369,13 @@ class GatedDeltaNet(BaseOP):
             # Fused fla decode kernel: gating + in-kernel l2norm + recurrent update +
             # per-request state read/write-by-index, all in one kernel (no gather/scatter,
             # no clone, no external l2norm). q/k stay at num_k_heads (kernel handles GQA).
-            # A verify only reads the live state and stashes each row's inputs; LinearVerifyScratch.commit replays the accepted rows into it.
+            # A verify reads live state (folding any deferred prior verify commit in-kernel),
+            # and stashes this step's inputs for deferred/eager commit.
             from freetoken.kernel.fla import fused_sigmoid_gating_delta_rule_update
 
             verify = batch.phase == "verify"
+            if not verify and pool.has_deferred():
+                pool.flush_deferred()
             if verify:
                 mixed = self._conv_verify(conv_in, fla, pool)
             else:
@@ -383,6 +386,8 @@ class GatedDeltaNet(BaseOP):
             q = qf.reshape(1, total, nk, self.head_k_dim).to(dtype)
             k = kf.reshape(1, total, nk, self.head_k_dim).to(dtype)
             v = vf.reshape(1, total, nv, self.head_v_dim).to(dtype)
+            scratch = fla.verify_scratch if verify else None
+            use_deferred = scratch is not None and scratch.deferred_active
             core_out = fused_sigmoid_gating_delta_rule_update(
                 A_log=self.A_log,
                 a=a,
@@ -399,12 +404,16 @@ class GatedDeltaNet(BaseOP):
                 use_qk_l2norm_in_kernel=True,
                 cu_seqlens=fla.cu_seqlens,
                 disable_state_update=verify,
-                input_stash=fla.verify_scratch.input_stash(li) if verify else None,
+                input_stash=scratch.input_stash(li) if scratch is not None else None,
                 ba_fold=None if ba_weight is None else (hidden_states, ba_weight),
+                deferred_meta=scratch.deferred_meta if use_deferred else None,
+                write_bank=scratch.write_bank if use_deferred else None,
             )[0]  # [total, num_v, V]
         else:
             from freetoken.kernel.fla import chunk_gated_delta_rule
 
+            if pool.has_deferred():
+                pool.flush_deferred()
             mixed = self._conv_prefill(
                 conv_in, pool, fla.cu_seqlens, fla.cache_indices, fla.has_initial_state
             )

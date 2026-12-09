@@ -17,8 +17,27 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.fla.utils import gdn_high_sm_split_enabled, get_sm_count_safe
+
 # the strip FOLD_BA sums the b and a dots over; part of their summation order, so fixed
 _BA_BLOCK = 512
+HIGH_SM_MIN_COUNT = 80
+
+
+def select_gdn_decode_bv(V: int, N: int, HV: int, sm_count: int) -> int:
+    """Select BV tile width for GDN decode/verify; splits V into TILE_S=16 on high-SM GPUs
+    (>=80 SMs, e.g. 142-SM sm_89 RTX 6000 Ada) when TP=2 halved Hv under-fills SMs."""
+    base_bv = min(triton.next_power_of_2(V), 32)
+    if (
+        gdn_high_sm_split_enabled()
+        and sm_count >= HIGH_SM_MIN_COUNT
+        and base_bv == 32
+        and V >= 32
+        and V % 16 == 0
+        and (triton.cdiv(V, 32) * N * HV) < sm_count
+    ):
+        return 16
+    return base_bv
 
 
 @triton.jit
@@ -65,6 +84,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     stash_v,
     stash_g,
     stash_beta,
+    deferred_meta,
+    write_bank,
     # the b|a projection (FOLD_BA): its input [tokens, HIDDEN] bf16 with unit inner stride, its weight [2 * HV, HIDDEN]
     # bf16 (the b rows, then the a rows), and where the b|a it computed is written, [tokens, 2 * HV] bf16 (STORE_BA)
     ba_x,
@@ -96,6 +117,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     CACHE_INTERMEDIATE_STATES: tl.constexpr = False,
     HAS_EAGLE_TREE_CUSTOM_ATTN_MASK: tl.constexpr = False,
     STASH_INPUTS: tl.constexpr = False,
+    DEFERRED_COMMIT: tl.constexpr = False,
+    STASH_ROWS: tl.constexpr = 1,
     FOLD_BA: tl.constexpr = False,
     STORE_BA: tl.constexpr = False,
     HIDDEN: tl.constexpr = 1,
@@ -161,6 +184,33 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 + o_k[:, None]
             )
             b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
+            if DEFERRED_COMMIT:
+                if idx > 0:
+                    d_row = tl.load(deferred_meta + idx * 3).to(tl.int64)
+                    d_cnt = tl.load(deferred_meta + idx * 3 + 1)
+                    d_bank = tl.load(deferred_meta + idx * 3 + 2).to(tl.int64)
+                    if d_cnt > 0:
+                        d_tok0 = (d_bank * STASH_ROWS + d_row) * cache_steps
+                        dp_k = stash_k + (d_tok0 * H + i_h) * K + o_k
+                        dp_v = stash_v + (d_tok0 * HV + i_hv) * V + o_v
+                        dp_g = stash_g + d_tok0 * HV + i_hv
+                        dp_beta = stash_beta + d_tok0 * HV + i_hv
+                        for _ in range(0, d_cnt):
+                            db_k = tl.load(dp_k, mask=mask_k, other=0)
+                            db_v = tl.load(dp_v, mask=mask_v, other=0)
+                            db_g = tl.load(dp_g)
+                            db_beta = tl.load(dp_beta)
+                            b_h *= tl.exp(db_g)
+                            db_v -= tl.sum(b_h * db_k[:, None], 0)
+                            db_v *= db_beta
+                            b_h += db_k[:, None] * db_v[None, :]
+                            dp_k += H * K
+                            dp_v += HV * V
+                            dp_g += HV
+                            dp_beta += HV
+                        b_h_c = b_h.to(p_h0.dtype.element_ty)
+                        tl.store(p_h0, b_h_c, mask=mask_h)
+                        b_h = b_h_c.to(tl.float32)
 
     # Preload tree attention data if needed
     if HAS_EAGLE_TREE_CUSTOM_ATTN_MASK:
@@ -181,8 +231,12 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         cache_idx = tl.load(intermediate_state_indices + i_n)
 
     if STASH_INPUTS:
-        # the stash is indexed by batch row
-        tok0 = i_n.to(tl.int64) * cache_steps
+        # the stash is indexed by batch row (and bank parity when DEFERRED_COMMIT is active)
+        if DEFERRED_COMMIT:
+            w_bank = tl.load(write_bank).to(tl.int64)
+            tok0 = (w_bank * STASH_ROWS + i_n.to(tl.int64)) * cache_steps
+        else:
+            tok0 = i_n.to(tl.int64) * cache_steps
         ps_k = stash_k + (tok0 * H + i_h) * K + o_k
         ps_v = stash_v + (tok0 * HV + i_hv) * V + o_v
         ps_g = stash_g + tok0 * HV + i_hv
@@ -359,6 +413,8 @@ def fused_sigmoid_gating_delta_rule_update(
     retrieve_parent_token: Optional[torch.Tensor] = None,
     input_stash: Optional[tuple] = None,
     ba_fold: Optional[tuple] = None,
+    deferred_meta: Optional[torch.Tensor] = None,
+    write_bank: Optional[torch.Tensor] = None,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -415,7 +471,10 @@ def fused_sigmoid_gating_delta_rule_update(
         # Using stride()[-2] covers GDN [T, HV] and KDA layouts ([T, HV*K] / [B, T, HV*K]).
         stride_a = a.stride()[-2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
+    dev_idx = k.device.index if k.is_cuda and k.device.index is not None else 0
+    sm_count = get_sm_count_safe(dev_idx) if k.is_cuda else -1
+    BK = triton.next_power_of_2(K)
+    BV = select_gdn_decode_bv(V, N, HV, sm_count)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
     num_stages = 3
@@ -448,12 +507,23 @@ def fused_sigmoid_gating_delta_rule_update(
         else 0
     )
     stash_k = stash_v = stash_g = stash_beta = None
+    deferred_commit = deferred_meta is not None and write_bank is not None
+    stash_rows = 1
     if input_stash is not None:
         assert not is_kda
         stash_k, stash_v, stash_g, stash_beta = input_stash
         assert all(t.dtype == torch.float32 and t.is_contiguous() for t in input_stash)
-        assert stash_k.shape[2:] == (H, K) and stash_v.shape[2:] == (HV, V)
-        cache_stride_steps = stash_k.shape[1]
+        if deferred_commit:
+            assert stash_k.ndim == 5 and stash_k.shape[0] == 2
+            assert stash_k.shape[3:] == (H, K) and stash_v.shape[3:] == (HV, V)
+            assert deferred_meta.dtype == torch.int32 and deferred_meta.is_contiguous()
+            assert write_bank.dtype == torch.int32 and write_bank.numel() == 1
+            stash_rows = stash_k.shape[1]
+            cache_stride_steps = stash_k.shape[2]
+        else:
+            assert stash_k.shape[2:] == (H, K) and stash_v.shape[2:] == (HV, V)
+            stash_rows = stash_k.shape[0]
+            cache_stride_steps = stash_k.shape[1]
 
     fused_sigmoid_gating_delta_rule_update_kernel[grid](
         A_log=A_log,
@@ -479,6 +549,8 @@ def fused_sigmoid_gating_delta_rule_update(
         stash_v=stash_v,
         stash_g=stash_g,
         stash_beta=stash_beta,
+        deferred_meta=deferred_meta,
+        write_bank=write_bank,
         ba_x=ba_x,
         ba_w=ba_w,
         ba_out=ba_out,
@@ -506,6 +578,8 @@ def fused_sigmoid_gating_delta_rule_update(
         CACHE_INTERMEDIATE_STATES=intermediate_states_buffer is not None,
         HAS_EAGLE_TREE_CUSTOM_ATTN_MASK=retrieve_parent_token is not None,
         STASH_INPUTS=input_stash is not None,
+        DEFERRED_COMMIT=deferred_commit and input_stash is not None,
+        STASH_ROWS=stash_rows,
         FOLD_BA=ba_fold is not None,
         STORE_BA=ba_out is not None,
         HIDDEN=hidden,
@@ -517,7 +591,7 @@ def fused_sigmoid_gating_delta_rule_update(
     return o
 
 
-@triton.jit(do_not_specialize=["R"])
+@triton.jit(do_not_specialize=["R", "bank"])
 def gdn_state_replay_kernel(
     state,
     stash_k,
@@ -526,6 +600,8 @@ def gdn_state_replay_kernel(
     stash_beta,
     meta,
     R,
+    bank,
+    NUM_BANKS: tl.constexpr,
     ROWS: tl.constexpr,
     STEPS: tl.constexpr,
     SLOTS: tl.constexpr,
@@ -560,7 +636,7 @@ def gdn_state_replay_kernel(
         )
         b_h = tl.zeros([BK, BV], dtype=tl.float32)
         b_h += tl.load(p_h, mask=mask_h, other=0).to(tl.float32)
-        tok = (i_l * ROWS + row) * STEPS
+        tok = ((i_l * NUM_BANKS + bank.to(tl.int64)) * ROWS + row) * STEPS
         p_k = stash_k + (tok * H + i_h) * K + o_k
         p_v = stash_v + (tok * HV + i_hv) * V + o_v
         p_g = stash_g + tok * HV + i_hv
@@ -581,23 +657,72 @@ def gdn_state_replay_kernel(
         tl.store(p_h, b_h.to(p_h.dtype.element_ty), mask=mask_h)
 
 
+def _gdn_state_replay_cpu(
+    state: torch.Tensor,
+    input_stash: tuple,
+    meta: torch.Tensor,
+    bank: int = 0,
+) -> None:
+    """Pure-PyTorch CPU reference of gdn_state_replay_kernel (op-for-op identical recurrence)."""
+    stash_k, stash_v, stash_g, stash_beta = input_stash
+    L, _, HV, K, V = state.shape
+    is_banked = stash_k.ndim == 6
+    H = stash_k.shape[4 if is_banked else 3]
+    ratio = HV // H
+    rows_l = meta[0].tolist()
+    slots_l = meta[1].tolist()
+    counts_l = meta[2].tolist()
+    for row, slot, n in zip(rows_l, slots_l, counts_l):
+        if slot < 0 or n <= 0:
+            continue
+        for li in range(L):
+            # Pool stores [V, K] raw inner layout (state[li, slot] shaped [HV, K, V] viewed as [HV, V, K]).
+            h = state[li, slot].view(HV, V, K).float()
+            for t in range(n):
+                if is_banked:
+                    kt = stash_k[li, bank, row, t].float()
+                    vt = stash_v[li, bank, row, t].float()
+                    gt = stash_g[li, bank, row, t].float()
+                    bt = stash_beta[li, bank, row, t].float()
+                else:
+                    kt = stash_k[li, row, t].float()
+                    vt = stash_v[li, row, t].float()
+                    gt = stash_g[li, row, t].float()
+                    bt = stash_beta[li, row, t].float()
+                k_exp = kt.repeat_interleave(ratio, dim=0)  # [HV, K]
+                h = h * torch.exp(gt).view(HV, 1, 1)
+                proj = (h * k_exp.unsqueeze(1)).sum(dim=-1)  # [HV, V]
+                delta = (vt - proj) * bt.unsqueeze(-1)
+                h = h + delta.unsqueeze(-1) * k_exp.unsqueeze(1)
+            state[li, slot].copy_(h.to(state.dtype).view(HV, K, V))
+
+
 def gdn_state_replay(
     state: torch.Tensor,
     input_stash: tuple,
     meta: torch.Tensor,
+    *,
+    bank: int = 0,
 ) -> None:
     """Advance live GDN states in place over each committed row's first n stashed verify tokens, every layer in one launch.
 
     ``state`` is the pool slab [L, slots, HV, K, V] fp32 ([V, K] raw inner layout, as the fused kernel addresses it);
-    ``input_stash`` holds [L, rows, steps, ...] buffers the verify filled; ``meta`` is int32 [3, R]: verify row, live
-    slot (-1 skips), token count. BV and num_warps match the verify launch so the state equals the verify's bit for bit.
+    ``input_stash`` holds [L, rows, steps, ...] or double-buffered [L, 2, rows, steps, ...] buffers the verify filled;
+    ``meta`` is int32 [3, R]: verify row, live slot (-1 skips), token count.
     """
     stash_k, stash_v, stash_g, stash_beta = input_stash
     L, slots, HV, K, V = state.shape
-    _, rows, steps, H, _ = stash_k.shape
+    if stash_k.ndim == 6:
+        _, num_banks, rows, steps, H, _ = stash_k.shape
+    else:
+        num_banks = 1
+        _, rows, steps, H, _ = stash_k.shape
     R = meta.shape[1]
     assert state.is_contiguous() and meta.dtype == torch.int32 and meta.is_contiguous()
     if R == 0:
+        return
+    if not state.is_cuda:
+        _gdn_state_replay_cpu(state, input_stash, meta, bank=bank)
         return
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
     # rows and layers x heads on separate grid axes, as SGLang's ReplaySSM fold lays them out: one axis holds at most 65535 programs
@@ -609,6 +734,8 @@ def gdn_state_replay(
         stash_beta,
         meta,
         R,
+        int(bank),
+        NUM_BANKS=num_banks,
         ROWS=rows,
         STEPS=steps,
         SLOTS=slots,
