@@ -183,29 +183,64 @@ def fused_experts_nvfp4(
     tw = topk_weights.reshape(-1).contiguous()
     num_valid = topk_ids.numel()
 
-    cache = torch.empty(M * top_k * max(two_i, H), device=dev, dtype=dt)
-    ic1 = cache[: M * top_k * two_i].view(M, top_k, two_i)
-    nvfp4_moe.prefill_gemm(
+    ic2 = torch.empty((M * top_k, inter), device=dev, dtype=dt)
+    ic2_view = ic2.view(M, top_k, inter)
+    if nvfp4_moe.sm89_fused_swiglu_eligible(
         hidden_states,
         gate_up_packed,
         gate_up_scale,
-        gate_up_global,
-        ic1,
-        tw,
-        sorted_ids,
-        expert_ids,
-        ntpp,
-        num_valid,
-        top_k,
+        ic2_view,
+        activation,
         apply_router_weight_on_input,
         cfg,
-    )
-    ic2 = torch.empty((M * top_k, inter), device=dev, dtype=dt)
-    gated_act_and_mul(
-        activation, ic1.view(-1, two_i), ic2, alpha=act_alpha, limit=act_limit
-    )
-    # the gate_up output is dead after the activation, so the down output reuses its storage
-    ic3 = cache[: M * top_k * H].view(M, top_k, H)
+    ):
+        # Fused sm_89 gate_up + gated activation writes ic2 directly, skipping ic1 allocation and gated_act_and_mul.
+        gated_cfg = {
+            **cfg,
+            "GATED": True,
+            "ACT": activation,
+            "ACT_ALPHA": act_alpha,
+            "ACT_LIMIT": act_limit,
+        }
+        nvfp4_moe.prefill_gemm(
+            hidden_states,
+            gate_up_packed,
+            gate_up_scale,
+            gate_up_global,
+            ic2_view,
+            tw,
+            sorted_ids,
+            expert_ids,
+            ntpp,
+            num_valid,
+            top_k,
+            False,
+            gated_cfg,
+        )
+        ic3 = torch.empty((M, top_k, H), device=dev, dtype=dt)
+    else:
+        cache = torch.empty(M * top_k * max(two_i, H), device=dev, dtype=dt)
+        ic1 = cache[: M * top_k * two_i].view(M, top_k, two_i)
+        nvfp4_moe.prefill_gemm(
+            hidden_states,
+            gate_up_packed,
+            gate_up_scale,
+            gate_up_global,
+            ic1,
+            tw,
+            sorted_ids,
+            expert_ids,
+            ntpp,
+            num_valid,
+            top_k,
+            apply_router_weight_on_input,
+            cfg,
+        )
+        gated_act_and_mul(
+            activation, ic1.view(-1, two_i), ic2, alpha=act_alpha, limit=act_limit
+        )
+        # the gate_up output is dead after the activation, so the down output reuses its storage
+        ic3 = cache[: M * top_k * H].view(M, top_k, H)
     if has_inactive:
         ic3.zero_()
     nvfp4_moe.prefill_gemm(
@@ -223,7 +258,7 @@ def fused_experts_nvfp4(
         not apply_router_weight_on_input,
         cfg,
     )
-    moe_sum_reduce_triton(ic3, hidden_states)
+    nvfp4_moe.moe_sum_reduce_nvfp4(ic3, hidden_states)
     return hidden_states
 
 

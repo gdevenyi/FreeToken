@@ -17,6 +17,7 @@ import triton
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+from freetoken.env import env_bool
 from freetoken.kernel.backend import is_rocm
 from freetoken.kernel.triton.e4m3_compat import e4m3_kernel_view, e4m3_native
 from freetoken.kernel.triton.nvfp4_fused_moe import (
@@ -78,6 +79,124 @@ _DECODE_GEMM_ROWS = decode_gemm_rows(os.environ.get(DECODE_GEMM_ENV))
 def decode_takes_gemm(rows: int) -> bool:
     """Whether a decode step of ``rows`` rows on full-layer banks runs the prefill GEMM instead of the decode GEMV."""
     return 0 < _DECODE_GEMM_ROWS <= rows
+
+
+def sm89_f16acc_enabled() -> bool:
+    """Whether opt-in 2x-rate FP16-acc MMA is enabled on sm_89 NVFP4 MoE prefill (FREETOKEN_NVFP4_SM89_F16ACC, default 0)."""
+    return env_bool("FREETOKEN_NVFP4_SM89_F16ACC", False)
+
+
+def nvfp4_fused_swiglu_enabled() -> bool:
+    """Whether gated activation is fused into sm_89 NVFP4 gate_up prefill (FREETOKEN_NVFP4_FUSED_SWIGLU, default 1)."""
+    return env_bool("FREETOKEN_NVFP4_FUSED_SWIGLU", True)
+
+
+def nvfp4_l2_discard_enabled() -> bool:
+    """Whether L2-hot down-proj epilogue + discard.global.L2 on dead scratch lines is enabled (FREETOKEN_NVFP4_L2_DISCARD, default 1)."""
+    return env_bool("FREETOKEN_NVFP4_L2_DISCARD", True)
+
+
+@triton.jit
+def _moe_sum_reduce_l2_discard_kernel(
+    in_ptr,
+    stride_im,
+    stride_ik,
+    stride_id,
+    out_ptr,
+    stride_om,
+    stride_od,
+    token_num,
+    topk_num,
+    hidden_dim,
+    BLOCK_DIM: tl.constexpr,
+    LINE_ELEMS: tl.constexpr,
+    DISCARD_L2: tl.constexpr,
+):
+    """Reduce ``in_ptr[M, top_k, H] -> out_ptr[M, H]`` and discard dead 128B L2 lines on sm_80+."""
+    pid_m = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    if pid_m >= token_num:
+        return
+    offs_d = pid_d * BLOCK_DIM + tl.arange(0, BLOCK_DIM)
+    mask_d = offs_d < hidden_dim
+    base = in_ptr + pid_m.to(tl.int64) * stride_im
+    acc = tl.zeros((BLOCK_DIM,), dtype=tl.float32)
+    for k in range(topk_num):
+        x = tl.load(
+            base + k.to(tl.int64) * stride_ik + offs_d * stride_id,
+            mask=mask_d,
+            other=0.0,
+            eviction_policy="evict_first",
+        )
+        acc += x.to(tl.float32)
+    out_ptrs = out_ptr + pid_m.to(tl.int64) * stride_om + offs_d * stride_od
+    tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=mask_d)
+    if DISCARD_L2:
+        # Ensure all threads in the CTA finished reading in_ptr before invalidating L2 lines.
+        tl.debug_barrier()
+        LINES: tl.constexpr = BLOCK_DIM // LINE_ELEMS
+        line_d = pid_d * BLOCK_DIM + tl.arange(0, LINES) * LINE_ELEMS
+        line_ok = (line_d + LINE_ELEMS <= hidden_dim).to(tl.int32)
+        for k in range(topk_num):
+            line_ptrs = base + k.to(tl.int64) * stride_ik + line_d * stride_id
+            addr = line_ptrs.to(tl.int64)
+            _ = tl.inline_asm_elementwise(
+                "{ .reg .pred p; setp.ne.s32 p, $2, 0; @p discard.global.L2 [$1], 128; mov.u32 $0, 0; }",
+                "=r,l,r",
+                [addr, line_ok],
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
+
+
+def _can_l2_discard_sum_reduce(ic3: torch.Tensor, out: torch.Tensor) -> bool:
+    if not nvfp4_l2_discard_enabled() or not ic3.is_cuda or is_rocm():
+        return False
+    if torch.cuda.get_device_capability(ic3.device) < (8, 0):
+        return False
+    if not (ic3.is_contiguous() and out.is_contiguous()):
+        return False
+    elem_bytes = ic3.element_size()
+    if elem_bytes <= 0 or 128 % elem_bytes != 0:
+        return False
+    line_elems = 128 // elem_bytes
+    hidden_dim = ic3.shape[2]
+    return (
+        ic3.data_ptr() % 128 == 0
+        and hidden_dim >= line_elems
+        and hidden_dim % line_elems == 0
+        and ic3.stride(1) % line_elems == 0
+    )
+
+
+def moe_sum_reduce_nvfp4(ic3: torch.Tensor, out: torch.Tensor) -> None:
+    """Sum-reduce dead NVFP4 scratch ``ic3 [M, top_k, H] -> out [M, H]`` with sm_80+ L2 discard when safe."""
+    if not _can_l2_discard_sum_reduce(ic3, out):
+        from freetoken.kernel import moe_sum_reduce_triton
+
+        moe_sum_reduce_triton(ic3, out)
+        return
+    token_num, topk_num, hidden_dim = ic3.shape
+    line_elems = 128 // ic3.element_size()
+    block_dim = max(line_elems, min(triton.next_power_of_2(hidden_dim), 1024))
+    grid = (token_num, triton.cdiv(hidden_dim, block_dim))
+    _moe_sum_reduce_l2_discard_kernel[grid](
+        ic3,
+        ic3.stride(0),
+        ic3.stride(1),
+        ic3.stride(2),
+        out,
+        out.stride(0),
+        out.stride(1),
+        token_num,
+        topk_num,
+        hidden_dim,
+        BLOCK_DIM=block_dim,
+        LINE_ELEMS=line_elems,
+        DISCARD_L2=True,
+        num_warps=4,
+    )
 
 
 def _tl_dtype(dt: torch.dtype):
@@ -350,9 +469,21 @@ def _gluon_prefill_config(
     )
 
 
-def _gluon_prefill_config_sm89(K: int, block_m: int, rho_class: str) -> Dict[str, Any]:
+def _gluon_prefill_config_sm89(
+    K: int,
+    block_m: int,
+    rho_class: str,
+    *,
+    f16_acc: bool = False,
+    l2_evict_w: bool = False,
+    l2_keep_out: bool = False,
+    gated: bool = False,
+    act: str = "silu",
+    act_alpha: float = 1.702,
+    act_limit: float = 7.0,
+) -> Dict[str, Any]:
     if block_m >= 128:
-        return dict(
+        cfg: Dict[str, Any] = dict(
             BLOCK_SIZE_M=block_m,
             BLOCK_SIZE_N=128,
             BLOCK_SIZE_K=64,
@@ -361,16 +492,57 @@ def _gluon_prefill_config_sm89(K: int, block_m: int, rho_class: str) -> Dict[str
             MMA_WARPS_N=8,
             num_warps=8,
         )
-    # GeForce sm_89 fits 3 CTAs/SM with BK=64 (25 KB SMEM); pro sm_89 (L4) wins with BK=128 to halve barriers
-    block_k = 64 if rho_class == "geforce" or K % 128 != 0 else 128
-    return dict(
-        BLOCK_SIZE_M=block_m,
-        BLOCK_SIZE_N=128,
-        BLOCK_SIZE_K=block_k,
-        GROUP_SIZE_M=8,
-        STAGES=2,
-        MMA_WARPS_N=4,
-        num_warps=4,
+    else:
+        # GeForce sm_89 fits 3 CTAs/SM with BK=64 (25 KB SMEM); pro sm_89 (L4 / RTX 6000 Ada) wins with BK=128 to halve barriers
+        block_k = 64 if rho_class == "geforce" or K % 128 != 0 else 128
+        cfg = dict(
+            BLOCK_SIZE_M=block_m,
+            BLOCK_SIZE_N=128,
+            BLOCK_SIZE_K=block_k,
+            GROUP_SIZE_M=8,
+            STAGES=2,
+            MMA_WARPS_N=4,
+            num_warps=4,
+        )
+    cfg["F16_ACC"] = f16_acc
+    cfg["L2_EVICT_W"] = l2_evict_w
+    cfg["L2_KEEP_OUT"] = l2_keep_out
+    if gated:
+        cfg["GATED"] = True
+        cfg["ACT"] = act
+        cfg["ACT_ALPHA"] = act_alpha
+        cfg["ACT_LIMIT"] = act_limit
+    return cfg
+
+
+def sm89_fused_swiglu_eligible(
+    a: torch.Tensor,
+    gate_up_packed: torch.Tensor,
+    gate_up_scale: torch.Tensor,
+    ic2_view: torch.Tensor,
+    activation: str,
+    apply_router_weight_on_input: bool,
+    cfg: Dict[str, Any],
+) -> bool:
+    """Whether the sm_89 Gluon gate_up GEMM can fuse ``activation`` directly into ``ic2_view``."""
+    if (
+        not nvfp4_fused_swiglu_enabled()
+        or apply_router_weight_on_input
+        or cfg.get("BLOCK_SIZE_M", 0) < 64
+        or not a.is_cuda
+    ):
+        return False
+    dev_idx = a.device.index
+    if torch.cuda.get_device_capability(dev_idx) != (8, 9):
+        return False
+    gluon = _gluon_prefill(dev_idx)
+    if gluon is None or not hasattr(gluon, "ACTIVATIONS"):
+        return False
+    inter = gate_up_packed.shape[1] // 2
+    return (
+        activation in gluon.ACTIVATIONS
+        and inter % 64 == 0
+        and gluon.supports(a, gate_up_packed, gate_up_scale, ic2_view)
     )
 
 
@@ -534,10 +706,20 @@ def prefill_gemm(
         and gluon.supports(a, packed, scale, c)
     ):
         if torch.cuda.get_device_capability(a.device.index) == (8, 9):
+            l2_discard = nvfp4_l2_discard_enabled()
+            l2_bytes = torch.cuda.get_device_properties(a.device.index).L2_cache_size
+            l2_keep_out = l2_discard and (c.numel() * c.element_size() <= l2_bytes // 2)
             gcfg = _gluon_prefill_config_sm89(
                 packed.shape[2] * 2,
                 cfg["BLOCK_SIZE_M"],
                 _device_rho_class(a.device.index),
+                f16_acc=sm89_f16acc_enabled(),
+                l2_evict_w=l2_discard,
+                l2_keep_out=l2_keep_out,
+                gated=bool(cfg.get("GATED", False)),
+                act=str(cfg.get("ACT", "silu")),
+                act_alpha=float(cfg.get("ACT_ALPHA", 1.702)),
+                act_limit=float(cfg.get("ACT_LIMIT", 7.0)),
             )
         else:
             gcfg = _gluon_prefill_config(
@@ -567,6 +749,8 @@ def prefill_gemm(
         triton.cdiv(EM, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
     )
     cfg = dict(cfg)
+    for k in ("GATED", "ACT", "ACT_ALPHA", "ACT_LIMIT"):
+        cfg.pop(k, None)
     fast = cfg.pop("FAST_DECODE", 0)
     if K % 8:
         fast = 0

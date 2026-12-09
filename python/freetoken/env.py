@@ -176,6 +176,12 @@ class EnvClassSingleton:
     # MoE / FP8 / sm_89 optimizations (opt/moe-fp8-sm89)
     # W8A16 Marlin MoE for 128x128 block-FP8 and per-channel FP8 experts on sm_80..sm_99 (0 = Triton fallback)
     FP8_MOE_MARLIN = EnvBool(True)
+    # Opt-in 2x-rate FP16-accumulate MMA path in sm_89 NVFP4 MoE prefill (2^-7 prescaled, per-K32 fp32 widening; 0 = BF16/FP32-acc default)
+    NVFP4_SM89_F16ACC = EnvBool(False)
+    # Fuse gated activation (SwiGLU/GeGLU) into sm_89 NVFP4 MoE gate_up prefill epilogue (0 = separate gated_act_and_mul)
+    NVFP4_FUSED_SWIGLU = EnvBool(True)
+    # L2-hot down-proj epilogue + discard.global.L2 on dead NVFP4 MoE prefill scratch lines on sm_80+ (0 = off)
+    NVFP4_L2_DISCARD = EnvBool(True)
 
     def __new__(cls):
         # single instance

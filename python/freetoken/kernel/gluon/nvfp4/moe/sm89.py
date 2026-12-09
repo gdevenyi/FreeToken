@@ -16,7 +16,10 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
 
-from ..utils import e2m1x8_bf16x2, scale_bf16x2
+from ..utils import e2m1x8_bf16x2, e2m1x8_f16x2, scale_bf16x2, scale_f16x2
+
+# Gated activations fused into the sm_89 gate_up epilogue (matching gated_act_and_mul and sm120_w4a4).
+ACTIVATIONS = {"silu": 0, "gelu_tanh": 1, "swigluoai": 2, "swiglu_clamp": 3}
 
 # 4x4 transpose across each 4-lane group (lid = laneid & 3):
 # input:  lid l holds (k_0..1, k_2..3, k_4..5, k_6..7) of word l (k = 8*l .. 8*l+7)
@@ -68,11 +71,20 @@ def _unpack_bf16x2(w):
     return gl.join(lo, hi)
 
 
+@gluon.jit
+def _unpack_f16x2(w):
+    lo = (w & 0xFFFF).to(gl.uint16).to(gl.float16, bitcast=True)
+    hi = (w >> 16).to(gl.uint16).to(gl.float16, bitcast=True)
+    return gl.join(lo, hi)
+
+
 @functools.cache
 def _mma_and_decode_layouts(bn: int, num_warps: int, mma_warps_n: int):
     """Build mma_v2 layout and zero-SMEM register layouts for one 32-K slice (4 uint32 words, 2 uint8 scales)."""
     wm = num_warps // mma_warps_n
-    mma = gl.NVMMADistributedLayout(version=[2, 0], warps_per_cta=[mma_warps_n, wm], instr_shape=[16, 8])
+    mma = gl.NVMMADistributedLayout(
+        version=[2, 0], warps_per_cta=[mma_warps_n, wm], instr_shape=[16, 8]
+    )
 
     def bits(n: int) -> int:
         return n.bit_length() - 1
@@ -80,7 +92,9 @@ def _mma_and_decode_layouts(bn: int, num_warps: int, mma_warps_n: int):
     # Warp bases matching NVMMADistributedLayout([mma_warps_n, wm]): low warp bits are wm (broadcast on N), high are wn
     warp_n = [[0, 0]] * bits(wm) + [[16 << i, 0] for i in range(bits(mma_warps_n))]
     row_cover = 16 * mma_warps_n
-    reg_n = [[8, 0]] + [[row_cover << i, 0] for i in range(max(0, bits(bn) - bits(row_cover)))]
+    reg_n = [[8, 0]] + [
+        [row_cover << i, 0] for i in range(max(0, bits(bn) - bits(row_cover)))
+    ]
 
     # Packed weight layout [BN, 2, 2] int32 for 32 K elements: dim 1 is scale (0..1), dim 2 is word in scale (0..1)
     # lid 0..3 -> (scale, word_in_scale) = word 0..3; gid 0..7 -> row 0..7
@@ -91,7 +105,9 @@ def _mma_and_decode_layouts(bn: int, num_warps: int, mma_warps_n: int):
     lw2 = gl.DistributedLinearLayout(
         reg_n,
         [[0, 1], [0, 2], [1, 0], [2, 0], [4, 0]],
-        warp_n, [], [bn, 4],
+        warp_n,
+        [],
+        [bn, 4],
     )
     # SliceLayout(2, lw3) lets expand_dims(s2, 2) broadcast cleanly to lw3 with zero overhead
     ls = gl.SliceLayout(2, lw3)
@@ -99,15 +115,35 @@ def _mma_and_decode_layouts(bn: int, num_warps: int, mma_warps_n: int):
     return mma, lw2, lw3, ls
 
 
-SCALE_SMEM_LAYOUT = gl.constexpr(gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=8, rank=2))
+SCALE_SMEM_LAYOUT = gl.constexpr(
+    gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=8, rank=2)
+)
 
 
 @gluon.jit
 def _prefill_nvfp4_moe_sm89_kernel(
-    a_ptr, w_ptr, scale_ptr, global_ptr, c_ptr, topk_weights_ptr,
-    sorted_token_ids_ptr, expert_ids_ptr, num_tokens_post_padded_ptr,
-    N, K, EM, num_valid_tokens, n_rows, kb16, ks4,
-    stride_am, stride_ge, stride_cm, stride_tw,
+    a_ptr,
+    w_ptr,
+    scale_ptr,
+    global_ptr,
+    c_ptr,
+    topk_weights_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    N,
+    K,
+    EM,
+    num_valid_tokens,
+    n_rows,
+    kb16,
+    ks4,
+    stride_am,
+    stride_ge,
+    stride_cm,
+    stride_tw,
+    act_alpha,
+    act_limit,
     BLOCK_SIZE_M: gl.constexpr,
     BLOCK_SIZE_N: gl.constexpr,
     BLOCK_SIZE_K: gl.constexpr,
@@ -119,6 +155,11 @@ def _prefill_nvfp4_moe_sm89_kernel(
     S_LOAD_LAYOUT: gl.constexpr,
     MUL_ROUTED_WEIGHT: gl.constexpr,
     top_k: gl.constexpr,
+    F16_ACC: gl.constexpr = False,
+    GATED: gl.constexpr = False,
+    ACT: gl.constexpr = 0,
+    L2_EVICT_W: gl.constexpr = False,
+    L2_KEEP_OUT: gl.constexpr = False,
 ):
     BM: gl.constexpr = BLOCK_SIZE_M
     BN: gl.constexpr = BLOCK_SIZE_N
@@ -127,23 +168,36 @@ def _prefill_nvfp4_moe_sm89_kernel(
     KW: gl.constexpr = BK // 8
     KS: gl.constexpr = BK // 16
     K32: gl.constexpr = KW // 4
+    H2: gl.constexpr = BN // 2
     NW: gl.constexpr = gl.num_warps()
+    W_EVICT: gl.constexpr = "evict_first" if L2_EVICT_W else ""
+    OUT_EVICT: gl.constexpr = "evict_last" if L2_KEEP_OUT else ""
 
     live_m = gl.cdiv(gl.load(num_tokens_post_padded_ptr), BM)
     num_pid_m = gl.cdiv(EM, BM)
-    pid_m, pid_n = _tile(gl.program_id(0), num_pid_m, gl.cdiv(N, BN), GROUP_SIZE_M)
+    num_pid_n = gl.cdiv(N // 2, H2) if GATED else gl.cdiv(N, BN)
+    pid_m, pid_n = _tile(gl.program_id(0), num_pid_m, num_pid_n, GROUP_SIZE_M)
     if pid_m >= live_m:
         return
 
     nk = K // BK
     slot = gl.load(expert_ids_ptr + pid_m)
-    w_row0 = slot.to(gl.int64) * N + pid_n * BN
+    if GATED:
+        w_row_gate = slot.to(gl.int64) * N + pid_n * H2
+        w_row_up = w_row_gate + (N // 2)
+        w_row0 = w_row_gate
+    else:
+        w_row0 = slot.to(gl.int64) * N + pid_n * BN
+        w_row_gate = w_row0
+        w_row_up = w_row0
 
     # Shared memory rings (no decoded-weight d_bufs); swizzle w_bufs to avoid 2-way bank conflicts on w32 loads
     x_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BM, BK], gl.bfloat16)
     w_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BN, KB], gl.uint8)
     w32_layout: gl.constexpr = gl.NVMMASharedLayout(
-        swizzle_byte_width=w_layout.swizzle_byte_width, element_bitwidth=32, rank=2,
+        swizzle_byte_width=w_layout.swizzle_byte_width,
+        element_bitwidth=32,
+        rank=2,
     )
     x_bufs = gl.allocate_shared_memory(gl.bfloat16, [STAGES, BM, BK], x_layout)
     w_bufs = gl.allocate_shared_memory(gl.uint8, [STAGES, BN, KB], w_layout)
@@ -152,12 +206,18 @@ def _prefill_nvfp4_moe_sm89_kernel(
 
     # cp.async layouts: 16-byte loads for x (8 bf16) and w (16 uint8); KS-byte (2/4/8) loads for scales
     x_k_threads: gl.constexpr = BK // 8
-    xl: gl.constexpr = gl.BlockedLayout([1, 8], [32 // x_k_threads, x_k_threads], [NW, 1], [1, 0])
+    xl: gl.constexpr = gl.BlockedLayout(
+        [1, 8], [32 // x_k_threads, x_k_threads], [NW, 1], [1, 0]
+    )
     w_k_threads: gl.constexpr = KB // 16
-    wl: gl.constexpr = gl.BlockedLayout([1, 16], [32 // w_k_threads, w_k_threads], [NW, 1], [1, 0])
+    wl: gl.constexpr = gl.BlockedLayout(
+        [1, 16], [32 // w_k_threads, w_k_threads], [NW, 1], [1, 0]
+    )
     s_vec: gl.constexpr = 4 if KS <= 4 else 8
     s_k_threads: gl.constexpr = max(1, KS // s_vec)
-    sl: gl.constexpr = gl.BlockedLayout([1, s_vec], [32 // s_k_threads, s_k_threads], [NW, 1], [1, 0])
+    sl: gl.constexpr = gl.BlockedLayout(
+        [1, s_vec], [32 // s_k_threads, s_k_threads], [NW, 1], [1, 0]
+    )
 
     # Activation pointers
     offs_xm = pid_m * BM + gl.arange(0, BM, layout=gl.SliceLayout(1, xl))
@@ -168,23 +228,47 @@ def _prefill_nvfp4_moe_sm89_kernel(
     x_ptrs = a_ptr + x_rows[:, None] + x_cols[None, :]
 
     # Packed weight pointers (kb16 * 16 tells the compiler every row is 16-byte aligned for cp.async)
-    w_rows = w_row0 + gl.arange(0, BN, layout=gl.SliceLayout(1, wl))
+    r_w = gl.arange(0, BN, layout=gl.SliceLayout(1, wl))
+    if GATED:
+        w_half_col = gl.where(r_w < H2, r_w, r_w - H2)
+        w_rows = gl.where(r_w < H2, w_row_gate + r_w, w_row_up + (r_w - H2))
+        w_row_ok = ((pid_n * H2 + w_half_col < (N // 2)) & (w_rows < n_rows))[:, None]
+    else:
+        w_rows = w_row0 + r_w
+        w_row_ok = (w_rows < n_rows)[:, None]
     w_cols = gl.arange(0, KB, layout=gl.SliceLayout(0, wl))
-    w_row_ok = (w_rows < n_rows)[:, None]
     w_ptrs = w_ptr + w_rows[:, None] * (kb16.to(gl.int64) * 16) + w_cols[None, :]
 
     # Scale pointers (ks4 * 4 tells the compiler every row is 4-byte aligned for cp.async)
-    s_rows = w_row0 + gl.arange(0, BN, layout=gl.SliceLayout(1, sl))
+    r_s = gl.arange(0, BN, layout=gl.SliceLayout(1, sl))
+    if GATED:
+        s_half_col = gl.where(r_s < H2, r_s, r_s - H2)
+        s_rows = gl.where(r_s < H2, w_row_gate + r_s, w_row_up + (r_s - H2))
+        s_row_ok = ((pid_n * H2 + s_half_col < (N // 2)) & (s_rows < n_rows))[:, None]
+    else:
+        s_rows = w_row0 + r_s
+        s_row_ok = (s_rows < n_rows)[:, None]
     s_cols = gl.arange(0, KS, layout=gl.SliceLayout(0, sl))
-    s_row_ok = (s_rows < n_rows)[:, None]
     s_ptrs = scale_ptr + s_rows[:, None] * (ks4.to(gl.int64) * 4) + s_cols[None, :]
 
     # Prologue: fill STAGES - 1 slots
     for st in gl.static_range(STAGES - 1):
         valid_k = st < nk
-        async_copy.async_load(x_bufs.index(st), x_ptrs + st * BK, mask=x_tok_mask & valid_k)
-        async_copy.async_load(w_bufs.index(st), w_ptrs + st * KB, mask=w_row_ok & valid_k)
-        async_copy.async_load(s_bufs.index(st), s_ptrs + st * KS, mask=s_row_ok & valid_k)
+        async_copy.async_load(
+            x_bufs.index(st), x_ptrs + st * BK, mask=x_tok_mask & valid_k
+        )
+        async_copy.async_load(
+            w_bufs.index(st),
+            w_ptrs + st * KB,
+            mask=w_row_ok & valid_k,
+            eviction_policy=W_EVICT,
+        )
+        async_copy.async_load(
+            s_bufs.index(st),
+            s_ptrs + st * KS,
+            mask=s_row_ok & valid_k,
+            eviction_policy=W_EVICT,
+        )
         async_copy.commit_group()
 
     al: gl.constexpr = gl.DotOperandLayout(0, MMA_LAYOUT, 2)
@@ -197,52 +281,157 @@ def _prefill_nvfp4_moe_sm89_kernel(
         ps = pk % STAGES
         if pk < nk:
             async_copy.async_load(x_bufs.index(ps), x_ptrs + pk * BK, mask=x_tok_mask)
-            async_copy.async_load(w_bufs.index(ps), w_ptrs + pk * KB, mask=w_row_ok)
-            async_copy.async_load(s_bufs.index(ps), s_ptrs + pk * KS, mask=s_row_ok)
+            async_copy.async_load(
+                w_bufs.index(ps),
+                w_ptrs + pk * KB,
+                mask=w_row_ok,
+                eviction_policy=W_EVICT,
+            )
+            async_copy.async_load(
+                s_bufs.index(ps),
+                s_ptrs + pk * KS,
+                mask=s_row_ok,
+                eviction_policy=W_EVICT,
+            )
         async_copy.commit_group()
         async_copy.wait_group(STAGES - 1)
 
         cs = kk % STAGES
         # Decode and issue mma_v2 one 32-K slice at a time to halve live decode registers and prevent spills
         for k32 in gl.static_range(K32):
-            q = gl.reshape(w32_bufs.index(cs).slice(k32 * 4, 4, dim=1).load(W_LOAD_LAYOUT), [BN, 2, 2]).to(gl.uint32, bitcast=True)
+            q = gl.reshape(
+                w32_bufs.index(cs).slice(k32 * 4, 4, dim=1).load(W_LOAD_LAYOUT),
+                [BN, 2, 2],
+            ).to(gl.uint32, bitcast=True)
             q = gl.convert_layout(q, W3_LAYOUT, assert_trivial=True)
             s = s_bufs.index(cs).slice(k32 * 2, 2, dim=1).load(S_LOAD_LAYOUT)
-            s2 = gl.expand_dims(scale_bf16x2(s), 2)
-
-            w0, w1, w2, w3 = e2m1x8_bf16x2(q, s2, NATIVE_BF16_MUL=False)
-            r0, r1, r2, r3 = gl.inline_asm_elementwise(
-                _TRANSPOSE_4X4, "=r,=r,=r,=r,r,r,r,r", [w0, w1, w2, w3],
-                dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32), is_pure=True, pack=1,
-            )
-            # Assemble [BN, 4_lid, 4_r, 2_bf16] -> permute to [BN, 4_r, 4_lid, 2_bf16] -> [BN, 32]
-            p = gl.reshape(gl.join(gl.join(r0, r2), gl.join(r1, r3)), [BN, 4, 4])
-            a_bf16 = gl.reshape(gl.permute(_unpack_bf16x2(p), (0, 2, 1, 3)), [BN, 32])
-            a = gl.convert_layout(a_bf16, al, assert_trivial=True)
-            b = x_bufs.index(cs).slice(k32 * 32, 32, dim=1).permute((1, 0)).load(bl)
-            acc = mma_v2(a, b, acc)
+            if F16_ACC:
+                s2 = gl.expand_dims(scale_f16x2(s), 2)
+                w0, w1, w2, w3 = e2m1x8_f16x2(q, s2)
+                r0, r1, r2, r3 = gl.inline_asm_elementwise(
+                    _TRANSPOSE_4X4,
+                    "=r,=r,=r,=r,r,r,r,r",
+                    [w0, w1, w2, w3],
+                    dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
+                    is_pure=True,
+                    pack=1,
+                )
+                p = gl.reshape(gl.join(gl.join(r0, r2), gl.join(r1, r3)), [BN, 4, 4])
+                a_f16 = gl.reshape(gl.permute(_unpack_f16x2(p), (0, 2, 1, 3)), [BN, 32])
+                a = gl.convert_layout(a_f16, al, assert_trivial=True)
+                b = (
+                    x_bufs.index(cs)
+                    .slice(k32 * 32, 32, dim=1)
+                    .permute((1, 0))
+                    .load(bl)
+                    .to(gl.float16)
+                )
+                # 2x-rate sm_89 f16.f16.f16.f16 MMA; widen to fp32 every K=32 slice to avoid fp16 overflow
+                hacc = gl.zeros([BN, BM], gl.float16, MMA_LAYOUT)
+                hacc = mma_v2(a, b, hacc)
+                acc = acc + hacc.to(gl.float32)
+            else:
+                s2 = gl.expand_dims(scale_bf16x2(s), 2)
+                w0, w1, w2, w3 = e2m1x8_bf16x2(q, s2, NATIVE_BF16_MUL=False)
+                r0, r1, r2, r3 = gl.inline_asm_elementwise(
+                    _TRANSPOSE_4X4,
+                    "=r,=r,=r,=r,r,r,r,r",
+                    [w0, w1, w2, w3],
+                    dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
+                    is_pure=True,
+                    pack=1,
+                )
+                # Assemble [BN, 4_lid, 4_r, 2_bf16] -> permute to [BN, 4_r, 4_lid, 2_bf16] -> [BN, 32]
+                p = gl.reshape(gl.join(gl.join(r0, r2), gl.join(r1, r3)), [BN, 4, 4])
+                a_bf16 = gl.reshape(
+                    gl.permute(_unpack_bf16x2(p), (0, 2, 1, 3)), [BN, 32]
+                )
+                a = gl.convert_layout(a_bf16, al, assert_trivial=True)
+                b = x_bufs.index(cs).slice(k32 * 32, 32, dim=1).permute((1, 0)).load(bl)
+                acc = mma_v2(a, b, acc)
 
     async_copy.wait_group(0)
 
     # Coalesced epilogue store
-    out_l: gl.constexpr = gl.BlockedLayout([8, 1], [BN // 8, 32 * 8 // BN], [1, NW], [0, 1])
+    out_l: gl.constexpr = gl.BlockedLayout(
+        [8, 1], [BN // 8, 32 * 8 // BN], [1, NW], [0, 1]
+    )
     acc_out = gl.convert_layout(acc, out_l)
-    offs_n = pid_n * BN + gl.arange(0, BN, layout=gl.SliceLayout(1, out_l))
-    offs_t = pid_m * BM + gl.arange(0, BM, layout=gl.SliceLayout(0, out_l))
-    route = gl.load(sorted_token_ids_ptr + offs_t)
-    route_mask = route < num_valid_tokens
-    n_mask = offs_n < N
-    g = gl.load(global_ptr + slot.to(gl.int64) * stride_ge + offs_n, mask=n_mask, other=0.0).to(gl.float32)
-    # 256 undoes the 2^-8 that e2m1x8_bf16x2 + scale_bf16x2 leaves in every weight
-    acc_out = acc_out * (g * 256.0)[:, None]
-    if MUL_ROUTED_WEIGHT:
-        wt = gl.load(topk_weights_ptr + route * stride_tw, mask=route_mask, other=0.0)
-        acc_out = acc_out * wt[None, :]
-    c_ptrs = c_ptr + route.to(gl.int64)[None, :] * stride_cm + offs_n[:, None]
-    gl.store(c_ptrs, acc_out.to(c_ptr.dtype.element_ty), mask=route_mask[None, :] & n_mask[:, None])
+    # 128 undoes the 2^-7 in F16_ACC; 256 undoes the 2^-8 in e2m1x8_bf16x2 + scale_bf16x2
+    SCALE_UNDO: gl.constexpr = 128.0 if F16_ACC else 256.0
+    if GATED:
+        r_out = gl.arange(0, BN, layout=gl.SliceLayout(1, out_l))
+        half_col = gl.where(r_out < H2, r_out, r_out - H2)
+        col_g = gl.where(
+            r_out < H2, pid_n * H2 + r_out, (N // 2) + pid_n * H2 + (r_out - H2)
+        )
+        n_mask_g = (pid_n * H2 + half_col < (N // 2)) & (col_g < N)
+        g = gl.load(
+            global_ptr + slot.to(gl.int64) * stride_ge + col_g, mask=n_mask_g, other=0.0
+        ).to(gl.float32)
+        acc_out = acc_out * (g * SCALE_UNDO)[:, None]
+        # Stage gate/up halves as bf16 (matches separate ic1 -> gated_act_and_mul rounding)
+        h_l: gl.constexpr = gl.SwizzledSharedLayout(8, 1, 8, [0, 1])
+        h_s = gl.allocate_shared_memory(
+            gl.bfloat16, [BN, BM], h_l, acc_out.to(gl.bfloat16)
+        )
+        epi_l: gl.constexpr = gl.BlockedLayout(
+            [8, 1], [H2 // 8, 32 * 8 // H2], [1, NW], [0, 1]
+        )
+        gate = h_s.slice(0, H2).load(epi_l).to(gl.float32)
+        up = h_s.slice(H2, H2).load(epi_l).to(gl.float32)
+        if ACT == 1:
+            inner = 0.7978845608028654 * (gate + 0.044715 * gate * gate * gate)
+            h = 0.5 * gate * (2.0 - 2.0 / (gl.exp(2.0 * inner) + 1.0)) * up
+        elif ACT == 2 or ACT == 3:
+            gate = gl.minimum(gate, act_limit)
+            up = gl.minimum(gl.maximum(up, -act_limit), act_limit)
+            if ACT == 2:
+                up = up + 1.0
+            h = gate / (1.0 + gl.exp(-gate * act_alpha)) * up
+        else:
+            h = gate / (1.0 + gl.exp(-gate)) * up
+        offs_n_out = pid_n * H2 + gl.arange(0, H2, layout=gl.SliceLayout(1, epi_l))
+        offs_t_out = pid_m * BM + gl.arange(0, BM, layout=gl.SliceLayout(0, epi_l))
+        route_out = gl.load(sorted_token_ids_ptr + offs_t_out)
+        route_mask_out = route_out < num_valid_tokens
+        n_mask_out = offs_n_out < (N // 2)
+        c_ptrs = (
+            c_ptr + route_out.to(gl.int64)[None, :] * stride_cm + offs_n_out[:, None]
+        )
+        gl.store(
+            c_ptrs,
+            h.to(c_ptr.dtype.element_ty),
+            mask=route_mask_out[None, :] & n_mask_out[:, None],
+            eviction_policy=OUT_EVICT,
+        )
+    else:
+        offs_n = pid_n * BN + gl.arange(0, BN, layout=gl.SliceLayout(1, out_l))
+        offs_t = pid_m * BM + gl.arange(0, BM, layout=gl.SliceLayout(0, out_l))
+        route = gl.load(sorted_token_ids_ptr + offs_t)
+        route_mask = route < num_valid_tokens
+        n_mask = offs_n < N
+        g = gl.load(
+            global_ptr + slot.to(gl.int64) * stride_ge + offs_n, mask=n_mask, other=0.0
+        ).to(gl.float32)
+        acc_out = acc_out * (g * SCALE_UNDO)[:, None]
+        if MUL_ROUTED_WEIGHT:
+            wt = gl.load(
+                topk_weights_ptr + route * stride_tw, mask=route_mask, other=0.0
+            )
+            acc_out = acc_out * wt[None, :]
+        c_ptrs = c_ptr + route.to(gl.int64)[None, :] * stride_cm + offs_n[:, None]
+        gl.store(
+            c_ptrs,
+            acc_out.to(c_ptr.dtype.element_ty),
+            mask=route_mask[None, :] & n_mask[:, None],
+            eviction_policy=OUT_EVICT,
+        )
 
 
-def supports(a: torch.Tensor, packed: torch.Tensor, scale: torch.Tensor, c: torch.Tensor) -> bool:
+def supports(
+    a: torch.Tensor, packed: torch.Tensor, scale: torch.Tensor, c: torch.Tensor
+) -> bool:
     """Whether :func:`prefill_gemm` can run this GEMM on an sm_89 GPU."""
     K = packed.shape[2] * 2
     return (
@@ -281,12 +470,39 @@ def prefill_gemm(
     num_warps = cfg["num_warps"]
     mma_warps_n = cfg["MMA_WARPS_N"]
     mma, lw2, lw3, ls = _mma_and_decode_layouts(BN, num_warps, mma_warps_n)
-    max_tiles = triton.cdiv(sorted_ids.shape[0], BM) * triton.cdiv(N, BN)
+    gated = bool(cfg.get("GATED", False))
+    act_name = cfg.get("ACT", "silu")
+    act_id = ACTIVATIONS[act_name] if isinstance(act_name, str) else int(act_name)
+    act_alpha = float(cfg.get("ACT_ALPHA", 1.702))
+    act_limit = float(cfg.get("ACT_LIMIT", 7.0))
+    f16_acc = bool(cfg.get("F16_ACC", False))
+    l2_evict_w = bool(cfg.get("L2_EVICT_W", False))
+    l2_keep_out = bool(cfg.get("L2_KEEP_OUT", False))
+    num_pid_n = triton.cdiv(N // 2, BN // 2) if gated else triton.cdiv(N, BN)
+    max_tiles = triton.cdiv(sorted_ids.shape[0], BM) * num_pid_n
     _prefill_nvfp4_moe_sm89_kernel[(max_tiles,)](
-        a, packed.view(S * N, KB), scale.view(torch.uint8).view(S * N, K // 16), glob, c, topk_weights_flat,
-        sorted_ids, expert_ids, num_tokens_post_padded,
-        N, K, sorted_ids.shape[0], num_valid_tokens, S * N, K // 32, K // 64,
-        a.stride(0), glob.stride(0), c.stride(1), topk_weights_flat.stride(0),
+        a,
+        packed.view(S * N, KB),
+        scale.view(torch.uint8).view(S * N, K // 16),
+        glob,
+        c,
+        topk_weights_flat,
+        sorted_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        N,
+        K,
+        sorted_ids.shape[0],
+        num_valid_tokens,
+        S * N,
+        K // 32,
+        K // 64,
+        a.stride(0),
+        glob.stride(0),
+        c.stride(1),
+        topk_weights_flat.stride(0),
+        act_alpha,
+        act_limit,
         BLOCK_SIZE_M=BM,
         BLOCK_SIZE_N=BN,
         BLOCK_SIZE_K=BK,
@@ -298,5 +514,10 @@ def prefill_gemm(
         S_LOAD_LAYOUT=ls,
         MUL_ROUTED_WEIGHT=mul_routed_weight,
         top_k=top_k,
+        F16_ACC=f16_acc,
+        GATED=gated,
+        ACT=act_id,
+        L2_EVICT_W=l2_evict_w,
+        L2_KEEP_OUT=l2_keep_out,
         num_warps=num_warps,
     )
