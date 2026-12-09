@@ -406,3 +406,116 @@ def test_spec_runner_sparse_verify_and_fallback_e2e(monkeypatch):
     torch.testing.assert_close(
         out_lp.chosen_logprobs_cpu[0, 0], want_lp0, atol=1e-5, rtol=1e-5
     )
+
+
+# ==============================================================================
+# P0 #2: DFlash2 Draft Vocab Compression + 4-Bit Quantized Draft lm_head
+# ==============================================================================
+
+
+def test_w4_g32_quantize_dequantize_and_linear_accuracy():
+    """Symmetric 4-bit group-32 quantization packs 2 nibbles/byte and preserves linear outputs accurately."""
+    from freetoken.models.dflash.draft_head import (
+        dequantize_w4_g32,
+        quantize_w4_g32,
+        w4a16_g32_linear,
+    )
+
+    torch.manual_seed(7)
+    n, k = 128, 256
+    w = torch.randn(n, k, dtype=torch.bfloat16) * 0.25
+    w[5] = 0.0  # exact zero row must remain exact zero
+    packed, scales = quantize_w4_g32(w)
+    assert packed.shape == (n, k // 2) and packed.dtype == torch.uint8
+    assert scales.shape == (n, k // 32) and scales.dtype == torch.float16
+    recon = dequantize_w4_g32(packed, scales, out_dtype=torch.bfloat16)
+    assert torch.equal(recon[5], torch.zeros(k, dtype=torch.bfloat16))
+    rel_err = (recon.float() - w.float()).norm() / w.float().norm()
+    assert float(rel_err) < 0.11
+    cos = torch.nn.functional.cosine_similarity(
+        recon.float().flatten(), w.float().flatten(), dim=0
+    )
+    assert float(cos) > 0.994
+
+    x = torch.randn(4, k, dtype=torch.bfloat16)
+    y_q4 = w4a16_g32_linear(x, packed, scales, out_dtype=torch.float32)
+    recon_f32 = dequantize_w4_g32(packed, scales, out_dtype=torch.float32)
+    y_ref = torch.nn.functional.linear(x.float(), recon_f32)
+    torch.testing.assert_close(y_q4, y_ref, atol=1e-4, rtol=1e-4)
+
+
+def test_compressed_draft_head_q4_and_vocab_q4_dynamic_context_and_tp2(tmp_path):
+    """Test q4 & vocab_q4 modes, custom .bin vocab loading, dynamic context ring eviction, and TP=2 gather."""
+    import struct
+
+    from freetoken.layers.embedding import ParallelLMHead
+    from freetoken.models.dflash.draft_head import (
+        DFlashCompressedDraftHead,
+        load_static_vocab_ids,
+    )
+
+    torch.manual_seed(19)
+    vocab, hidden = 128, 64
+    full_w = torch.randn(vocab, hidden, dtype=torch.bfloat16)
+    # Give unlisted token 90 a strong alignment with query x[0].
+    x = torch.randn(2, hidden, dtype=torch.bfloat16)
+    full_w[90] = x[0] * 3.0
+
+    # Test binary vocab file loader (.bin int32 format, matching PolyStrata draft_vocab.bin).
+    bin_path = tmp_path / "draft_vocab.bin"
+    static_ids = list(range(0, 48)) + list(range(120, 128))
+    bin_path.write_bytes(struct.pack(f"<{len(static_ids)}i", *static_ids))
+    assert load_static_vocab_ids(vocab, path=str(bin_path)) == static_ids
+
+    # 1) Single-rank vocab_q4: before noting token 90, 90 is excluded; after note_tokens([90]), 90 wins top-1!
+    head = ParallelLMHead(vocab, hidden, tp_size=1, tp_rank=0)
+    head.weight = full_w.clone()
+    orig_weight_snapshot = head.weight.clone()
+
+    dh = DFlashCompressedDraftHead.build_from_lm_head(
+        head,
+        mode="vocab_q4",
+        vocab_path=str(bin_path),
+        ctx_rows=4,
+        dtype=torch.bfloat16,
+    )
+    assert dh is not None
+    assert dh.n_base == len(static_ids) and dh.ctx_capacity == 4
+    # Target head weights MUST remain untouched (KL=0.0 guarantee).
+    assert torch.equal(head.weight, orig_weight_snapshot)
+
+    vals_before, ids_before = dh.local_top_k(x, k=4)
+    assert 90 not in ids_before[0].tolist()
+
+    staged = dh.note_tokens([10, 90, 90])  # 10 is already in base; 90 is staged once
+    assert staged == 1
+    vals_after, ids_after = dh.local_top_k(x, k=4)
+    assert int(ids_after[0, 0]) == 90
+    assert float(vals_after[0, 0]) > float(vals_before[0, 0])
+
+    # Ring eviction check: staging 4 more unlisted tokens evicts the oldest slot (90).
+    staged2 = dh.note_tokens([91, 92, 93, 94])
+    assert staged2 == 4
+    assert dh.vocab_map is not None and dh.vocab_map.active_context_count == 4
+    _, ids_evicted = dh.local_top_k(x, k=4)
+    assert 90 not in ids_evicted[0].tolist()
+
+    # 2) Mode q4 on TP=2: scores full local shard in 4-bit and returns global ids matching target top-1.
+    h0 = ParallelLMHead(vocab, hidden, tp_size=2, tp_rank=0)
+    h1 = ParallelLMHead(vocab, hidden, tp_size=2, tp_rank=1)
+    h0.weight = full_w[:64].clone()
+    h1.weight = full_w[64:].clone()
+    dh0 = DFlashCompressedDraftHead.build_from_lm_head(
+        h0, mode="q4", dtype=torch.bfloat16
+    )
+    dh1 = DFlashCompressedDraftHead.build_from_lm_head(
+        h1, mode="q4", dtype=torch.bfloat16
+    )
+    assert dh0 is not None and dh1 is not None
+    assert dh0.n_base == 64 and dh1.n_base == 64 and dh0.ctx_capacity == 0
+    v0, i0 = dh0.local_top_k(x, k=4)
+    v1, i1 = dh1.local_top_k(x, k=4)
+    # Token 90 sits in rank 1's shard [64..128) and must win rank 1's top-1 with global id 90.
+    assert int(i1[0, 0]) == 90
+    assert float(v1[0, 0]) > float(v0[0, 0])
+    assert int(i0[0, 0]) < 64

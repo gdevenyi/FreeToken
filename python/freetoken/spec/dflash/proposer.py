@@ -293,6 +293,9 @@ class DFlashProposer(Proposer):
             mp = getattr(op, "_marlin_pack", None)
             if mp is not None:
                 size_bytes += mp[0].nbytes + mp[1].nbytes
+        draft_head = getattr(self.draft, "_draft_head", None)
+        if draft_head is not None:
+            size_bytes += draft_head.nbytes
         size = size_bytes / 2**20
         qwen4_args = getattr(config.model_config, "qwen4_args", None)
         if qwen4_args is None:
@@ -640,9 +643,33 @@ class DFlashProposer(Proposer):
             )
         return uniforms
 
+    def _stage_draft_head_context(
+        self, reqs: list[Req], *, is_prefill: bool = False
+    ) -> None:
+        """Stage newly seen unlisted prompt/output tokens into the compressed draft head (outside CUDA graph)."""
+        draft_head = getattr(self.draft, "_draft_head", None)
+        if draft_head is None or draft_head.vocab_map is None:
+            return
+        for req in reqs:
+            ids = getattr(req, "input_ids", None)
+            if ids is None or ids.numel() == 0:
+                continue
+            if is_prefill:
+                end = min(int(req.device_len), ids.numel())
+                start = max(0, min(int(req.cached_len), end))
+                if end > start:
+                    draft_head.note_tokens(ids[start:end].tolist())
+            else:
+                # Stage the recent committed window ending at cached_len (CPU tensor, zero GPU sync).
+                hi = min(int(req.cached_len) + 1, ids.numel())
+                lo = max(0, hi - (self.block + 2))
+                if hi > lo:
+                    draft_head.note_tokens(ids[lo:hi].tolist())
+
     def propose(
         self, reqs: list[Req], rows: torch.Tensor, pending: torch.Tensor
     ) -> SpecProposal:
+        self._stage_draft_head_context(reqs, is_prefill=False)
         bs = len(reqs)
         greedy = [r.sampling_params.is_greedy for r in reqs]
         tp_info = getattr(self, "_tp_info", None)
@@ -779,6 +806,7 @@ class DFlashProposer(Proposer):
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
         """The chunk's context rows into the ring and the window; a prefix hit's first chunk first rebuilds the ring from the restored window, and a tracked request's window is copied to its snapshot slot."""
         sink, self._prefill_sink = self._prefill_sink, None
+        self._stage_draft_head_context(batch.reqs, is_prefill=True)
         if sink.got != sink.wanted_layers:
             raise RuntimeError(
                 f"the target handed the draft the outputs of layers {sorted(sink.got)}, not {sorted(sink.wanted_layers)}: "

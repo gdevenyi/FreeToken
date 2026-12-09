@@ -50,6 +50,7 @@ from freetoken.models.gguf.reader import is_gguf_path
 from freetoken.utils import cached_load_hf_config, init_logger, torch_dtype
 
 from .config import DFlashDraftConfig, tp_heads
+from .draft_head import DFlashCompressedDraftHead
 from .gguf import gguf_quant, iter_gguf_weights, kv_context_weights
 from .weight import iter_weights
 
@@ -287,6 +288,7 @@ class DFlash2DraftModel(BaseOP):
         # the target's own modules; underscore names keep them out of this module's state dict
         self._embed_tokens = target_model.model.embed_tokens
         self._lm_head = target_model.lm_head
+        self._draft_head: DFlashCompressedDraftHead | None = None
         self._comm = get_parallel().tp
         if is_flashinfer_installed():
             from flashinfer import top_k
@@ -410,6 +412,9 @@ class DFlash2DraftModel(BaseOP):
         draft._mask_embedding = draft._embed_tokens.forward(
             torch.tensor([config.mask_token_id], device=device)
         )[0]
+        draft._draft_head = DFlashCompressedDraftHead.build_from_lm_head(
+            draft._lm_head, dtype=dtype
+        )
         return draft
 
     def make_dflash_ring(
@@ -573,13 +578,24 @@ class DFlash2DraftModel(BaseOP):
 
     # ---------------------------------------------------------------- selector
 
+    def note_context_tokens(self, token_ids) -> int:
+        """Stage newly seen prompt/output tokens into the compressed draft head's dynamic context ring."""
+        head = getattr(self, "_draft_head", None)
+        if head is None:
+            return 0
+        return head.note_tokens(token_ids)
+
     def compute_candidates(
         self, hidden: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The target head's top-K token ids and their fp32 logits over ``hidden [..., H]``, best first, so a tie in the walk takes the first."""
         x, k = hidden.reshape(-1, hidden.shape[-1]), self.config.selector_top_k
+        draft_head = getattr(self, "_draft_head", None)
         if self._lm_head.tp_size == 1:
-            vals, ids = self._top_k(self._lm_head.logits(x), k)
+            if draft_head is not None:
+                vals, ids = draft_head.local_top_k(x, k, self._top_k)
+            else:
+                vals, ids = self._top_k(self._lm_head.logits(x), k)
         else:
             vals, ids = self._gathered_top_k(x, k)
         shape = hidden.shape[:-1] + (-1,)
@@ -590,15 +606,22 @@ class DFlash2DraftModel(BaseOP):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The best ``k`` of every rank's vocab shard, gathered as (id, value) pairs instead of the logits; ties go to the lower id, so the order does not depend on the top-k kernel."""
         head = self._lm_head
-        start, count = head.vocab_range
-        # _local_logits is the head's shard GEMM, the seam a quantized head overrides; columns past count pad the last shard
-        k_local = min(k, count)
-        vals, ids = self._top_k(head._local_logits(x)[:, :count].contiguous(), k_local)
-        if k_local < k:
-            pad_n = k - k_local
-            vals = torch.nn.functional.pad(vals, (0, pad_n), value=-float("inf"))
-            ids = torch.nn.functional.pad(ids, (0, pad_n), value=0)
-        pairs = torch.stack([(ids.long() + start).float(), vals.float()], dim=-1)
+        draft_head = getattr(self, "_draft_head", None)
+        if draft_head is not None:
+            vals, global_ids = draft_head.local_top_k(x, k, self._top_k)
+        else:
+            start, count = head.vocab_range
+            # _local_logits is the head's shard GEMM, the seam a quantized head overrides; columns past count pad the last shard
+            k_local = min(k, count)
+            vals, ids = self._top_k(
+                head._local_logits(x)[:, :count].contiguous(), k_local
+            )
+            if k_local < k:
+                pad_n = k - k_local
+                vals = torch.nn.functional.pad(vals, (0, pad_n), value=-float("inf"))
+                ids = torch.nn.functional.pad(ids, (0, pad_n), value=0)
+            global_ids = ids.long() + start
+        pairs = torch.stack([global_ids.float(), vals.float()], dim=-1)
         # PyNCCL stacks the ranks on dim 0: [tp*n, k, 2] -> [n, tp*k, 2]
         pairs = (
             self._comm.all_gather(pairs)

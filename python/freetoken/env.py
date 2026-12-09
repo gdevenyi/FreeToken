@@ -144,6 +144,12 @@ class EnvClassSingleton:
     # speculative decoding optimizations (opt/spec-decode)
     # TP>1 sparse top-k all-gather for verify logits (falls back to full gather when grammar/logprobs/penalties/top_k>64 need it)
     DFLASH_SPARSE_VERIFY = EnvBool(True)
+    # DFlash2 draft lm_head compression/quantization: off | q4 | vocab_q4 (target verify head stays full-vocab exact, KL=0.0)
+    DFLASH_DRAFT_HEAD = EnvStr("off")
+    # Optional static draft vocab file (.bin int32, .json list, or newline text) for FREETOKEN_DFLASH_DRAFT_HEAD=vocab_q4
+    DFLASH_VOCAB_PATH = EnvStr("")
+    # Default static compressed draft vocab size when FREETOKEN_DFLASH_VOCAB_PATH is unset (BPE frequency prefix + special tail)
+    DFLASH_VOCAB_SIZE = EnvInt(106496)
 
     def __new__(cls):
         # single instance
