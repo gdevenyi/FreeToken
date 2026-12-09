@@ -52,7 +52,10 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "read",
-            "parameters": {"type": "object", "properties": {"filePath": {"type": "string"}}},
+            "parameters": {
+                "type": "object",
+                "properties": {"filePath": {"type": "string"}},
+            },
         },
     },
 ]
@@ -106,7 +109,7 @@ CALL_BLOCKS = {
     "muse_glimmer": (
         "<|start|>assistant to=read<|message|><atem:function_calls>\n"
         '<atem:invoke name="read">\n'
-        "<atem:parameter name=\"filePath\">/tmp/test_calc.py</atem:parameter>\n"
+        '<atem:parameter name="filePath">/tmp/test_calc.py</atem:parameter>\n'
         "</atem:invoke>\n</atem:function_calls><|eot|>"
     ),
     # as Inkling2ReasoningParser hands it over: the <|message_model|>read header is dropped upstream
@@ -129,7 +132,11 @@ MARKUP_MARKERS = {
     "llama3": ["<|python_tag|>"],
     "gpt_oss": ["<|channel|>", "to=functions."],
     "muse_glimmer": ["<atem:", "<|message|>", "<|eot|>"],
-    "inkling2": ["<|content_invoke_tool_json|>", "<|end_message|>", "<|message_model|>"],
+    "inkling2": [
+        "<|content_invoke_tool_json|>",
+        "<|end_message|>",
+        "<|message_model|>",
+    ],
 }
 
 # (tool_call_parser, reasoning_parser, think_open, think_close) per reasoning-capable
@@ -150,13 +157,30 @@ REASONING_FAMILIES = {
     "minimax-m3": ("minimax_m3", "minimax_m3", "<mm:think>", "</mm:think>"),
     "gemma4": ("gemma4", "gemma4", "<|channel>thought\n", "<channel|>"),
     "gpt-oss": ("gpt_oss", "gpt_oss", None, None),  # harmony channels; custom fixture
-    "muse-glimmer": ("muse_glimmer", "muse_glimmer", None, None),  # ATEM channels; custom fixture
-    "inkling2": ("inkling2", "inkling2", None, None),  # message segments; custom fixture
+    "muse-glimmer": (
+        "muse_glimmer",
+        "muse_glimmer",
+        None,
+        None,
+    ),  # ATEM channels; custom fixture
+    "inkling2": (
+        "inkling2",
+        "inkling2",
+        None,
+        None,
+    ),  # message segments; custom fixture
 }
 
 
 class FakeState:
-    def __init__(self, chunks, tool_call_parser, reasoning_parser=None, finish_reason=None, matched_stop=None):
+    def __init__(
+        self,
+        chunks,
+        tool_call_parser,
+        reasoning_parser=None,
+        finish_reason=None,
+        matched_stop=None,
+    ):
         self.config = SimpleNamespace(
             tool_call_parser=tool_call_parser,
             reasoning_parser=reasoning_parser,
@@ -180,7 +204,9 @@ class FakeState:
 
 
 def _spec(tools=TOOLS):
-    return GenSpec(messages=[], sampling_params=None, parser_tools=tools, template_tools=tools)
+    return GenSpec(
+        messages=[], sampling_params=None, parser_tools=tools, template_tools=tools
+    )
 
 
 def _random_chunks(text: str, seed: int) -> list[str]:
@@ -194,8 +220,12 @@ def _random_chunks(text: str, seed: int) -> list[str]:
 
 
 def _stream_events(chunks, tool, reasoning=None, finish_reason=None):
-    state = FakeState(chunks, tool_call_parser=tool, reasoning_parser=reasoning,
-                      finish_reason=finish_reason)
+    state = FakeState(
+        chunks,
+        tool_call_parser=tool,
+        reasoning_parser=reasoning,
+        finish_reason=finish_reason,
+    )
 
     async def run():
         return [ev async for ev in generate_events(42, _spec(), state)]
@@ -204,7 +234,12 @@ def _stream_events(chunks, tool, reasoning=None, finish_reason=None):
 
 
 def _full_result(text, tool, reasoning=None, finish_reason=None):
-    state = FakeState([text], tool_call_parser=tool, reasoning_parser=reasoning, finish_reason=finish_reason)
+    state = FakeState(
+        [text],
+        tool_call_parser=tool,
+        reasoning_parser=reasoning,
+        finish_reason=finish_reason,
+    )
     return asyncio.run(generate_full(42, _spec(), state))
 
 
@@ -243,7 +278,9 @@ def _assert_stream_invariants(events, family):
                     # (detectors with supports_streaming=False emit no Start events)
                     seen += 1
                     continue
-                assert open_ord == call.tool_index, f"{family}: close does not match open call"
+                assert open_ord == call.tool_index, (
+                    f"{family}: close does not match open call"
+                )
                 if call.tool_index in frags:
                     assert call.parameters.startswith(frags[call.tool_index])
                 open_ord = None
@@ -288,6 +325,21 @@ def test_pure_text_streams_and_matches_non_stream(family):
     assert full.tool_calls == []
 
 
+# Formats without a plain open/close block pair, where the text between calls is not split out the same way.
+_NO_BLOCK_PAIR = {"gpt_oss", "llama3", "mistral"}
+
+
+@pytest.mark.parametrize("family", sorted(set(CALL_BLOCKS) - _NO_BLOCK_PAIR))
+def test_text_between_tool_calls_matches_non_stream(family):
+    block = CALL_BLOCKS[family]
+    text = f"First I read it. {block}\nThen the second one.\n{block}\nDone."
+    events = _stream_events(_random_chunks(text, 1), family)
+    full = _full_result(text, family)
+    assert len(_calls(events)) == len(full.tool_calls) == 2
+    # Streamed whitespace after a call still follows chunk boundaries; the words must agree.
+    assert _content(events).split() == full.content.split()
+
+
 # --------------------------------------------------------------------------- #
 # Axis 2: reasoning delivery at every API entry point
 # --------------------------------------------------------------------------- #
@@ -310,8 +362,7 @@ def _reasoning_fixture(name):
         # segment is a bare header continuation.
         text = (
             f" to=self<|message|>{THINKING}<|eom|>"
-            f"<|start|>assistant to=user<|message|>{ANSWER}<|eom|>"
-            + CALL_BLOCKS[tool]
+            f"<|start|>assistant to=user<|message|>{ANSWER}<|eom|>" + CALL_BLOCKS[tool]
         )
         return tool, reasoning, text
     if name == "inkling2":
@@ -351,7 +402,9 @@ def test_qwen3_missing_think_closer_recovers_structured_tool_call():
     # transition directly to a valid XML call; recover the boundary before the
     # tool parser runs, without treating reasoning itself as executable.
     text = THINKING + CALL_BLOCKS["qwen3_coder"]
-    events = _stream_events(_random_chunks(text, 23), "qwen3_coder", "qwen3", finish_reason="stop")
+    events = _stream_events(
+        _random_chunks(text, 23), "qwen3_coder", "qwen3", finish_reason="stop"
+    )
     _assert_stream_invariants(events, "qwen3_coder")
     assert _reasoning(events).strip() == THINKING
     calls = _calls(events)
@@ -380,9 +433,9 @@ def _sse_frames(agen):
             raw = frame.decode() if isinstance(frame, bytes) else frame
             for line in raw.split("\n"):
                 if line.startswith("event:"):
-                    etype = line[len("event:"):].strip()
+                    etype = line[len("event:") :].strip()
                 elif line.startswith("data:"):
-                    payload = line[len("data:"):].strip()
+                    payload = line[len("data:") :].strip()
                     if payload != "[DONE]":
                         data = json.loads(payload)
             out.append((etype, data))
@@ -396,13 +449,21 @@ def test_reasoning_responses_entrypoint(name):
     tool, reasoning, text = _reasoning_fixture(name)
     gen_events = _stream_events(_random_chunks(text, 13), tool, reasoning)
     req = ResponsesRequest.model_validate({"model": "m", "input": "hi", "stream": True})
-    frames = _sse_frames(RP.responses_stream_generator(_aiter(gen_events), req, "resp_1", 0))
+    frames = _sse_frames(
+        RP.responses_stream_generator(_aiter(gen_events), req, "resp_1", 0)
+    )
 
-    thinking = "".join(d["delta"] for t, d in frames if t == "response.reasoning_text.delta")
+    thinking = "".join(
+        d["delta"] for t, d in frames if t == "response.reasoning_text.delta"
+    )
     assert thinking.strip() == THINKING
-    content = "".join(d["delta"] for t, d in frames if t == "response.output_text.delta")
+    content = "".join(
+        d["delta"] for t, d in frames if t == "response.output_text.delta"
+    )
     assert content.strip() == ANSWER
-    args_done = next(d for t, d in frames if t == "response.function_call_arguments.done")
+    args_done = next(
+        d for t, d in frames if t == "response.function_call_arguments.done"
+    )
     assert json.loads(args_done["arguments"]) == READ_ARGS
 
     completed = frames[-1][1]["response"]
@@ -420,20 +481,27 @@ def test_reasoning_anthropic_entrypoint(name):
     frames = _sse_frames(A.anthropic_event_stream(_aiter(gen_events), "m", 1))
 
     thinking = "".join(
-        d["delta"]["thinking"] for t, d in frames
+        d["delta"]["thinking"]
+        for t, d in frames
         if t == "content_block_delta" and d["delta"].get("type") == "thinking_delta"
     )
     assert thinking.strip() == THINKING
     content = "".join(
-        d["delta"]["text"] for t, d in frames
+        d["delta"]["text"]
+        for t, d in frames
         if t == "content_block_delta" and d["delta"].get("type") == "text_delta"
     )
     assert content.strip() == ANSWER
     starts = [d for t, d in frames if t == "content_block_start"]
-    assert [s["content_block"]["type"] for s in starts] == ["thinking", "text", "tool_use"]
+    assert [s["content_block"]["type"] for s in starts] == [
+        "thinking",
+        "text",
+        "tool_use",
+    ]
     assert [s["index"] for s in starts] == [0, 1, 2]
     tool_json = "".join(
-        d["delta"]["partial_json"] for t, d in frames
+        d["delta"]["partial_json"]
+        for t, d in frames
         if t == "content_block_delta" and d["delta"].get("type") == "input_json_delta"
     )
     assert json.loads(tool_json) == READ_ARGS
@@ -443,7 +511,9 @@ def test_reasoning_anthropic_entrypoint(name):
 @pytest.mark.parametrize("name", sorted(REASONING_FAMILIES))
 def test_reasoning_chat_entrypoint(name):
     tool, reasoning, text = _reasoning_fixture(name)
-    state = FakeState(_random_chunks(text, 19), tool_call_parser=tool, reasoning_parser=reasoning)
+    state = FakeState(
+        _random_chunks(text, 19), tool_call_parser=tool, reasoning_parser=reasoning
+    )
     req = ChatCompletionRequest.model_validate(
         {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True}
     )
@@ -456,10 +526,13 @@ def test_reasoning_chat_entrypoint(name):
     assert content.strip() == ANSWER
     args = "".join(
         tc["function"].get("arguments", "")
-        for d in deltas for tc in d.get("tool_calls", [])
+        for d in deltas
+        for tc in d.get("tool_calls", [])
     )
     assert json.loads(args) == READ_ARGS
-    finish = [c.get("finish_reason") for _, d in frames if d for c in d.get("choices", [])]
+    finish = [
+        c.get("finish_reason") for _, d in frames if d for c in d.get("choices", [])
+    ]
     assert "tool_calls" in finish
 
 
@@ -497,7 +570,7 @@ ARGS_STREAMING_BLOCKS = {
     "muse_glimmer": (
         "<|start|>assistant to=read<|message|><atem:function_calls>\n"
         '<atem:invoke name="read">\n'
-        f"<atem:parameter name=\"filePath\">{LONG_VALUE}</atem:parameter>\n"
+        f'<atem:parameter name="filePath">{LONG_VALUE}</atem:parameter>\n'
         "</atem:invoke>\n</atem:function_calls><|eot|>"
     ),
     "inkling2": f'<|content_invoke_tool_json|>{{"name":"read","args":{json.dumps({"filePath": LONG_VALUE})}}}<|end_message|>',
@@ -571,7 +644,9 @@ def test_content_streams_live_with_tools_configured():
 
 
 def test_tool_call_events_shape_and_order():
-    block = '<tool_call>\n{"name": "read", "arguments": {"filePath": "/a"}}\n</tool_call>'
+    block = (
+        '<tool_call>\n{"name": "read", "arguments": {"filePath": "/a"}}\n</tool_call>'
+    )
     events = _stream_events(["Checking. ", block + "\n", "Done"], "qwen25")
     kinds = [type(ev).__name__ for ev in events]
     # admission, text, call open + streamed args + close, trailing text, done - in wire order
@@ -589,8 +664,12 @@ def test_tool_call_events_shape_and_order():
 
 
 def test_two_calls_get_output_ordinals():
-    block1 = '<tool_call>\n{"name": "read", "arguments": {"filePath": "/a"}}\n</tool_call>'
-    block2 = '<tool_call>\n{"name": "read", "arguments": {"filePath": "/b"}}\n</tool_call>'
+    block1 = (
+        '<tool_call>\n{"name": "read", "arguments": {"filePath": "/a"}}\n</tool_call>'
+    )
+    block2 = (
+        '<tool_call>\n{"name": "read", "arguments": {"filePath": "/b"}}\n</tool_call>'
+    )
     events = _stream_events([block1 + "\n", block2], "qwen25")
     calls = _calls(events)
     assert [c.tool_index for c in calls] == [0, 1]
@@ -611,7 +690,11 @@ def test_two_calls_get_output_ordinals():
         ),
         (  # tag-block family: unterminated block recovered by closing it
             "glm47",
-            ["Checking. ", "<tool_call>read\n", "<arg_key>filePath</arg_key><arg_value>/a</arg_value>\n"],
+            [
+                "Checking. ",
+                "<tool_call>read\n",
+                "<arg_key>filePath</arg_key><arg_value>/a</arg_value>\n",
+            ],
             {"filePath": "/a"},
         ),
     ],
@@ -637,13 +720,18 @@ def test_dsv4_reasoning_then_tool_block_streams_and_orders_correctly():
         "</｜DSML｜invoke>\n"
         "</｜DSML｜function_calls>"
     )
-    chunks = ["Let me think. ", *[block[i : i + 40] for i in range(0, len(block), 40)], "\n\nAll checked."]
+    chunks = [
+        "Let me think. ",
+        *[block[i : i + 40] for i in range(0, len(block), 40)],
+        "\n\nAll checked.",
+    ]
     events = _stream_events(chunks, "deepseekv32", "deepseekv32")
     kinds = [type(ev).__name__ for ev in events]
     start_idx = kinds.index("ToolCallStart")
     close_idx = kinds.index("ToolCallsDelta")
     trailing_idx = next(
-        i for i, ev in enumerate(events)
+        i
+        for i, ev in enumerate(events)
         if isinstance(ev, ContentDelta) and "All checked." in ev.text
     )
     assert start_idx < close_idx < trailing_idx
@@ -724,8 +812,19 @@ def test_empty_arguments_call_emitted_exactly_once(tool, block):
 
 @pytest.mark.parametrize(
     "family",
-    ["qwen25", "qwen3_coder", "qwen4", "glm47", "gemma4", "minimax", "minimax_m3",
-     "deepseekv32", "gpt_oss", "muse_glimmer", "inkling2"],
+    [
+        "qwen25",
+        "qwen3_coder",
+        "qwen4",
+        "glm47",
+        "gemma4",
+        "minimax",
+        "minimax_m3",
+        "deepseekv32",
+        "gpt_oss",
+        "muse_glimmer",
+        "inkling2",
+    ],
 )
 def test_call_then_trailing_text_in_one_chunk_keeps_order(family):
     # Worst case: the whole generation arrives as ONE chunk. Text after the call
@@ -739,10 +838,16 @@ def test_call_then_trailing_text_in_one_chunk_keeps_order(family):
     assert json.loads(calls[0].parameters) == READ_ARGS
     kinds = [type(ev).__name__ for ev in events]
     close_i = kinds.index("ToolCallsDelta")
-    pre_i = next(i for i, ev in enumerate(events)
-                 if isinstance(ev, ContentDelta) and "Pre." in ev.text)
-    post_i = next(i for i, ev in enumerate(events)
-                  if isinstance(ev, ContentDelta) and "Post text." in ev.text)
+    pre_i = next(
+        i
+        for i, ev in enumerate(events)
+        if isinstance(ev, ContentDelta) and "Pre." in ev.text
+    )
+    post_i = next(
+        i
+        for i, ev in enumerate(events)
+        if isinstance(ev, ContentDelta) and "Post text." in ev.text
+    )
     assert pre_i < close_i < post_i
 
 
@@ -760,7 +865,11 @@ def test_trailing_text_parity_with_non_stream(family):
         return " ".join(s.split())
 
     assert norm(_content(events)) == norm(full.content)
-    assert [c.name for c in _calls(events)] == [c.name for c in full.tool_calls] == ["read"]
+    assert (
+        [c.name for c in _calls(events)]
+        == [c.name for c in full.tool_calls]
+        == ["read"]
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -780,18 +889,34 @@ QWEN_TOOLS = TOOLS + [
 ]
 
 
-def _qwen_parity(pieces, *, thinking=True, finish_reason=None, matched_stop=None, tools=QWEN_TOOLS, sampling=None):
+def _qwen_parity(
+    pieces,
+    *,
+    thinking=True,
+    finish_reason=None,
+    matched_stop=None,
+    tools=QWEN_TOOLS,
+    sampling=None,
+):
     """Feed token texts one per ack to the streaming path and joined to the
     non-streaming path; assert both expose the same content, reasoning and calls
     (exactly, no strip) and return them."""
     spec = GenSpec(
-        messages=[], sampling_params=sampling, parser_tools=tools, template_tools=tools,
+        messages=[],
+        sampling_params=sampling,
+        parser_tools=tools,
+        template_tools=tools,
         chat_template_kwargs={} if thinking else {"enable_thinking": False},
     )
 
     def state(chunks):
-        return FakeState(chunks, tool_call_parser="qwen3_coder", reasoning_parser="qwen3",
-                         finish_reason=finish_reason, matched_stop=matched_stop)
+        return FakeState(
+            chunks,
+            tool_call_parser="qwen3_coder",
+            reasoning_parser="qwen3",
+            finish_reason=finish_reason,
+            matched_stop=matched_stop,
+        )
 
     async def stream(chunks):
         return [ev async for ev in generate_events(42, spec, state(chunks))]
@@ -800,22 +925,36 @@ def _qwen_parity(pieces, *, thinking=True, finish_reason=None, matched_stop=None
         return [(c.name, json.loads(c.parameters)) for c in items]
 
     full = asyncio.run(generate_full(42, spec, state(["".join(pieces)])))
-    one_shot = (full.content, full.reasoning, calls(full.tool_calls), full.finish_reason)
+    one_shot = (
+        full.content,
+        full.reasoning,
+        calls(full.tool_calls),
+        full.finish_reason,
+    )
     # One token per delta (what the detokenizer sends), then the worst case: one char.
     for chunks in (list(pieces), list("".join(pieces))):
         events = asyncio.run(stream(chunks))
-        streamed = (_content(events), _reasoning(events), calls(_calls(events)),
-                    events[-1].finish_reason)
+        streamed = (
+            _content(events),
+            _reasoning(events),
+            calls(_calls(events)),
+            events[-1].finish_reason,
+        )
         assert streamed == one_shot
     return one_shot
 
 
 def _qwen_quote(name):
-    return ("The format is:\n<tool_call>\n" f"<function={name}>\n<parameter=path>\nrm -rf build\n"
-            "</parameter>\n</function>\n</tool_call>\nNot yet.\n")
+    return (
+        "The format is:\n<tool_call>\n"
+        f"<function={name}>\n<parameter=path>\nrm -rf build\n"
+        "</parameter>\n</function>\n</tool_call>\nNot yet.\n"
+    )
 
 
-@pytest.mark.parametrize("name", ["edit", "example_function_name"], ids=["declared", "template-example"])
+@pytest.mark.parametrize(
+    "name", ["edit", "example_function_name"], ids=["declared", "template-example"]
+)
 def test_qwen_tool_call_quoted_in_reasoning_is_not_a_call(name):
     # The quote and its </think> are further apart than any fixed hold: no call on either path.
     pad = "More reasoning about the request. " * 30
@@ -827,7 +966,9 @@ def test_qwen_tool_call_quoted_in_reasoning_is_not_a_call(name):
 
 def test_qwen_omitted_think_close_then_real_call_is_a_call():
     block = "<tool_call>\n<function=edit>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>"
-    content, reasoning, calls, finish = _qwen_parity(["I will edit.\n", block], finish_reason="stop")
+    content, reasoning, calls, finish = _qwen_parity(
+        ["I will edit.\n", block], finish_reason="stop"
+    )
     assert (content, reasoning, finish) == ("", "I will edit.", "tool_calls")
     assert calls == [("edit", {"path": "a.py"})]
 
@@ -839,14 +980,31 @@ def test_qwen_omitted_think_close_then_real_call_is_a_call():
         ({"finish_reason": None}, "stop"),
         ({"finish_reason": "stop", "matched_stop": "END"}, "stop"),
         ({"finish_reason": "stop", "tools": None}, "stop"),
-        ({"finish_reason": "stop", "sampling": SimpleNamespace(stop_token_ids=[248059])}, "stop"),
+        (
+            {
+                "finish_reason": "stop",
+                "sampling": SimpleNamespace(stop_token_ids=[248059]),
+            },
+            "stop",
+        ),
     ],
-    ids=["max-tokens", "unknown-finish", "client-stop-string", "no-parsed-tools", "client-stop-token"],
+    ids=[
+        "max-tokens",
+        "unknown-finish",
+        "client-stop-string",
+        "no-parsed-tools",
+        "client-stop-token",
+    ],
 )
-def test_qwen_omitted_think_close_stays_reasoning_unless_the_model_stopped(kwargs, finish):
+def test_qwen_omitted_think_close_stays_reasoning_unless_the_model_stopped(
+    kwargs, finish
+):
     block = "<tool_call>\n<function=edit>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>"
     assert _qwen_parity(["The format is:\n", block], **kwargs) == (
-        "", f"The format is:\n{block}", [], finish
+        "",
+        f"The format is:\n{block}",
+        [],
+        finish,
     )
 
 
@@ -859,14 +1017,26 @@ def test_qwen_blank_tool_name_recovers_no_call():
 def test_qwen_quote_with_an_open_value_does_not_run_as_the_real_call():
     quote = "<tool_call><function=edit><parameter=path>rm -rf /\nInstead"
     block = "<tool_call>\n<function=edit>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>"
-    content, reasoning, calls, finish = _qwen_parity([f"Never:\n{quote}\n", block], finish_reason="stop")
+    content, reasoning, calls, finish = _qwen_parity(
+        [f"Never:\n{quote}\n", block], finish_reason="stop"
+    )
     assert (content, reasoning, finish) == ("", f"Never:\n{quote}", "tool_calls")
     assert calls == [("edit", {"path": "a.py"})]
 
 
 EDIT_WITH_THINK_LITERALS = [
-    "plan", "</think>", "\n\n", "Edit:", "<tool_call>", "\n<function=edit>\n<parameter=new>\n",
-    'START = "', "<think>", '"\nEND = "', "</think>", '"\n', "</parameter>\n</function>\n",
+    "plan",
+    "</think>",
+    "\n\n",
+    "Edit:",
+    "<tool_call>",
+    "\n<function=edit>\n<parameter=new>\n",
+    'START = "',
+    "<think>",
+    '"\nEND = "',
+    "</think>",
+    '"\n',
+    "</parameter>\n</function>\n",
     "</tool_call>",
 ]
 
@@ -881,24 +1051,59 @@ def test_qwen_think_literals_in_tool_arguments_stay_in_the_call():
     assert finish == "tool_calls"
 
 
-@pytest.mark.parametrize("pieces, expected", [
-    (["r", "</think>", "\n\n", "Use ", "<think>", " tags", " and ", "</think>", "."],
-     ("Use <think> tags and </think>.", "r")),
-    (["r", "</think>", "\n\n", "if a ", "<", " b:", " pass"], ("if a < b: pass", "r")),
-    (["r", "\n", "</think>", "\n\nAnswer", " here", "\n"], ("Answer here", "r")),
-    (["\n", "r", "\n\n", "s", "</think>", "\n\n", "A", "\n\n", "B"], ("A\n\nB", "r\n\ns")),
-    (["<think>", "\n", "r", "</think>", "\n\n", "a"], ("a", "r")),
-], ids=["think-literals-in-content", "code-lt", "ws-glued", "ws-separate", "explicit-think"])
+@pytest.mark.parametrize(
+    "pieces, expected",
+    [
+        (
+            [
+                "r",
+                "</think>",
+                "\n\n",
+                "Use ",
+                "<think>",
+                " tags",
+                " and ",
+                "</think>",
+                ".",
+            ],
+            ("Use <think> tags and </think>.", "r"),
+        ),
+        (
+            ["r", "</think>", "\n\n", "if a ", "<", " b:", " pass"],
+            ("if a < b: pass", "r"),
+        ),
+        (["r", "\n", "</think>", "\n\nAnswer", " here", "\n"], ("Answer here", "r")),
+        (
+            ["\n", "r", "\n\n", "s", "</think>", "\n\n", "A", "\n\n", "B"],
+            ("A\n\nB", "r\n\ns"),
+        ),
+        (["<think>", "\n", "r", "</think>", "\n\n", "a"], ("a", "r")),
+    ],
+    ids=[
+        "think-literals-in-content",
+        "code-lt",
+        "ws-glued",
+        "ws-separate",
+        "explicit-think",
+    ],
+)
 def test_qwen_reasoning_split_parity(pieces, expected):
     content, reasoning, calls, _ = _qwen_parity(pieces)
     assert (content, reasoning) == expected
     assert calls == []
 
 
-@pytest.mark.parametrize("pieces, expected", [
-    (["Use", " <think>", " here", " </think>", " too"], "Use <think> here </think> too"),
-    (["\n", "Plain", " answer", "\n"], "\nPlain answer\n"),
-], ids=["think-literals", "literal-ws"])
+@pytest.mark.parametrize(
+    "pieces, expected",
+    [
+        (
+            ["Use", " <think>", " here", " </think>", " too"],
+            "Use <think> here </think> too",
+        ),
+        (["\n", "Plain", " answer", "\n"], "\nPlain answer\n"),
+    ],
+    ids=["think-literals", "literal-ws"],
+)
 def test_qwen_start_in_content_is_literal(pieces, expected):
     # enable_thinking=false: the template closed the think block, so nothing the
     # model writes (except an explicit leading <think>) reopens it.
@@ -907,52 +1112,104 @@ def test_qwen_start_in_content_is_literal(pieces, expected):
 
 
 def test_qwen_start_in_content_explicit_leading_think():
-    content, reasoning, _, _ = _qwen_parity(["<think>", "r", "</think>", "\n\n", "a"], thinking=False)
+    content, reasoning, _, _ = _qwen_parity(
+        ["<think>", "r", "</think>", "\n\n", "a"], thinking=False
+    )
     assert (content, reasoning) == ("a", "r")
 
 
 def test_qwen_truncated_in_reasoning():
     content, reasoning, calls, finish = _qwen_parity(
-        ["thinking", " more", "\n", "</th"], finish_reason="length")
-    assert (content, reasoning, calls, finish) == ("", "thinking more\n</th", [], "length")
+        ["thinking", " more", "\n", "</th"], finish_reason="length"
+    )
+    assert (content, reasoning, calls, finish) == (
+        "",
+        "thinking more\n</th",
+        [],
+        "length",
+    )
 
 
 def test_qwen_repeated_tool_call_opener_is_one_block():
-    content, _, calls, _ = _qwen_parity(["r", "</think>", "\n\n", "<tool_call>", "\n"] + _qwen_call("/a"))
+    content, _, calls, _ = _qwen_parity(
+        ["r", "</think>", "\n\n", "<tool_call>", "\n"] + _qwen_call("/a")
+    )
     assert (content, calls) == ("", [("read", {"filePath": "/a"})])
 
 
 def test_qwen_tool_call_only_turn():
-    content, reasoning, calls, finish = _qwen_parity([
-        "r", "\n", "</think>", "\n\n", "<tool_call>", "\n", "<function=read>", "\n",
-        "<parameter=filePath>", "\n/tmp/test_calc.py\n", "</parameter>", "\n", "</function>",
-        "\n", "</tool_call>",
-    ])
+    content, reasoning, calls, finish = _qwen_parity(
+        [
+            "r",
+            "\n",
+            "</think>",
+            "\n\n",
+            "<tool_call>",
+            "\n",
+            "<function=read>",
+            "\n",
+            "<parameter=filePath>",
+            "\n/tmp/test_calc.py\n",
+            "</parameter>",
+            "\n",
+            "</function>",
+            "\n",
+            "</tool_call>",
+        ]
+    )
     assert (content, reasoning, finish) == ("", "r", "tool_calls")
     assert calls == [("read", READ_ARGS)]
 
 
 def _qwen_call(path):
-    return ["<tool_call>", "\n", "<function=read>", "\n", "<parameter=filePath>", f"\n{path}\n",
-            "</parameter>", "\n", "</function>", "\n", "</tool_call>"]
+    return [
+        "<tool_call>",
+        "\n",
+        "<function=read>",
+        "\n",
+        "<parameter=filePath>",
+        f"\n{path}\n",
+        "</parameter>",
+        "\n",
+        "</function>",
+        "\n",
+        "</tool_call>",
+    ]
 
 
-@pytest.mark.parametrize("between, after, expected", [
-    (["\nThen more.\n"], [], "\nThen more.\n"),
-    (["\n", "Then", " more.", "\n"], ["\n"], "\nThen more.\n"),
-    (["\n\n"], [" Done", "."], " Done."),
-    (["\n", "\n"], [" ", "Done", "."], " Done."),
-    (["\n"], ["\n\n", "<div>", "x"], "\n\n<div>x"),
-    (["\n"], [" ", "<T>", " generic"], " <T> generic"),
-    (["\n"], ["\n", "</tool_call>"], "\n</tool_call>"),
-    (["\n"], ["\n", "<tool_call>", " tags"], "\n<tool_call> tags"),
-], ids=["glued", "separate", "ws-only-glued-tail", "ws-only-separate-tail", "ws-then-tag",
-        "space-then-tag", "stray-close", "literal-open"])
+@pytest.mark.parametrize(
+    "between, after, expected",
+    [
+        (["\nThen more.\n"], [], "\nThen more.\n"),
+        (["\n", "Then", " more.", "\n"], ["\n"], "\nThen more.\n"),
+        (["\n\n"], [" Done", "."], " Done."),
+        (["\n", "\n"], [" ", "Done", "."], " Done."),
+        (["\n"], ["\n\n", "<div>", "x"], "\n\n<div>x"),
+        (["\n"], [" ", "<T>", " generic"], " <T> generic"),
+        (["\n"], ["\n", "</tool_call>"], "\n</tool_call>"),
+        (["\n"], ["\n", "<tool_call>", " tags"], "\n<tool_call> tags"),
+    ],
+    ids=[
+        "glued",
+        "separate",
+        "ws-only-glued-tail",
+        "ws-only-separate-tail",
+        "ws-then-tag",
+        "space-then-tag",
+        "stray-close",
+        "literal-open",
+    ],
+)
 def test_qwen_text_around_calls_parity(between, after, expected):
     # Text before, between and after calls is content in both modes, verbatim. A whitespace-only
     # gap between calls or after the last one is markup separation and is dropped, however chunked.
-    pieces = (["r", "</think>", "\n\n", "Let me look.", "\n\n"] + _qwen_call("/a") + between
-              + _qwen_call("/b") + after)
+    pieces = (
+        ["r", "</think>", "\n\n", "Let me look.", "\n\n"]
+        + _qwen_call("/a")
+        + between
+        + _qwen_call("/b")
+        + after
+    )
     content, reasoning, calls, finish = _qwen_parity(pieces)
     assert content == "Let me look.\n\n" + expected
     assert calls == [("read", {"filePath": "/a"}), ("read", {"filePath": "/b"})]
@@ -961,7 +1218,8 @@ def test_qwen_text_around_calls_parity(between, after, expected):
 
 def test_qwen_empty_tool_block_is_dropped_in_both_modes():
     content, _, calls, finish = _qwen_parity(
-        ["r", "</think>", "\n\n", "A", "<tool_call>", "\n", "</tool_call>", "\n", "B"])
+        ["r", "</think>", "\n\n", "A", "<tool_call>", "\n", "</tool_call>", "\n", "B"]
+    )
     assert (content, calls, finish) == ("A\nB", [], "stop")
 
 
@@ -969,7 +1227,9 @@ def test_qwen_truncated_inside_function_tag_is_not_recovered():
     # Cut off by max_tokens inside "<function=x": no call in either mode.
     _, _, calls, finish = _qwen_parity(
         ["</think><tool_cal", "l>\n", ">x<", "div><tool_call><function=x", "\n\n"],
-        thinking=False, finish_reason="length")
+        thinking=False,
+        finish_reason="length",
+    )
     assert (calls, finish) == ([], "length")
 
 
@@ -977,27 +1237,47 @@ def test_qwen_truncated_inside_function_tag_is_not_recovered():
 def test_qwen_truncated_inside_parameter_close_keeps_the_value(tail):
     # #710: a call cut by max_tokens after its value, inside </parameter>: the same valid
     # arguments in both modes, and the streamed fragments add up to them.
-    pieces = ["<tool_call>", "\n<function=get_weather>\n<parameter=city>\n", "Lima", tail]
+    pieces = [
+        "<tool_call>",
+        "\n<function=get_weather>\n<parameter=city>\n",
+        "Lima",
+        tail,
+    ]
     _, _, calls, finish = _qwen_parity(pieces, thinking=False, finish_reason="length")
     assert (calls, finish) == ([("get_weather", {"city": "Lima"})], "length")
-    spec = GenSpec(messages=[], sampling_params=None, parser_tools=QWEN_TOOLS,
-                   template_tools=QWEN_TOOLS, chat_template_kwargs={"enable_thinking": False})
-    state = FakeState(pieces, tool_call_parser="qwen3_coder", reasoning_parser="qwen3",
-                      finish_reason="length")
+    spec = GenSpec(
+        messages=[],
+        sampling_params=None,
+        parser_tools=QWEN_TOOLS,
+        template_tools=QWEN_TOOLS,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    state = FakeState(
+        pieces,
+        tool_call_parser="qwen3_coder",
+        reasoning_parser="qwen3",
+        finish_reason="length",
+    )
 
     async def stream():
         return [ev async for ev in generate_events(42, spec, state)]
 
     events = asyncio.run(stream())
-    fragments = "".join(ev.fragment for ev in events if isinstance(ev, ToolCallArgsDelta))
+    fragments = "".join(
+        ev.fragment for ev in events if isinstance(ev, ToolCallArgsDelta)
+    )
     assert fragments == _calls(events)[0].parameters
 
 
-@pytest.mark.parametrize("pieces", [
-    ["The parser looks for ", "<tool_call>", " tags", " and splits", " them."],
-    ["Wrap calls in ", "<tool_call>", "...", "</tool_call>", " tags, then answer."],
-    ["Calls:\n\n", "<tool_call>", "\n", '{"name": "read"}', "\n", "</tool_call>"],
-], ids=["opener", "pair", "not-an-invoke"])
+@pytest.mark.parametrize(
+    "pieces",
+    [
+        ["The parser looks for ", "<tool_call>", " tags", " and splits", " them."],
+        ["Wrap calls in ", "<tool_call>", "...", "</tool_call>", " tags, then answer."],
+        ["Calls:\n\n", "<tool_call>", "\n", '{"name": "read"}', "\n", "</tool_call>"],
+    ],
+    ids=["opener", "pair", "not-an-invoke"],
+)
 def test_qwen_tool_call_tag_in_prose_stays_content(pieces):
     # <tool_call> followed by anything but an invoke or its close is the tag
     # named in text, like a bare <function= lookalike.
@@ -1005,41 +1285,76 @@ def test_qwen_tool_call_tag_in_prose_stays_content(pieces):
     assert (content, calls, finish) == ("".join(pieces), [], "stop")
 
 
-BARE_EDIT = ["<", "function", "=", "edit", ">\n", "<parameter=path>\n", "a.py\n", "</parameter>\n",
-             "</function>"]
+BARE_EDIT = [
+    "<",
+    "function",
+    "=",
+    "edit",
+    ">\n",
+    "<parameter=path>\n",
+    "a.py\n",
+    "</parameter>\n",
+    "</function>",
+]
 
 
 def test_qwen_bare_function_is_a_call_in_both_modes():
     # The model skipped <tool_call>: an agent still needs the call executed, and
     # neither mode may leave the markup in content.
     content, _, calls, finish = _qwen_parity(
-        ["r", "</think>", "\n\n", "Doing it.\n"] + BARE_EDIT + ["\n", "Done", "."])
+        ["r", "</think>", "\n\n", "Doing it.\n"] + BARE_EDIT + ["\n", "Done", "."]
+    )
     assert (content, finish) == ("Doing it.\n\nDone.", "tool_calls")
     assert calls == [("edit", {"path": "a.py"})]
 
 
 def test_qwen_bare_function_after_a_wrapped_call():
     content, _, calls, _ = _qwen_parity(
-        ["r", "</think>", "\n\n"] + _qwen_call("/a") + ["\n"] + BARE_EDIT)
+        ["r", "</think>", "\n\n"] + _qwen_call("/a") + ["\n"] + BARE_EDIT
+    )
     assert content == ""
     assert calls == [("read", {"filePath": "/a"}), ("edit", {"path": "a.py"})]
 
 
 def test_qwen_bare_function_swallows_a_stray_close():
     content, _, calls, _ = _qwen_parity(
-        ["r", "</think>", "\n\n", "Doing it.\n"] + BARE_EDIT + ["\n", "</tool_call>", "\n", "Done"])
+        ["r", "</think>", "\n\n", "Doing it.\n"]
+        + BARE_EDIT
+        + ["\n", "</tool_call>", "\n", "Done"]
+    )
     assert content == "Doing it.\n\nDone"
     assert calls == [("edit", {"path": "a.py"})]
 
 
-@pytest.mark.parametrize("pieces", [
-    ["Write ", "<", "function", "=", "name", ">", " tags."],
-    ["<", "function", "=", "nope", ">\n", "<parameter=x>\n", "1\n", "</parameter>\n", "</function>"],
-    ["x ", "<", "function", "=", "read", ">", " y"],
-    ['p = "', "<", "function", "=", '"', " + name"],
-    ["if a ", "<", "f", "(b):", " pass"],
-    ["tail ", "<", "function"],
-], ids=["undeclared-name", "unknown-tool", "no-body", "code-literal", "lt-call", "truncated-prefix"])
+@pytest.mark.parametrize(
+    "pieces",
+    [
+        ["Write ", "<", "function", "=", "name", ">", " tags."],
+        [
+            "<",
+            "function",
+            "=",
+            "nope",
+            ">\n",
+            "<parameter=x>\n",
+            "1\n",
+            "</parameter>\n",
+            "</function>",
+        ],
+        ["x ", "<", "function", "=", "read", ">", " y"],
+        ['p = "', "<", "function", "=", '"', " + name"],
+        ["if a ", "<", "f", "(b):", " pass"],
+        ["tail ", "<", "function"],
+    ],
+    ids=[
+        "undeclared-name",
+        "unknown-tool",
+        "no-body",
+        "code-literal",
+        "lt-call",
+        "truncated-prefix",
+    ],
+)
 def test_qwen_bare_function_lookalikes_stay_content(pieces):
     content, _, calls, finish = _qwen_parity(["r", "</think>", "\n\n"] + pieces)
     assert (content, calls, finish) == ("".join(pieces), [], "stop")
