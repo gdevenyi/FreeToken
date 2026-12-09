@@ -623,10 +623,17 @@ class UvaBitmaskPool:
     """
 
     def __init__(
-        self, device: torch.device, vocab_size: int, max_concurrency: int = 3
+        self,
+        device: torch.device,
+        vocab_size: int,
+        max_concurrency: int | None = None,
     ) -> None:
         self.device = device
         self.vocab_size = vocab_size
+        if max_concurrency is None:
+            max_concurrency = (
+                3 if (device.type == "cuda" and ENV.GRAMMAR_UVA.current()) else 2
+            )
         self.max_concurrency = max(2, max_concurrency)
         self._slots: list[_BitmaskSlot | None] = [None] * self.max_concurrency
         self._curr: int = 0

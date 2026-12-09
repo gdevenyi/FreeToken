@@ -288,10 +288,13 @@ def test_sparse_verify_eligibility_and_fallbacks():
     ) == (False, 0)
 
 
-def test_parallel_lm_head_defer_verify_gather_toggle():
+def test_parallel_lm_head_defer_verify_gather_toggle(monkeypatch):
     """ParallelLMHead.forward defers all_gather on verify batches only when _defer_verify_gather=True."""
+    from freetoken import core
     from freetoken.core import Context, set_global_ctx
     from freetoken.layers.embedding import ParallelLMHead
+
+    monkeypatch.setattr(core, "_GLOBAL_CTX", None)
 
     vocab, hidden = 32, 8
     peers: dict[str, list[torch.Tensor | None]] = {
@@ -1207,3 +1210,109 @@ def test_dflash_fused_conv_residual_norm_and_gsub_and_commit_block(monkeypatch):
         [4, 5, -1, -1],
         [8, -1, -1, -1],
     ]
+
+
+def test_spec_runner_double_buffered_timing_events_tp1_and_tp2():
+    """Verify SpecRunner measures pending['timing_events'] on TP=1 and keeps Round N events intact during Round N+1 on TP=2."""
+    from freetoken.spec.runner import SpecRunner
+
+    class _FakeCudaEvent:
+        def __init__(self, label: str, ready: bool = True, stamp: float = 0.0):
+            self.label = label
+            self.ready = ready
+            self.stamp = stamp
+
+        def query(self) -> bool:
+            return self.ready
+
+        def elapsed_time(self, other: _FakeCudaEvent) -> float:
+            return float(other.stamp - self.stamp)
+
+    observed: list[tuple[float, float]] = []
+
+    runner = object.__new__(SpecRunner)
+    runner.device = SimpleNamespace(type="cuda")
+    runner.k = 3
+    slot0 = (
+        _FakeCudaEvent("d0s", True, 1.0),
+        _FakeCudaEvent("d0e", True, 2.5),
+        _FakeCudaEvent("v0s", True, 3.0),
+        _FakeCudaEvent("v0e", True, 7.0),
+    )
+    slot1 = (
+        _FakeCudaEvent("d1s", False, 10.0),
+        _FakeCudaEvent("d1e", False, 19.0),
+        _FakeCudaEvent("v1s", False, 20.0),
+        _FakeCudaEvent("v1e", False, 35.0),
+    )
+    runner._timing_events_ring = [slot0, slot1]
+    runner._timing_events_idx = 0
+    runner._active_timing_events = None
+    runner._suffix = None
+    runner._adaptive = SimpleNamespace(
+        enabled=True,
+        observe_round=lambda **kw: observed.append((kw["draft_ms"], kw["verify_ms"])),
+    )
+
+    # TP=1: Round 0 selects slot0; _flush_pending_round must measure slot0 even after clearing _pending_round.
+    ev0 = runner._select_round_timing_events()
+    assert ev0 is slot0
+    runner._pending_round = {
+        "bs": 1,
+        "reqs": [],
+        "total_drafted": 3,
+        "total_verify": 4,
+        "emitted_host": torch.tensor([2], dtype=torch.int64),
+        "has_draft": True,
+        "timing_events": ev0,
+        "cpu_draft_ms": 99.0,
+        "cpu_verify_ms": 99.0,
+    }
+    runner._flush_pending_round()
+    assert runner._pending_round is None
+    assert observed == [(1.5, 4.0)]
+
+    # TP=2: Round N holds slot1 while Round N+1 selects slot0 (in-flight); measuring Round N reads slot1, not slot0.
+    ev_n = runner._select_round_timing_events()
+    assert ev_n is slot1
+    slot1[1].ready = True
+    slot1[3].ready = True
+    prev_for_tp = {
+        "has_draft": True,
+        "timing_events": ev_n,
+        "cpu_draft_ms": 0.1,
+        "cpu_verify_ms": 0.2,
+    }
+    ev_next = runner._select_round_timing_events()
+    assert ev_next is slot0
+    assert runner._measure_pending_timings_for(prev_for_tp) == (9.0, 15.0)
+
+
+def test_dflash_post_verify_orders_ctx_stream_after_early_commit():
+    """DFlashProposer.post_verify must order ctx.stream after _early_commit_done when early commit handled batch."""
+    from freetoken.spec.dflash.proposer import DFlashProposer
+
+    waited: list[object] = []
+
+    class _FakeStream:
+        def wait_event(self, ev):
+            waited.append(ev)
+
+    fake_done = object()
+    stream = _FakeStream()
+    prop = object.__new__(DFlashProposer)
+    prop.block = 4
+    prop.ctx = SimpleNamespace(stream=stream)
+    prop._ring_written_hi = {}
+    prop._early_commit_done = fake_done
+    prop._early_commit_inflight = True
+    batch = SimpleNamespace(reqs=[], rows_per_req=4)
+    prop._early_committed_batch = batch
+    prop._run_inject = lambda _b: (_ for _ in ()).throw(
+        AssertionError("_run_inject must not re-run after early commit")
+    )
+
+    prop.post_verify(batch, torch.zeros((1, 4)), torch.zeros((1,)))
+    assert prop._early_committed_batch is None
+    assert prop._early_commit_inflight is False
+    assert waited == [fake_done]

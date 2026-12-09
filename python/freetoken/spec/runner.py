@@ -100,16 +100,21 @@ class SpecRunner:
         self._pending_round: dict | None = None
         self._last_drafted_count: int = 0
         self._last_draft_cpu_ms: float = 0.0
-        self._timing_events: tuple | None = (
-            (
-                torch.cuda.Event(enable_timing=True),
-                torch.cuda.Event(enable_timing=True),
-                torch.cuda.Event(enable_timing=True),
-                torch.cuda.Event(enable_timing=True),
-            )
+        self._timing_events_ring: list[tuple] | None = (
+            [
+                (
+                    torch.cuda.Event(enable_timing=True),
+                    torch.cuda.Event(enable_timing=True),
+                    torch.cuda.Event(enable_timing=True),
+                    torch.cuda.Event(enable_timing=True),
+                )
+                for _ in range(2)
+            ]
             if self.device.type == "cuda"
             else None
         )
+        self._timing_events_idx: int = 0
+        self._active_timing_events: tuple | None = None
         self._timing_has_draft: bool = False
         self._adaptive_skipped_drafts: int = 0
         self._timing_host_bufs: list[torch.Tensor] | None = None
@@ -244,26 +249,23 @@ class SpecRunner:
                 # 63-bit positive random seed (rank 0 decides both draft and verify via TP all_reduce).
                 seeds[req.uid] = secrets.randbits(63)
 
+    def _select_round_timing_events(self) -> tuple | None:
+        """Advance to the other half of the double-buffered CUDA timing event ring."""
+        ring = getattr(self, "_timing_events_ring", None)
+        if ring is None:
+            return getattr(self, "_timing_events", None)
+        idx = getattr(self, "_timing_events_idx", 0)
+        events = ring[idx]
+        self._timing_events_idx = 1 - idx
+        self._active_timing_events = events
+        return events
+
     def _measure_pending_timings(self) -> tuple[float, float]:
         """Read non-blocking (draft_ms, verify_ms) for the previously completed step."""
         pending = getattr(self, "_pending_round", None)
         if pending is None:
             return 0.0, 0.0
-        events = getattr(self, "_timing_events", None)
-        if events is not None and self.device.type == "cuda":
-            d_s, d_e, v_s, v_e = events
-            try:
-                if v_e.query():
-                    v_ms = float(v_s.elapsed_time(v_e))
-                    d_ms = (
-                        float(d_s.elapsed_time(d_e))
-                        if pending["has_draft"] and d_e.query()
-                        else 0.0
-                    )
-                    return d_ms, v_ms
-            except Exception:  # noqa: BLE001
-                pass
-        return float(pending["cpu_draft_ms"]), float(pending["cpu_verify_ms"])
+        return self._measure_pending_timings_for(pending)
 
     def _flush_pending_round(
         self, override_timings: tuple[float, float] | None = None
@@ -276,7 +278,7 @@ class SpecRunner:
             return
         self._pending_round = None
         d_ms, v_ms = (
-            self._measure_pending_timings()
+            self._measure_pending_timings_for(pending)
             if override_timings is None
             else override_timings
         )
@@ -375,6 +377,7 @@ class SpecRunner:
             self._last_drafted_count = 0
             self._last_draft_cpu_ms = 0.0
             self._timing_has_draft = False
+            self._active_timing_events = None
             self._adaptive_skipped_drafts = (
                 getattr(self, "_adaptive_skipped_drafts", 0) + 1
             )
@@ -383,7 +386,7 @@ class SpecRunner:
             )
             return
 
-        events = getattr(self, "_timing_events", None)
+        events = self._select_round_timing_events()
         stream = (
             getattr(self.engine, "stream", None) if self.engine is not None else None
         )
@@ -441,6 +444,7 @@ class SpecRunner:
             self._last_drafted_count = 0
             self._last_draft_cpu_ms = 0.0
             self._timing_has_draft = False
+            self._active_timing_events = None
         use_gumbel = (
             gumbel_verify_enabled()
             and sample_args.temperatures is not None
@@ -454,7 +458,11 @@ class SpecRunner:
             engine.sampler.attach_verify_grammar(batch, sample_args, drafts)
         batch.features = self.feature_sink(batch)
 
-        events = getattr(self, "_timing_events", None)
+        events = getattr(self, "_active_timing_events", None)
+        self._active_timing_events = None
+        if events is None:
+            events = self._select_round_timing_events()
+            self._active_timing_events = None
         t_v0 = time.perf_counter()
         if events is not None and engine.stream is not None:
             events[2].record(engine.stream)
@@ -638,6 +646,7 @@ class SpecRunner:
                 if self.device.type != "cuda"
                 else host[:, width],
                 "has_draft": getattr(self, "_timing_has_draft", False),
+                "timing_events": events,
                 "cpu_draft_ms": getattr(self, "_last_draft_cpu_ms", 0.0),
                 "cpu_verify_ms": verify_cpu_ms,
             }
@@ -657,7 +666,9 @@ class SpecRunner:
         )
 
     def _measure_pending_timings_for(self, pending: dict) -> tuple[float, float]:
-        events = getattr(self, "_timing_events", None)
+        events = pending.get("timing_events")
+        if events is None:
+            events = getattr(self, "_timing_events", None)
         if events is not None and self.device.type == "cuda":
             d_s, d_e, v_s, v_e = events
             try:

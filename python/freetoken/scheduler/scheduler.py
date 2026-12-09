@@ -286,7 +286,8 @@ class Scheduler(SchedulerIOMixin):
     def run_when_idle(self) -> None:
         """Called when the scheduler is idle to perform background tasks."""
         logger.info_rank0("Scheduler is idle, waiting for new reqs...")
-        self._refresh_gpu_mem_offpath(force=True)
+        if hasattr(self, "_refresh_gpu_mem_offpath"):
+            self._refresh_gpu_mem_offpath(force=True)
         self.cache_manager.check_integrity()
 
     @torch.inference_mode()
@@ -370,7 +371,10 @@ class Scheduler(SchedulerIOMixin):
             is not None  # a queued rebuild to drain toward + execute
             or self._pending_flush
             is not None  # a deferred flush to run at idle or time out
-            or self._has_idle_prefill_ahead()
+            or (
+                hasattr(self, "_has_idle_prefill_ahead")
+                and self._has_idle_prefill_ahead()
+            )
         )
         for msg in self.receive_msg(blocking=blocking):
             self._process_one_msg(msg)
@@ -431,7 +435,10 @@ class Scheduler(SchedulerIOMixin):
             or self._pending_rebuild is not None  # a queued rebuild to execute at idle
             or self._pending_flush
             is not None  # a deferred flush to run at idle or time out
-            or self._has_idle_prefill_ahead()
+            or (
+                hasattr(self, "_has_idle_prefill_ahead")
+                and self._has_idle_prefill_ahead()
+            )
         )
         for msg in self.receive_msg(blocking=blocking):
             self._process_one_msg(msg)
@@ -712,7 +719,8 @@ class Scheduler(SchedulerIOMixin):
                         self.decode_manager.remove_req(req)
                         deferred_free.append(req)
                         new_finished_reqs.add(req)
-                        self._maybe_enqueue_prefill_ahead(req)
+                        if hasattr(self, "_maybe_enqueue_prefill_ahead"):
+                            self._maybe_enqueue_prefill_ahead(req)
                     elif batch.is_prefill and req.table_idx != -1:
                         # Defer prefix-cache insertion until after send_result(reply) so the
                         # client gets the first token before radix-tree / host-tier bookkeeping.
@@ -752,7 +760,8 @@ class Scheduler(SchedulerIOMixin):
             swa_tokens = self._swa_token_usage()
         # Off-critical-path GPU memory refresh (magnitude b3f4b66c9): runs AFTER send_result(reply)
         # so replies reach the client before any allocator stats / cuMemGetInfo query.
-        self._refresh_gpu_mem_offpath(force=False)
+        if hasattr(self, "_refresh_gpu_mem_offpath"):
+            self._refresh_gpu_mem_offpath(force=False)
         self.status_reporter.report_batch(
             batch,
             running_reqs=len(self.decode_manager.running_reqs),
@@ -1781,7 +1790,10 @@ class Scheduler(SchedulerIOMixin):
                 policy.note_decode()
             else:
                 policy.note_no_decode()
-        if batch is None and not self._kv_backpressure_defers_prefill():
+        if batch is None and not (
+            hasattr(self, "_kv_backpressure_defers_prefill")
+            and self._kv_backpressure_defers_prefill()
+        ):
             batch = self.prefill_manager.schedule_next_batch(self.prefill_budget)
             if batch is not None and policy is not None:
                 policy.note_prefill()
@@ -1789,7 +1801,7 @@ class Scheduler(SchedulerIOMixin):
             batch = self.decode_manager.schedule_next_batch()
             if batch is not None and policy is not None:
                 policy.note_decode()
-        if batch is None:
+        if batch is None and hasattr(self, "_pop_idle_prefill_ahead"):
             batch = self._pop_idle_prefill_ahead()
         if batch is None:
             return None

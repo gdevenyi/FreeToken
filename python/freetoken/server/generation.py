@@ -1023,6 +1023,8 @@ async def _submit_phase2_continuation(
         {"role": "assistant", "reasoning_content": thinking_body, "content": "\n"},
     ]
     ctk2 = {**(spec.chat_template_kwargs or {}), "continue_final_message": True}
+    refs = collect_image_refs(spec.messages)
+    images = await _resolve_images(refs, state) if refs else None
     uid2 = state.new_user()
     await send_new_request(
         state,
@@ -1033,6 +1035,7 @@ async def _submit_phase2_continuation(
             sampling_params=sp2,
             chat_template_kwargs=ctk2,
             tools=spec.template_tools,
+            images=images,
             inline_system_policy=spec.inline_system_policy,
             tool_choice_mode=spec.tool_choice_mode,
             response_format=spec.response_format,

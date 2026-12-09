@@ -1138,6 +1138,8 @@ class DFlashProposer(Proposer):
                 written[req.table_idx] = int(req.cached_len) + width
         if getattr(self, "_early_committed_batch", None) is batch:
             self._early_committed_batch = None
+            ctx_obj = getattr(self, "ctx", None)
+            self.wait_early_commit(ctx_obj.stream if ctx_obj is not None else None)
             return
         self._run_inject(batch)
 
