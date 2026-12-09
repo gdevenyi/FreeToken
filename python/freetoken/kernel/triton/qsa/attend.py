@@ -8,6 +8,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from freetoken.env import ENV
 from freetoken.kernel.triton.bf16_linear import pdl_enabled
 from freetoken.kernel.triton.kv_rows import (
     kv_row_scale,
@@ -66,12 +67,14 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     USE_PDL: tl.constexpr,
     BOUNDED: tl.constexpr,
     HAS_GATE: tl.constexpr = False,
+    COALESCED_K: tl.constexpr = True,
 ) -> None:
     # row * stride can overflow int32 for large row counts.
     row = tl.program_id(0).to(tl.int64)
     kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
     request = tl.load(token_to_req_ptr + row)
+    request_ok = (request >= 0) & (request < num_requests)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -80,6 +83,45 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     dim_offsets = tl.arange(0, HEAD_DIM)
     column_offsets = tl.arange(0, BLOCK_N)
     first_head = kv_head * GROUP_SIZE
+
+    # Dynamic bounds avoid padded main-loop iterations for uneven splits; BOUNDED trims to each row's live prefix.
+    if BOUNDED:
+        live_cols = tl.minimum(tl.maximum(tl.load(positions_ptr + row), 0) + 1, TOPK)
+        live_tiles = (live_cols + BLOCK_N - 1) // BLOCK_N
+        split_tile_start = split_id * live_tiles // NUM_SPLITS
+        split_tile_end = (split_id + 1) * live_tiles // NUM_SPLITS
+    else:
+        split_tile_start = split_id * NUM_TILES // NUM_SPLITS
+        split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
+
+    if COALESCED_K:
+        is_empty = (~request_ok) | (split_tile_start >= split_tile_end)
+        if is_empty:
+            output_mask = head_offsets[:, None] < GROUP_SIZE
+            if NUM_SPLITS == 1:
+                tl.store(
+                    output_ptr
+                    + row * stride_output_row
+                    + (first_head + head_offsets[:, None]) * stride_output_head
+                    + dim_offsets[None, :],
+                    tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32).to(
+                        output_ptr.dtype.element_ty
+                    ),
+                    mask=output_mask,
+                )
+            else:
+                tl.store(
+                    partial_lse_ptr
+                    + (split_id.to(tl.int64) * num_rows + row) * NUM_QUERY_HEADS
+                    + first_head
+                    + head_offsets,
+                    tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32),
+                    mask=head_offsets < GROUP_SIZE,
+                )
+            if USE_PDL:
+                tl.extra.cuda.gdc_launch_dependents()
+            return
+
     query = tl.load(
         q_ptr
         + row * stride_q_row
@@ -94,15 +136,6 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
     softmax_scale_log2: tl.constexpr = (HEAD_DIM**-0.5) * 1.4426950408889634
 
-    # Dynamic bounds avoid padded main-loop iterations for uneven splits; BOUNDED trims to each row's live prefix.
-    if BOUNDED:
-        live_cols = tl.minimum(tl.maximum(tl.load(positions_ptr + row), 0) + 1, TOPK)
-        live_tiles = (live_cols + BLOCK_N - 1) // BLOCK_N
-        split_tile_start = split_id * live_tiles // NUM_SPLITS
-        split_tile_end = (split_id + 1) * live_tiles // NUM_SPLITS
-    else:
-        split_tile_start = split_id * NUM_TILES // NUM_SPLITS
-        split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
     for tile in range(split_tile_start, split_tile_end):
         columns = tile * BLOCK_N + column_offsets
         logical_token = tl.load(
@@ -110,111 +143,145 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             mask=columns < TOPK,
             other=-1,
         )
-        safe_token = tl.maximum(logical_token, 0)
-        logical_page = safe_token // PAGE_SIZE
-        page_offset = safe_token % PAGE_SIZE
-        valid = (
-            (request >= 0)
-            & (request < num_requests)
-            & (logical_token >= 0)
-            & (logical_page < PAGE_TABLE_WIDTH)
+        # On single-split prefill, skip all-(-1) padded tiles; on split-decode keep the loop branch-free for pipelining.
+        has_any = (
+            (tl.max(logical_token, axis=0) >= 0)
+            if (COALESCED_K and NUM_SPLITS == 1)
+            else True
         )
-        physical_page = tl.load(
-            block_table_ptr
-            + safe_request.to(tl.int64) * stride_table_req
-            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
-            mask=valid,
-            other=-1,
-        )
-        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
-        # physical_page * block stride can overflow int32 for large caches.
-        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
-        # bf16 loads directly: through kv_tile the 64-row tile is scheduled differently and its register use changes
-        if KV_FMT == "none":
-            keys = tl.load(
-                k_cache_ptr
-                + safe_page[None, :] * stride_k_block
-                + page_offset[None, :] * stride_k_token
-                + kv_head * stride_k_head
-                + dim_offsets[:, None],
-                mask=valid[None, :],
-                other=0.0,
+        if has_any:
+            safe_token = tl.maximum(logical_token, 0)
+            logical_page = safe_token // PAGE_SIZE
+            page_offset = safe_token % PAGE_SIZE
+            valid = (
+                request_ok & (logical_token >= 0) & (logical_page < PAGE_TABLE_WIDTH)
             )
-            values = tl.load(
-                v_cache_ptr
-                + safe_page[:, None] * stride_v_block
-                + page_offset[:, None] * stride_v_token
-                + kv_head * stride_v_head
-                + dim_offsets[None, :],
-                mask=valid[:, None],
-                other=0.0,
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request.to(tl.int64) * stride_table_req
+                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                mask=valid,
+                other=-1,
             )
-        elif KV_FMT == "nvfp4":
-            slot_rows = (safe_page * PAGE_SIZE + page_offset)[:, None]
-            keys = tl.trans(
-                kv_tile_fp4(
-                    k_cache_ptr
-                    + (safe_page * stride_k_block + page_offset * stride_k_token)[
+            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+            # physical_page * block stride can overflow int32 for large caches.
+            safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+            # bf16 loads directly: through kv_tile the 64-row tile is scheduled differently and its register use changes
+            if KV_FMT == "none":
+                if COALESCED_K:
+                    keys = tl.trans(
+                        tl.load(
+                            k_cache_ptr
+                            + safe_page[:, None] * stride_k_block
+                            + page_offset[:, None] * stride_k_token
+                            + kv_head * stride_k_head
+                            + dim_offsets[None, :],
+                            mask=valid[:, None],
+                            other=0.0,
+                        )
+                    )
+                else:
+                    keys = tl.load(
+                        k_cache_ptr
+                        + safe_page[None, :] * stride_k_block
+                        + page_offset[None, :] * stride_k_token
+                        + kv_head * stride_k_head
+                        + dim_offsets[:, None],
+                        mask=valid[None, :],
+                        other=0.0,
+                    )
+                values = tl.load(
+                    v_cache_ptr
+                    + safe_page[:, None] * stride_v_block
+                    + page_offset[:, None] * stride_v_token
+                    + kv_head * stride_v_head
+                    + dim_offsets[None, :],
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+            elif KV_FMT == "nvfp4":
+                slot_rows = (safe_page * PAGE_SIZE + page_offset)[:, None]
+                keys = tl.trans(
+                    kv_tile_fp4(
+                        k_cache_ptr
+                        + (safe_page * stride_k_block + page_offset * stride_k_token)[
+                            :, None
+                        ]
+                        + kv_head * stride_k_head,
+                        k_scale_ptr
+                        + slot_rows * stride_k_scale
+                        + kv_head * (HEAD_DIM // 16),
+                        valid,
+                        HEAD_DIM,
+                    )
+                )
+                values = kv_tile_fp4(
+                    v_cache_ptr
+                    + (safe_page * stride_v_block + page_offset * stride_v_token)[
                         :, None
                     ]
-                    + kv_head * stride_k_head,
-                    k_scale_ptr
-                    + slot_rows * stride_k_scale
+                    + kv_head * stride_v_head,
+                    v_scale_ptr
+                    + slot_rows * stride_v_scale
                     + kv_head * (HEAD_DIM // 16),
                     valid,
                     HEAD_DIM,
                 )
+            else:
+                if COALESCED_K:
+                    keys = tl.trans(
+                        kv_tile(
+                            k_cache_ptr
+                            + safe_page[:, None] * stride_k_block
+                            + page_offset[:, None] * stride_k_token
+                            + kv_head * stride_k_head
+                            + dim_offsets[None, :],
+                            valid[:, None],
+                            KV_FMT,
+                        )
+                    )
+                else:
+                    keys = kv_tile(
+                        k_cache_ptr
+                        + safe_page[None, :] * stride_k_block
+                        + page_offset[None, :] * stride_k_token
+                        + kv_head * stride_k_head
+                        + dim_offsets[:, None],
+                        valid[None, :],
+                        KV_FMT,
+                    )
+                values = kv_tile(
+                    v_cache_ptr
+                    + safe_page[:, None] * stride_v_block
+                    + page_offset[:, None] * stride_v_token
+                    + kv_head * stride_v_head
+                    + dim_offsets[None, :],
+                    valid[:, None],
+                    KV_FMT,
+                )
+            scale_rows = safe_page * PAGE_SIZE + page_offset
+            key_scales = kv_row_scale(
+                k_scale_ptr + scale_rows * stride_k_scale + kv_head, valid, KV_FMT
             )
-            values = kv_tile_fp4(
-                v_cache_ptr
-                + (safe_page * stride_v_block + page_offset * stride_v_token)[:, None]
-                + kv_head * stride_v_head,
-                v_scale_ptr + slot_rows * stride_v_scale + kv_head * (HEAD_DIM // 16),
-                valid,
-                HEAD_DIM,
+            value_scales = kv_row_scale(
+                v_scale_ptr + scale_rows * stride_v_scale + kv_head, valid, KV_FMT
             )
-        else:
-            keys = kv_tile(
-                k_cache_ptr
-                + safe_page[None, :] * stride_k_block
-                + page_offset[None, :] * stride_k_token
-                + kv_head * stride_k_head
-                + dim_offsets[:, None],
-                valid[None, :],
-                KV_FMT,
+            scores = tl.dot(query, keys)
+            # Scaling scores avoids re-quantizing a scaled query to BF16.
+            scores *= softmax_scale_log2
+            scores = tl.where(valid[None, :], scores * key_scales[None, :], -1.0e20)
+            next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+            alpha = tl.math.exp2(max_value - next_max)
+            probabilities = tl.where(
+                valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
             )
-            values = kv_tile(
-                v_cache_ptr
-                + safe_page[:, None] * stride_v_block
-                + page_offset[:, None] * stride_v_token
-                + kv_head * stride_v_head
-                + dim_offsets[None, :],
-                valid[:, None],
-                KV_FMT,
+            accumulator = tl.dot(
+                (probabilities * value_scales[None, :]).to(values.dtype),
+                values,
+                acc=accumulator * alpha[:, None],
             )
-        scale_rows = safe_page * PAGE_SIZE + page_offset
-        key_scales = kv_row_scale(
-            k_scale_ptr + scale_rows * stride_k_scale + kv_head, valid, KV_FMT
-        )
-        value_scales = kv_row_scale(
-            v_scale_ptr + scale_rows * stride_v_scale + kv_head, valid, KV_FMT
-        )
-        scores = tl.dot(query, keys)
-        # Scaling scores avoids re-quantizing a scaled query to BF16.
-        scores *= softmax_scale_log2
-        scores = tl.where(valid[None, :], scores * key_scales[None, :], -1.0e20)
-        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
-        alpha = tl.math.exp2(max_value - next_max)
-        probabilities = tl.where(
-            valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
-        )
-        accumulator = tl.dot(
-            (probabilities * value_scales[None, :]).to(values.dtype),
-            values,
-            acc=accumulator * alpha[:, None],
-        )
-        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
-        max_value = next_max
+            normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
+            max_value = next_max
 
     has_values = normalizer > 0
     normalized_output = tl.where(
@@ -309,7 +376,8 @@ def _qsa_merge_splitk_kernel(
     )
     lse_max = tl.max(lse, axis=0)
     has_values = lse_max > -float("inf")
-    shifted = tl.where(split_mask & has_values, lse - lse_max, -float("inf"))
+    valid_split = split_mask & (lse > -float("inf"))
+    shifted = tl.where(valid_split & has_values, lse - lse_max, -float("inf"))
     weights = tl.math.exp2(shifted)
     denominator = tl.sum(weights, axis=0)
     partial_output = tl.load(
@@ -320,7 +388,7 @@ def _qsa_merge_splitk_kernel(
         )
         * HEAD_DIM
         + dim_offsets[None, :],
-        mask=split_mask[:, None],
+        mask=valid_split[:, None],
         other=0.0,
     )
     merged = tl.sum(partial_output * weights[:, None], axis=0)
@@ -355,6 +423,7 @@ def qsa_sparse_paged_attention(
     is_prefill: bool = False,
     output_gate: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
+    coalesced_k: bool | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged K/V caches."""
 
@@ -478,6 +547,9 @@ def qsa_sparse_paged_attention(
     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
     pdl = pdl_enabled()
     positions_arg = positions if positions is not None else token_to_req
+    use_coalesced_k = (
+        bool(ENV.QSA_COALESCED_K.value) if coalesced_k is None else bool(coalesced_k)
+    )
     _qsa_sparse_paged_gqa_splitk_kernel[partial_grid](
         q,
         k_cache,
@@ -525,6 +597,7 @@ def qsa_sparse_paged_attention(
         USE_PDL=pdl,
         BOUNDED=positions is not None,
         HAS_GATE=has_gate,
+        COALESCED_K=use_coalesced_k,
         num_warps=partial_warps,
         num_stages=2,
         **({"launch_pdl": True} if pdl else {}),

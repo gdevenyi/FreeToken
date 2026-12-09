@@ -205,6 +205,22 @@ class EnvClassSingleton:
     PCIE_AR_FP32_ACC = EnvBool(True)
     PCIE_AR_FUSED_NORM = EnvBool(False)
 
+    # QSA attention, indexer, and host KV compression toggles
+    # Coalesced (BLOCK_N, D) + tl.trans() K-tile loads and empty-split early exit in QSA Triton attend
+    QSA_COALESCED_K = EnvBool(True)
+    # Bypass QSA sparse selection/gather and run dense causal paged attention on prefill batches with max_seq_len <= threshold; 0 = off
+    QSA_DENSE_BYPASS = EnvInt(2048)
+    # Exact union-grouped QSA sparse prefill (groups consecutive query rows of one request to share K/V loads; KL=0.0)
+    QSA_UNION_PREFILL = EnvBool(True)
+    # Group concurrent decode/verify requests sharing >=128 physical prefix pages to load shared compressed index keys once
+    QSA_SHARED_PREFIX_INDEX = EnvBool(True)
+    # 1-pass 12-bit top histogram + early-exit refinement in QSA block top-k selection
+    QSA_HIST_TOPK = EnvBool(True)
+    # Opt-in TurboQuant cold-page compression in QSA host KV arena (default 0; KLD-gated)
+    KV_HOST_TURBOQUANT = EnvBool(False)
+    # Bit width for TurboQuant cold-page host KV compression (2, 2.5, 3, 3.5, 4)
+    KV_HOST_TURBOQUANT_BITS = EnvFloat(3.5)
+
     def __new__(cls):
         # single instance
         if cls._instance is None:
