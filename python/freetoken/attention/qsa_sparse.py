@@ -153,6 +153,7 @@ class QSASparseMetadata(BaseAttnMetadata):
     # Prefill scoring: row-tile maps per (start, end) row chunk, built by the first QSA layer.
     score_tiles:      dict | None = None
     union_groups:     tuple | None = None
+    shared_plan:      tuple | None = None
     is_prefill:       bool = False
     use_dense_bypass: bool = False
     q_index:          torch.Tensor | None = None  # [T, index_heads, index_head_dim], the current layer's normed+roped index queries
@@ -672,9 +673,13 @@ class QSASparseAttnBackend(BaseAttnBackend):
     ) -> torch.Tensor:
         """Score complete visible blocks, take the top-k, expand them to token indices."""
         from freetoken.kernel.triton.qsa import (
+            SHARED_PREFIX_GROUP_ROWS,
+            SHARED_PREFIX_MIN_PAGES,
             expand_qsa_block_indices,
             qsa_mqa_paged,
             qsa_mqa_paged_rows,
+            qsa_mqa_shared_prefix,
+            qsa_plan_shared_prefix,
             qsa_score_tile_map,
         )
 
@@ -690,6 +695,33 @@ class QSASparseAttnBackend(BaseAttnBackend):
         rows_per_chunk = max(
             group, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1) // group * group
         )
+        bs = md.block_table.shape[0]
+        use_shared_prefix = (
+            bool(ENV.QSA_SHARED_PREFIX_INDEX.value)
+            and not md.is_prefill
+            and not row_tiles
+            and self.index_heads == 4
+            and bs >= 2
+            and 1 <= group <= SHARED_PREFIX_GROUP_ROWS // 2
+            and rows == bs * group
+            and rows_per_chunk >= rows
+            and md.block_table.shape[1] >= SHARED_PREFIX_MIN_PAGES
+        )
+        shared_plan: tuple[torch.Tensor, ...] | None = None
+        if use_shared_prefix:
+            if slot == 0 or md.shared_plan is None:
+                md.shared_plan = qsa_plan_shared_prefix(
+                    md.block_table,
+                    md.seq_lens,
+                    positions,
+                    self.cmp_page_size,
+                    self.ratio,
+                    rows_per_request=group,
+                    min_shared_pages=SHARED_PREFIX_MIN_PAGES,
+                    min_scored=min_scored,
+                    buffers=self._shared_plan_buffers(bs),
+                )
+            shared_plan = md.shared_plan
         for start in range(0, rows, rows_per_chunk):
             end = min(start + rows_per_chunk, rows)
             chunk = slice(start, end)
@@ -721,6 +753,25 @@ class QSASparseAttnBackend(BaseAttnBackend):
                     min_scored=min_scored,
                 )
             else:
+                req_start_col: torch.Tensor | None = None
+                if shared_plan is not None:
+                    (
+                        req_start_col,
+                        group_leader,
+                        group_cols,
+                        group_rows_t,
+                        group_nrows,
+                    ) = shared_plan
+                    qsa_mqa_shared_prefix(
+                        q_index[chunk],
+                        cmp_pages,
+                        md.block_table,
+                        group_leader,
+                        group_cols,
+                        group_rows_t,
+                        group_nrows,
+                        logits,
+                    )
                 qsa_mqa_paged(
                     q_index[chunk],
                     cmp_pages,
@@ -733,6 +784,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
                     visible,
                     rows_per_request=group,
                     min_scored=min_scored,
+                    start_col=req_start_col,
                 )
             if select is not None:
                 select(
@@ -817,6 +869,25 @@ class QSASparseAttnBackend(BaseAttnBackend):
         )
         return self.eager_select_scratch[:rows]
 
+    def _shared_plan_buffers(self, bs: int) -> tuple[torch.Tensor, ...] | None:
+        """Static graph buffers for the shared-prefix planner when captured, else None."""
+        max_groups = max(1, bs // 2)
+        req_start = self._graph.get("shared_req_start_col")
+        if (
+            req_start is None
+            or bs > req_start.shape[0]
+            or max_groups > self._graph["shared_group_leader"].shape[0]
+        ):
+            return None
+        return (
+            req_start[:bs],
+            self._graph["shared_req_assigned"][:bs],
+            self._graph["shared_group_leader"][:max_groups],
+            self._graph["shared_group_cols"][:max_groups],
+            self._graph["shared_group_rows"][:max_groups],
+            self._graph["shared_group_nrows"][:max_groups],
+        )
+
     # ----- scratch ------------------------------------------------------------------------
     def _scratch(
         self, name: str, rows: int, *shape: int, dtype: torch.dtype
@@ -874,6 +945,31 @@ class QSASparseAttnBackend(BaseAttnBackend):
             # zero once: the selection leaves its split counters at zero after every launch
             self._graph["select_scratch"] = torch.zeros(
                 (chunk, select_scratch), dtype=torch.int32, device=self.device
+            )
+        if max_bs >= 2 and self.index_heads == 4:
+            from freetoken.kernel.triton.qsa import SHARED_PREFIX_GROUP_ROWS
+
+            max_groups = max(1, max_bs // 2)
+            self._graph["shared_req_start_col"] = torch.zeros(
+                max_bs, dtype=torch.int32, device=self.device
+            )
+            self._graph["shared_req_assigned"] = torch.zeros(
+                max_bs, dtype=torch.int32, device=self.device
+            )
+            self._graph["shared_group_leader"] = torch.full(
+                (max_groups,), -1, dtype=torch.int32, device=self.device
+            )
+            self._graph["shared_group_cols"] = torch.zeros(
+                max_groups, dtype=torch.int32, device=self.device
+            )
+            self._graph["shared_group_rows"] = torch.full(
+                (max_groups, SHARED_PREFIX_GROUP_ROWS),
+                -1,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            self._graph["shared_group_nrows"] = torch.zeros(
+                max_groups, dtype=torch.int32, device=self.device
             )
 
     def prepare_for_capture(self, batch: Batch) -> None:
