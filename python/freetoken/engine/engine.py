@@ -2743,6 +2743,14 @@ class Engine:
 
     def forward_logits(self, batch: Batch) -> torch.Tensor:
         """The batch's logits from its captured graph, or eagerly when none fits."""
+        if (
+            self.linear_state_pool is not None
+            and batch.phase != "verify"
+            and self.linear_state_pool.has_deferred()
+        ):
+            # Captured plain-decode CUDA graphs bypass Python's GDN forward, so flush
+            # any deferred spec-verify GDN commits before replaying a non-verify graph.
+            self.linear_state_pool.flush_deferred()
         runner = self.graph_runner_for(batch)
         use_graph = runner.can_use_cuda_graph(batch)
         attn_backend, _ = self.backends_for(batch)
