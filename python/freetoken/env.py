@@ -187,6 +187,24 @@ class EnvClassSingleton:
     # 1D-stream hc_combine_norm + fused router/top-k/EP-remap/shared-gate kernel in Qwen4ExpMoE (0 = split path)
     FUSED_ROUTER = EnvBool(True)
 
+    # GDN linear-attention optimizations (P0 #7)
+    GDN_DEFERRED_COMMIT = EnvBool(True)
+    FLA_AUTOTUNE_SM89 = EnvBool(True)
+    GDN_HIGH_SM_SPLIT = EnvBool(True)
+
+    # PLE n-gram & last-chunk prefill optimizations (P0 #10, #11b)
+    PLE_FUSED = EnvBool(True)
+    PLE_THP = EnvBool(True)
+    PLE_ODIRECT = EnvBool(True)
+    LAST_CHUNK_CROP = EnvBool(True)
+
+    # CUDA host-gated sync event pool & small pinned staging (P0 #11a)
+    CUDA_EVENT_POOL = EnvBool(True)
+
+    # TP=2 PCIe AllReduce upgrades (P1 #14)
+    PCIE_AR_FP32_ACC = EnvBool(True)
+    PCIE_AR_FUSED_NORM = EnvBool(False)
+
     def __new__(cls):
         # single instance
         if cls._instance is None:
