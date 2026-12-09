@@ -101,6 +101,7 @@ class TritonNvfp4MoEKernel(MoEKernel):
     def apply(
         self, layer, x, topk_weights, topk_ids, view: ExpertView, *, is_prefill: bool
     ):
+        from freetoken.kernel import nvfp4_moe
         from freetoken.moe.fused_nvfp4 import (
             fused_experts_decode_nvfp4_marlin,
             fused_experts_nvfp4,
@@ -118,7 +119,9 @@ class TritonNvfp4MoEKernel(MoEKernel):
         alpha, limit = float(layer.alpha), limit_or_inf(layer)
         ep_size = int(getattr(layer, "ep_size", 1))
         extra = {"has_inactive": True, "ep_size": ep_size} if ep_size > 1 else {}
-        if is_prefill:
+        # resident full-layer banks only (row == expert id); the offload and hybrid slot views stay on the GEMV
+        full_layer = view.n is not None and view.slots is None
+        if is_prefill or (full_layer and nvfp4_moe.decode_takes_gemm(x.shape[0])):
             return fused_experts_nvfp4(
                 x,
                 *banks,
