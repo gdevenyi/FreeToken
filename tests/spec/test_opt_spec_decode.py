@@ -872,3 +872,176 @@ def test_philox_gumbel_max_exact_distribution_and_coupling_boost():
     )
     assert torch.equal(g_out[1], ref_out[1])
     assert int(g_em[1]) == int(ref_em[1])
+
+
+# ==============================================================================
+# P0 #5: CPU Suffix Automaton & Lazy JSON/Diff Shadow Matcher
+# ==============================================================================
+
+
+def test_suffix_drafter_raw_cursor_and_tail_grafting():
+    """3-gram + 6-gram + O(1) cursor hint proposes exact code continuations and supports propose_after grafting."""
+    from freetoken.spec.suffix import SuffixDrafter
+
+    d = SuffixDrafter(min_match=4, max_match=16, enable_shadow=False)
+    prompt = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
+    d.append(prompt)
+    # Output starts repeating prompt prefix [10, 20, 30, 40, 50, 60]
+    d.append([999, 10, 20, 30, 40, 50, 60])
+    toks, mlen, src = d.propose(5)
+    assert src == 1 and mlen == 6
+    assert toks == [70, 80, 90, 100, 110]
+
+    # Mode B: propose_after grafts suffix tails past a 2-token DFlash prefix.
+    d2 = SuffixDrafter(min_match=4, max_match=16, enable_shadow=False)
+    d2.append(prompt)
+    d2.append([999, 10, 20])
+    graft, glen, gsrc = d2.propose_after([30, 40], 4)
+    assert gsrc == 1 and glen == 4
+    assert graft == [50, 60, 70, 80]
+
+
+def test_suffix_lazy_json_and_diff_shadow_sam_with_latex_rejection():
+    """Lazy JSON & diff shadow SAMs recover BPE-shifted copies, reject LaTeX macros, and silence after 8 misses."""
+    from freetoken.spec.suffix import (
+        DiffCueState,
+        JsonCueState,
+        ShadowCodec,
+        ShadowSam,
+        SilenceTracker,
+        SuffixDrafter,
+        shadow_json_escape,
+    )
+
+    # 1) JsonCueState rejects LaTeX macros (\nabla, \neq, \\n) without JSON framing, triggers on {"k": "...\n
+    jc = JsonCueState()
+    jc.feed_piece(r"Consider $\nabla f(x) \neq 0$ and \\newline here.")
+    assert not jc.triggered
+    jc.feed_piece('{"code": "line1\\n')
+    assert jc.triggered
+
+    # 2) DiffCueState triggers on unified diff hunk header "@@ -" and file headers.
+    dc = DiffCueState()
+    dc.feed_piece("plain prose with - and + scattered far apart")
+    assert not dc.triggered
+    dc.feed_piece("\n@@ -10,4 +10,5 @@\n")
+    assert dc.triggered
+
+    # 3) SilenceTracker silences for 16 rounds after 8 consecutive 0-accept proposals.
+    st = SilenceTracker()
+    for _ in range(8):
+        assert not st.check_and_tick()
+        st.observe(proposed=4, accepted=0)
+    assert st.silent_for == 16
+    for _ in range(16):
+        assert st.check_and_tick()
+    assert not st.check_and_tick()
+
+    # 4) ShadowSam linear-time build + match recovers JSON-escaped BPE-shifted prompt copies!
+    # Simple byte-level codec where each char is its ord() token id, so "\n" -> [10] raw vs [92, 110] escaped!
+    codec = ShadowCodec(
+        piece=lambda tid: chr(tid) if 0 <= tid < 128 else None,
+        decode=lambda ids: "".join(chr(i) for i in ids if 0 <= i < 128),
+        encode=lambda s: [ord(c) for c in s],
+    )
+    raw_prompt = 'def foo():\n    return "hi"\n'
+    assert shadow_json_escape(raw_prompt) == 'def foo():\\n    return \\"hi\\"\\n'
+
+    sd = SuffixDrafter(
+        min_match=4, max_match=32, shadow_codec=codec, enable_shadow=True
+    )
+    p_ids = codec.encode(raw_prompt)
+    sd.set_prompt_len(len(p_ids))
+    sd.append(p_ids)
+    # Reply emits JSON-escaped start of prompt: raw token match breaks across "\n" vs "\\n",
+    # so the lazy JSON ShadowSam must fire and complete '    return \"hi\"\\n'!
+    reply_ids = codec.encode('{"code":"def foo():\\n')
+    sd.append(reply_ids)
+    toks, mlen, src = sd.propose(8)
+    assert src == 3 and mlen >= 6
+    assert codec.decode(toks) == "    retu"
+
+    # Diff shadow SAM: unified diff reply "+def foo():\n" recovers "+    return \"hi\"\n".
+    sd_diff = SuffixDrafter(
+        min_match=4, max_match=32, shadow_codec=codec, enable_shadow=True
+    )
+    sd_diff.set_prompt_len(len(p_ids))
+    sd_diff.append(p_ids)
+    diff_reply = codec.encode("@@ -1,2 +1,2 @@\n+def foo():\n+")
+    sd_diff.append(diff_reply)
+    dtoks, dlen, dsrc = sd_diff.propose(8)
+    assert dsrc == 4 and dlen >= 6
+    assert codec.decode(dtoks) == "    retu"
+
+    # Direct ShadowSam check with sentinel boundary.
+    sam = ShadowSam()
+    sam.build([1, 2, 3, 4, 5, -1, 1, 2, 3, 9])
+    ml, cp = sam.match([1, 2, 3], min_match=3, max_match=8)
+    assert ml == 3 and sam.emit(cp, 4) == [9]
+
+
+def test_spec_runner_suffix_mode_a_gpu_bypass_and_mixed_splice():
+    """Mode A skips GPU proposer completely when all reqs match; mixed batches splice hits with zero GPU sync."""
+    from freetoken.spec.proposer import SpecProposal
+    from freetoken.spec.runner import SpecRunner
+    from freetoken.spec.suffix import SuffixDraftManager
+
+    k = 4
+    gpu_calls = 0
+
+    def fake_propose(reqs, rows, pending):
+        nonlocal gpu_calls
+        gpu_calls += 1
+        bs = len(reqs)
+        toks = torch.full((bs, k), 777, dtype=torch.int64)
+        q_ids = (
+            torch.arange(k * 2, dtype=torch.int64)
+            .view(1, k, 2)
+            .expand(bs, k, 2)
+            .clone()
+        )
+        q_probs = torch.full((bs, k, 2), 0.5)
+        return SpecProposal(toks, q_ids, q_probs)
+
+    runner = SpecRunner.__new__(SpecRunner)
+    runner.k = k
+    runner.device = torch.device("cpu")
+    runner._comm = None
+    runner._adaptive = None
+    runner._suffix = SuffixDraftManager(
+        enabled=True, min_match=4, bypass_min=6, enable_shadow=False
+    )
+    runner.proposer = SimpleNamespace(propose=fake_propose)
+    runner._proposal = None
+    runner._propose_bufs = None
+    runner._propose_buf_idx = 0
+    runner.engine = None
+
+    # Req 0 has strong 6-token suffix match -> continuation [70, 80, 90, 100].
+    seq0 = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 999, 10, 20, 30, 40, 50, 60]
+    req0 = _make_req(0, SamplingParams(), input_ids=seq0)
+    token_pool = torch.zeros((4, 32), dtype=torch.int32)
+    token_pool[0, req0.cached_len] = seq0[-1]
+
+    # Mode A: solo strong match -> GPU proposer is NOT called!
+    runner.propose_into([req0], token_pool)
+    assert gpu_calls == 0
+    assert runner._suffix.bypass_steps == 1
+    assert runner._proposal is not None and runner._proposal.draft_support_probs is None
+    assert runner._proposal.draft_token_ids[0].tolist() == [70, 80, 90, 100]
+    assert token_pool[0, req0.cached_len + 1 : req0.cached_len + 1 + k].tolist() == [
+        70,
+        80,
+        90,
+        100,
+    ]
+
+    # Mixed batch (req0 hits, req1 misses): GPU proposer runs once, req0 is spliced & its q zeroed (one-hot KL=0.0).
+    req1 = _make_req(1, SamplingParams(temperature=0.7), input_ids=[1, 2, 3, 4, 5])
+    token_pool[1, req1.cached_len] = 5
+    runner.propose_into([req0, req1], token_pool)
+    assert gpu_calls == 1
+    assert runner._proposal.draft_token_ids[0].tolist() == [70, 80, 90, 100]
+    assert runner._proposal.draft_token_ids[1].tolist() == [777, 777, 777, 777]
+    assert float(runner._proposal.draft_support_probs[0].sum()) == 0.0
+    assert float(runner._proposal.draft_support_probs[1, 0].sum()) == 1.0

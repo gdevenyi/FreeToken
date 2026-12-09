@@ -27,6 +27,7 @@ from .sparse_verify import (
     sparse_verify_eligibility,
     sparse_verify_enabled,
 )
+from .suffix import SuffixDraftManager
 
 if TYPE_CHECKING:
     from freetoken.core import Batch, Req
@@ -113,6 +114,9 @@ class SpecRunner:
         self._adaptive_skipped_drafts: int = 0
         self._timing_host_bufs: list[torch.Tensor] | None = None
         self._timing_host_idx: int = 0
+        self._suffix = SuffixDraftManager(
+            model_path=getattr(config, "model_path", None)
+        )
 
     def _ensure_propose_bufs(self, bs: int):
         bufs = getattr(self, "_propose_bufs", None)
@@ -226,6 +230,9 @@ class SpecRunner:
         return self.proposer.feature_sink(batch)
 
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
+        suffix = getattr(self, "_suffix", None)
+        if suffix is not None and suffix.enabled:
+            suffix.on_prefill(batch.reqs)
         self.proposer.on_prefill(batch, next_tokens_gpu)
 
     def _ensure_gumbel_seeds(self, reqs: list[Req]) -> None:
@@ -274,6 +281,9 @@ class SpecRunner:
             else override_timings
         )
         accepted = [int(x) for x in pending["emitted_host"].tolist()]
+        suffix = getattr(self, "_suffix", None)
+        if suffix is not None and suffix.enabled and pending.get("reqs"):
+            suffix.observe_batch(pending["reqs"], self.k, accepted)
         adaptive.observe_round(
             batch_size=int(pending["bs"]),
             total_drafted=int(pending["total_drafted"]),
@@ -296,6 +306,9 @@ class SpecRunner:
         d_ms = float(int(t_host[0].item())) * 1e-3
         v_ms = float(int(t_host[1].item())) * 1e-3
         accepted = synced["accepted_list"]
+        suffix = getattr(self, "_suffix", None)
+        if suffix is not None and suffix.enabled and synced.get("reqs"):
+            suffix.observe_batch(synced["reqs"], self.k, accepted)
         adaptive.observe_round(
             batch_size=int(synced["bs"]),
             total_drafted=int(synced["total_drafted"]),
@@ -327,6 +340,28 @@ class SpecRunner:
         rows.copy_(h_rows, non_blocking=nb)
         cols.copy_(h_cols, non_blocking=nb)
         pending = token_pool[rows, cols]
+        draft_cols = cols.unsqueeze(1) + k_offs
+
+        # P0 #5 Mode A: pure-CPU suffix/SAM bypass (0 VRAM, 0 GPU sync, TP-identical).
+        suffix = getattr(self, "_suffix", None)
+        partial_hits: dict[int, list[int]] = {}
+        if suffix is not None and suffix.enabled:
+            bypass_rows, partial_hits = suffix.try_propose_batch(reqs, self.k)
+            if bypass_rows is not None:
+                if nb:
+                    toks_t = torch.tensor(
+                        bypass_rows, dtype=torch.int64, pin_memory=True
+                    ).to(self.device, non_blocking=True)
+                else:
+                    toks_t = torch.tensor(
+                        bypass_rows, dtype=torch.int64, device=self.device
+                    )
+                self._proposal = SpecProposal(toks_t)
+                self._last_drafted_count = bs * self.k
+                self._last_draft_cpu_ms = 0.0
+                self._timing_has_draft = False
+                token_pool[rows.unsqueeze(1), draft_cols] = toks_t.to(token_pool.dtype)
+                return
 
         adaptive = getattr(self, "_adaptive", None)
         budget = (
@@ -343,7 +378,6 @@ class SpecRunner:
             self._adaptive_skipped_drafts = (
                 getattr(self, "_adaptive_skipped_drafts", 0) + 1
             )
-            draft_cols = cols.unsqueeze(1) + k_offs
             token_pool[rows.unsqueeze(1), draft_cols] = pending.unsqueeze(1).expand(
                 bs, self.k
             )
@@ -356,13 +390,39 @@ class SpecRunner:
         t0 = time.perf_counter()
         if events is not None and stream is not None:
             events[0].record(stream)
-        self._proposal = self.proposer.propose(reqs, rows, pending)
+        proposal = self.proposer.propose(reqs, rows, pending)
         if events is not None and stream is not None:
             events[1].record(stream)
         self._last_draft_cpu_ms = (time.perf_counter() - t0) * 1000.0
         self._last_drafted_count = bs * self.k
         self._timing_has_draft = True
-        draft_cols = cols.unsqueeze(1) + k_offs
+
+        # Mixed-batch CPU suffix splice (zero GPU->CPU sync; marks spliced rows one-hot for KL=0.0).
+        if partial_hits:
+            draft_ids = proposal.draft_token_ids.clone()
+            hit_idx_list = sorted(partial_hits)
+            hit_vals = [partial_hits[i] for i in hit_idx_list]
+            if nb:
+                h_idx = torch.tensor(
+                    hit_idx_list, dtype=torch.int64, pin_memory=True
+                ).to(self.device, non_blocking=True)
+                h_toks = torch.tensor(hit_vals, dtype=torch.int64, pin_memory=True).to(
+                    self.device, non_blocking=True
+                )
+            else:
+                h_idx = torch.tensor(
+                    hit_idx_list, dtype=torch.int64, device=self.device
+                )
+                h_toks = torch.tensor(hit_vals, dtype=torch.int64, device=self.device)
+            draft_ids.index_copy_(0, h_idx, h_toks)
+            if proposal.draft_support_probs is not None:
+                q_mod = proposal.draft_support_probs.clone()
+                q_mod.index_fill_(0, h_idx, 0.0)
+                proposal = SpecProposal(draft_ids, proposal.draft_support_ids, q_mod)
+            else:
+                proposal = SpecProposal(draft_ids)
+
+        self._proposal = proposal
         token_pool[rows.unsqueeze(1), draft_cols] = self._proposal.draft_token_ids.to(
             token_pool.dtype
         )
@@ -571,6 +631,7 @@ class SpecRunner:
                 self._tp_synced_round = prev_for_tp
             self._pending_round = {
                 "bs": bs,
+                "reqs": list(batch.reqs),
                 "total_drafted": getattr(self, "_last_drafted_count", 0),
                 "total_verify": bs * width,
                 "emitted_host": host[:, width].clone()
@@ -615,4 +676,7 @@ class SpecRunner:
     def release(self, req: Req) -> None:
         if hasattr(self, "_gumbel_seeds"):
             self._gumbel_seeds.pop(req.uid, None)
+        suffix = getattr(self, "_suffix", None)
+        if suffix is not None:
+            suffix.release(req)
         self.proposer.release(req)

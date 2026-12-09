@@ -158,6 +158,14 @@ class EnvClassSingleton:
     DFLASH_EARLY_COMMIT = EnvBool(True)
     # Permutation-invariant Philox4x32 Gumbel-Max coupled speculative drafting and verification (KL=0.0)
     GUMBEL_VERIFY = EnvBool(False)
+    # Pure-CPU zero-VRAM Suffix Automaton + lazy JSON/diff shadow matcher (Mode A GPU bypass + Mode B tail grafting; KL=0.0)
+    SUFFIX_DRAFT = EnvBool(False)
+    # Minimum suffix match length (tokens) for CPU suffix draft proposals
+    SUFFIX_MIN_MATCH = EnvInt(4)
+    # Minimum suffix match length (tokens) required to bypass the GPU DFlash2 forward pass completely
+    SUFFIX_BYPASS_MIN = EnvInt(6)
+    # Enable lazy JSON-escaped / unified-diff ShadowSam when FREETOKEN_SUFFIX_DRAFT=1
+    SUFFIX_SHADOW = EnvBool(True)
 
     def __new__(cls):
         # single instance
