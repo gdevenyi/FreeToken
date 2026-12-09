@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections import deque
 from dataclasses import replace
@@ -33,7 +34,7 @@ from freetoken.utils import (
     load_toolcall_anchor_id,
 )
 
-from .cache import CacheManager
+from .cache import CacheManager, kv_admission_fits
 from .config import SchedulerConfig
 from .decode import DecodeManager
 from .interleave import DecodeInterleavePolicy
@@ -244,6 +245,10 @@ class Scheduler(SchedulerIOMixin):
         self._think_end_cache: dict[str, tuple[int, ...]] = {}
         self.gpu_mem_reserved = 0
         self.gpu_mem_read_at = float("-inf")
+        # Off-critical-path GPU memory probe generation tracking (magnitude b3f4b66c9).
+        self._mem_holdings_gen: int = 1
+        self._mem_holdings_read_gen: int = 0
+        self._kv_defer_last_log_at: float = float("-inf")
         self._model_is_mrope = config.model_config.model_is_mrope
         self._warned_cut_image = False
         moe_cache = getattr(self.engine, "moe_offload_cache", None)
@@ -281,6 +286,7 @@ class Scheduler(SchedulerIOMixin):
     def run_when_idle(self) -> None:
         """Called when the scheduler is idle to perform background tasks."""
         logger.info_rank0("Scheduler is idle, waiting for new reqs...")
+        self._refresh_gpu_mem_offpath(force=True)
         self.cache_manager.check_integrity()
 
     @torch.inference_mode()
@@ -740,9 +746,13 @@ class Scheduler(SchedulerIOMixin):
                 for req in deferred_cache_prefill:
                     if req.table_idx != -1:
                         self.cache_manager.cache_req(req, finished=False)
+            self._mem_holdings_gen = getattr(self, "_mem_holdings_gen", 0) + 1
             used, total = self._kv_usage_pages()
             mamba_slots = self._mamba_slot_usage()
             swa_tokens = self._swa_token_usage()
+        # Off-critical-path GPU memory refresh (magnitude b3f4b66c9): runs AFTER send_result(reply)
+        # so replies reach the client before any allocator stats / cuMemGetInfo query.
+        self._refresh_gpu_mem_offpath(force=False)
         self.status_reporter.report_batch(
             batch,
             running_reqs=len(self.decode_manager.running_reqs),
@@ -992,12 +1002,42 @@ class Scheduler(SchedulerIOMixin):
         total = cm.swa_pool.swa_num_tokens - 1
         return total - cm.swa_available_size, total
 
+    def _refresh_gpu_mem_offpath(self, *, force: bool = False) -> int:
+        """Refresh ``gpu_mem_reserved`` off the critical reply path (magnitude ``b3f4b66c9``).
+
+        Only queries CUDA memory when physical holdings changed (``_mem_holdings_gen``) or
+        ``force=True`` (at idle before parking), bounded by ``GPU_MEM_REFRESH_INTERVAL``.
+        """
+        dev = getattr(self, "device", None)
+        if dev is None or dev.type != "cuda":
+            return 0
+        now = time.monotonic()
+        holdings_gen = int(getattr(self, "_mem_holdings_gen", 1))
+        read_gen = int(getattr(self, "_mem_holdings_read_gen", 0))
+        if not force:
+            if holdings_gen == read_gen and getattr(self, "gpu_mem_reserved", 0) > 0:
+                return int(self.gpu_mem_reserved)
+            if (
+                now - getattr(self, "gpu_mem_read_at", float("-inf"))
+                < GPU_MEM_REFRESH_INTERVAL
+            ):
+                return int(getattr(self, "gpu_mem_reserved", 0))
+        self.gpu_mem_reserved = torch.cuda.memory_reserved(dev)
+        self.gpu_mem_read_at = now
+        self._mem_holdings_read_gen = holdings_gen
+        return int(self.gpu_mem_reserved)
+
     def _gpu_mem_bytes(self) -> int:
         """Bytes this engine process holds on the GPU (torch's reserved caching-allocator
         pool: weights + KV + MoE cache + graphs). 0 on CPU. No device sync.
-        Re-read once per GPU_MEM_REFRESH_INTERVAL: memory_reserved builds the whole allocator stats dict (~140 us)."""
+
+        When ``FREETOKEN_OFFPATH_MEM_INFO=1`` (default), returns the last off-path reading in
+        O(1) on the critical token-delivery path and defers refresh to post-send / idle ticks.
+        """
         if self.device.type != "cuda":
             return 0
+        if ENV.OFFPATH_MEM_INFO.current():
+            return int(getattr(self, "gpu_mem_reserved", 0))
         now = time.monotonic()
         if now - self.gpu_mem_read_at >= GPU_MEM_REFRESH_INTERVAL:
             self.gpu_mem_reserved = torch.cuda.memory_reserved(self.device)
@@ -1659,6 +1699,71 @@ class Scheduler(SchedulerIOMixin):
             return self.prefill_manager.schedule_next_batch(self.prefill_budget)
         return None
 
+    def _kv_backpressure_defers_prefill(self) -> bool:
+        """Admission backpressure guard (SmallTide ``4619182``): defer admitting a new concurrent
+        prompt when active decode lanes would lose their ``KV_DECODE_HEADROOM_PAGES`` reserve.
+
+        Never defers when no decode lane is active (zero deadlock guarantee) or when the front
+        pending entry is an already-admitted chunked prefill continuation.
+        """
+        headroom = max(0, int(ENV.KV_DECODE_HEADROOM_PAGES.current()))
+        if headroom <= 0:
+            return False
+        decode_mgr = getattr(self, "decode_manager", None)
+        prefill_mgr = getattr(self, "prefill_manager", None)
+        cm = getattr(self, "cache_manager", None)
+        if (
+            decode_mgr is None
+            or prefill_mgr is None
+            or cm is None
+            or not getattr(decode_mgr, "runnable", False)
+            or not getattr(prefill_mgr, "runnable", False)
+        ):
+            return False
+        pending = getattr(prefill_mgr, "pending_list", None)
+        if not pending:
+            return False
+        front = pending[0]
+        if getattr(front, "chunked_req", None) is not None:
+            return False
+        page_usage_fn = getattr(cm, "page_usage", None)
+        if not callable(page_usage_fn):
+            return False
+        used_pages, total_pages = page_usage_fn()
+        if total_pages <= 0:
+            return False
+        # Do not squeeze tiny mock/unit-test pools unless the operator explicitly configured the env var.
+        explicit_env = os.getenv("FREETOKEN_KV_DECODE_HEADROOM_PAGES") is not None
+        if not explicit_env and total_pages < max(256, headroom * 4):
+            return False
+        active_count = len(getattr(decode_mgr, "running_reqs", ()))
+        if active_count <= 0:
+            return False
+        ps = max(1, int(getattr(cm, "page_size", 1)))
+        job_prompt_pages = -(-int(getattr(front, "input_len", 0)) // ps)
+        active_committed_pages = int(used_pages) + active_count * headroom
+        fits = kv_admission_fits(
+            active_count=active_count,
+            active_committed_pages=active_committed_pages,
+            job_prompt_pages=job_prompt_pages,
+            decode_headroom_pages=headroom,
+            kv_pool_max_pages=int(total_pages),
+        )
+        if not fits:
+            now = time.monotonic()
+            if now - getattr(self, "_kv_defer_last_log_at", float("-inf")) >= 10.0:
+                logger.info_rank0(
+                    "KV admission backpressure: deferring queued prompt (%d pages); "
+                    "active=%d committed+headroom=%d/%d pages (headroom=%d)",
+                    job_prompt_pages,
+                    active_count,
+                    active_committed_pages,
+                    total_pages,
+                    headroom,
+                )
+                self._kv_defer_last_log_at = now
+        return not fits
+
     def _schedule_next_batch(self) -> ForwardInput | None:
         # Prefill keeps priority -- a request that never prefills never starts -- but a
         # long run of prefill chunks must not starve in-flight decodes. When the policy
@@ -1676,7 +1781,7 @@ class Scheduler(SchedulerIOMixin):
                 policy.note_decode()
             else:
                 policy.note_no_decode()
-        if batch is None:
+        if batch is None and not self._kv_backpressure_defers_prefill():
             batch = self.prefill_manager.schedule_next_batch(self.prefill_budget)
             if batch is not None and policy is not None:
                 policy.note_prefill()

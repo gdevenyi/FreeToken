@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 
 from freetoken.core import Req
+from freetoken.env import ENV
 from freetoken.kernel.sm_upload import upload_step_tensor
 from freetoken.kvcache import BaseCacheHandle, MatchResult, create_prefix_cache
 from freetoken.utils import align_down, div_ceil
@@ -117,6 +118,27 @@ def _spans_sub(spans: Spans, cut: Spans) -> Spans:
     return out
 
 
+def kv_admission_fits(
+    active_count: int,
+    active_committed_pages: int,
+    job_prompt_pages: int,
+    decode_headroom_pages: int,
+    kv_pool_max_pages: int,
+) -> bool:
+    """KV admission backpressure check (SmallTide ``4619182``).
+
+    Returns ``True`` if a queued request requiring ``job_prompt_pages`` KV pages fits alongside
+    already-active lanes while preserving ``decode_headroom_pages`` for decoding growth.
+    Always returns ``True`` when ``active_count == 0`` so a single request up to ``max_seq``
+    can never deadlock waiting for KV capacity.
+    """
+    if active_count <= 0 or decode_headroom_pages <= 0:
+        return True
+    return int(active_committed_pages) + int(job_prompt_pages) + int(
+        decode_headroom_pages
+    ) <= int(kv_pool_max_pages)
+
+
 class CacheManager:
     def __init__(
         self,
@@ -152,6 +174,11 @@ class CacheManager:
         # the HybridSWAKVCache global-paged mode) through a SWARadixCache; non-hybrid models keep
         # the plain naive/radix path.
         self.linear_state_pool = linear_state_pool
+        # Track clean host-restored KV page origins (dev_page -> host_page) so unmodified
+        # pages restored from host RAM skip redundant D2H copies on demotion (tqllm #180).
+        self._restored_kv_origin: dict[int, int] = {}
+        self._restored_host_to_dev: dict[int, int] = {}
+        self._skipped_restored_kv_d2h: int = 0
         self.swa_pool = swa_pool
         self.sliding_window_size = sliding_window_size
         # The window tiers, longest first: the SWA KV's, then the pool's window states (tier 2, ...).
@@ -412,17 +439,35 @@ class CacheManager:
             off += n.length
         pc.counts["kv_host_hit"] += 1  # KVSTATS only
         pc.counts["kv_host_hit_tokens"] += off
+        dev_pages = (dev[::ps] // ps).tolist()
+        if ENV.SKIP_RESTORED_KV_D2H.current():
+            origin = getattr(self, "_restored_kv_origin", None)
+            h2d = getattr(self, "_restored_host_to_dev", None)
+            if origin is not None and h2d is not None:
+                for d_pg, h_pg in zip(dev_pages, host_pages):
+                    prev_d = h2d.get(h_pg)
+                    if prev_d is not None and prev_d != d_pg:
+                        origin.pop(prev_d, None)
+                    origin[d_pg] = h_pg
+                    h2d[h_pg] = d_pg
         full = HybridCacheHandle(
             handle.cached_len,
             handle.node,
             torch.cat([handle.kv_indices, dev]),
             handle.walk_len,
         )
-        return full, KVRestore(host_pages, (dev[::ps] // ps).tolist(), nodes)
+        return full, KVRestore(host_pages, dev_pages, nodes)
 
     def undo_host_kv(self, plan: KVRestore) -> None:
         """Reverse ``restore_host_kv`` for an admission undone in the same pass: the nodes are
         host-only again and their device pages are free."""
+        origin = getattr(self, "_restored_kv_origin", None)
+        h2d = getattr(self, "_restored_host_to_dev", None)
+        if origin is not None and h2d is not None:
+            for d_pg in plan.dev_pages:
+                h_pg = origin.pop(d_pg, None)
+                if h_pg is not None and h2d.get(h_pg) == d_pg:
+                    del h2d[h_pg]
         for n in plan.nodes:
             self._free(self.prefix_cache.unadopt(n))
 
@@ -1217,6 +1262,8 @@ class CacheManager:
         self.free_slots = (
             torch.arange(num_pages, dtype=torch.int32, device=device) * self.page_size
         )
+        self._restored_kv_origin.clear()
+        self._restored_host_to_dev.clear()
         self.prefix_cache = self._make_prefix_cache(
             device, self.page_size, self.cache_type
         )
@@ -1287,6 +1334,8 @@ class CacheManager:
 
     def flush(self) -> int:
         """Evict every unlocked prefix-cache entry and return the number of tokens freed."""
+        self._restored_kv_origin.clear()
+        self._restored_host_to_dev.clear()
         dropped = 0
         if self.kv_host is not None:
             # drop the KV host tier first (host-only nodes go, nodes on both tiers keep their device
@@ -1319,8 +1368,26 @@ class CacheManager:
         if self.is_hybrid:
             # Evicting KV leaf nodes drops their GDN snapshots too (either tier) -> return the pools.
             # With a KV host tier the nodes are demoted: copy them before their pages are reused.
+            dropped_before = (
+                int(self.prefix_cache.counts.get("kv_tokens_dropped", 0))
+                if hasattr(self.prefix_cache, "counts")
+                else 0
+            )
             er = self.prefix_cache.evict_full(need, demote=demote)
-            self._copy_kv_to_host(er.kv_demoted)
+            if not demote:
+                self._restored_kv_origin.clear()
+                self._restored_host_to_dev.clear()
+            else:
+                self._copy_kv_to_host(er.kv_demoted)
+                dropped_after = (
+                    int(self.prefix_cache.counts.get("kv_tokens_dropped", 0))
+                    if hasattr(self.prefix_cache, "counts")
+                    else 0
+                )
+                if dropped_after != dropped_before:
+                    # Host-tier overflow dropped nodes directly; clear clean-origin map safely.
+                    self._restored_kv_origin.clear()
+                    self._restored_host_to_dev.clear()
             if er.mamba_slots:
                 self.linear_state_pool.free(er.mamba_slots)
             self._free_host(er.host_slots)
@@ -1329,7 +1396,11 @@ class CacheManager:
 
     def _copy_kv_to_host(self, demoted) -> None:
         """Enqueue the device-to-host copies of demoted nodes. Their device pages go back to the free
-        list after this; the engine stream waits for the copies before the next forward (fence)."""
+        list after this; the engine stream waits for the copies before the next forward (fence).
+
+        When ``FREETOKEN_SKIP_RESTORED_KV_D2H=1`` (default), unmodified device pages whose clean
+        copy already resides in the exact target host page skip the redundant D2H transfer (tqllm #180).
+        """
         if not demoted:
             return
         ps = self.page_size
@@ -1338,6 +1409,39 @@ class CacheManager:
         # a node demoted early in one eviction can be dropped later in it and its host page reused
         # (LIFO): the last pair of a host page is the live one, and a batch must not repeat a destination
         last = dict(zip(host, dev))
+        skip_restored = bool(ENV.SKIP_RESTORED_KV_D2H.current())
+        origin = getattr(self, "_restored_kv_origin", None)
+        h2d = getattr(self, "_restored_host_to_dev", None)
+        if skip_restored and origin is not None and h2d is not None and origin:
+            copy_dev: list[int] = []
+            copy_host: list[int] = []
+            for h_pg, d_pg in last.items():
+                if origin.get(d_pg) == h_pg:
+                    origin.pop(d_pg, None)
+                    if h2d.get(h_pg) == d_pg:
+                        del h2d[h_pg]
+                    self._skipped_restored_kv_d2h += 1
+                    continue
+                # Destination host page is overwritten by a different device page; invalidate any stale origin.
+                prev_d = h2d.pop(h_pg, None)
+                if prev_d is not None:
+                    origin.pop(prev_d, None)
+                old_h = origin.pop(d_pg, None)
+                if old_h is not None and h2d.get(old_h) == d_pg:
+                    del h2d[old_h]
+                copy_dev.append(d_pg)
+                copy_host.append(h_pg)
+            if copy_dev:
+                self.kv_host.pages_to_host(copy_dev, copy_host)
+            return
+        if origin is not None and h2d is not None and origin:
+            for h_pg, d_pg in last.items():
+                prev_d = h2d.pop(h_pg, None)
+                if prev_d is not None:
+                    origin.pop(prev_d, None)
+                old_h = origin.pop(d_pg, None)
+                if old_h is not None and h2d.get(old_h) == d_pg:
+                    del h2d[old_h]
         self.kv_host.pages_to_host(list(last.values()), list(last))
 
     def _allocate(self, needed_pages: int) -> torch.Tensor:

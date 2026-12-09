@@ -544,3 +544,213 @@ def test_warm_start_prefix_load_and_preempt(tmp_path):
     state2.new_user()  # sets _warm_stop
     n2 = asyncio.run(run_warm_start_prefixes(state2, [str(txt_file)]))
     assert n2 == 0
+
+
+# --------------------------------------------------------------------------- #
+# P0 #11b — Memory & Backpressure Hygiene Pack
+# --------------------------------------------------------------------------- #
+
+
+def test_prefill_arena_bucketing(monkeypatch):
+    from freetoken.engine.engine import (
+        prefill_arena_bucket_for,
+        prefill_arena_bytes_for,
+    )
+
+    mib = 1 << 20
+    floor_ws = 24 * mib
+    prefill_floor_ws = 554 * mib
+    buckets = {
+        0: 16 * mib,
+        32: 20 * mib,
+        64: 48 * mib,
+        512: 180 * mib,
+        2048: 554 * mib,
+    }
+    assert prefill_arena_bucket_for(20) == 32
+    assert prefill_arena_bucket_for(64) == 64
+    assert prefill_arena_bucket_for(513) == 1024
+
+    monkeypatch.setenv("FREETOKEN_PREFILL_ARENA_BUCKET", "1")
+    # 20-token prompt fits in bucket 32 (20 MiB <= 24 MiB floor) -> 0 extra arena!
+    assert (
+        prefill_arena_bytes_for(
+            floor_ws, prefill_floor_ws, buckets, places=1, max_rows=20
+        )
+        == 0
+    )
+    # 62-token prompt uses bucket 64 -> 48 - 24 = 24 MiB instead of 530 MiB!
+    assert (
+        prefill_arena_bytes_for(
+            floor_ws, prefill_floor_ws, buckets, places=1, max_rows=62
+        )
+        == 24 * mib
+    )
+    # places >= 2 or max_rows is None preserves worst-case sizing.
+    assert (
+        prefill_arena_bytes_for(
+            floor_ws, prefill_floor_ws, buckets, places=2, max_rows=20
+        )
+        == 530 * mib
+    )
+    assert (
+        prefill_arena_bytes_for(
+            floor_ws, prefill_floor_ws, buckets, places=1, max_rows=None
+        )
+        == 530 * mib
+    )
+
+    monkeypatch.setenv("FREETOKEN_PREFILL_ARENA_BUCKET", "0")
+    assert (
+        prefill_arena_bytes_for(
+            floor_ws, prefill_floor_ws, buckets, places=1, max_rows=20
+        )
+        == 530 * mib
+    )
+
+
+def test_offpath_gpu_mem_probe(monkeypatch):
+    from freetoken.scheduler.scheduler import Scheduler
+
+    stub = object.__new__(Scheduler)
+    stub.device = torch.device("cuda", 0)
+    stub.gpu_mem_reserved = 1024
+    stub.gpu_mem_read_at = float("-inf")
+    stub._mem_holdings_gen = 1
+    stub._mem_holdings_read_gen = 0
+
+    calls: list[int] = []
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_reserved",
+        lambda dev=None: (calls.append(1), 4096)[1],
+    )
+
+    # Off-path ON: critical-path _gpu_mem_bytes() returns cached value with 0 CUDA queries.
+    monkeypatch.setenv("FREETOKEN_OFFPATH_MEM_INFO", "1")
+    assert stub._gpu_mem_bytes() == 1024
+    assert len(calls) == 0
+    # Off-path refresh updates the reading once when holdings changed.
+    assert stub._refresh_gpu_mem_offpath(force=False) == 4096
+    assert len(calls) == 1
+    assert stub._gpu_mem_bytes() == 4096
+    # Calling off-path refresh again with unchanged holdings_gen does not re-query.
+    stub.gpu_mem_read_at = float("-inf")
+    assert stub._refresh_gpu_mem_offpath(force=False) == 4096
+    assert len(calls) == 1
+    # force=True (at idle) queries even with unchanged holdings_gen.
+    assert stub._refresh_gpu_mem_offpath(force=True) == 4096
+    assert len(calls) == 2
+
+    # Off-path OFF: legacy critical-path query runs directly in _gpu_mem_bytes().
+    monkeypatch.setenv("FREETOKEN_OFFPATH_MEM_INFO", "0")
+    stub.gpu_mem_read_at = float("-inf")
+    assert stub._gpu_mem_bytes() == 4096
+    assert len(calls) == 3
+
+
+def test_fadvise_dontneed_and_cudart_error_drain(monkeypatch, tmp_path):
+    from freetoken.engine.engine import drain_cuda_last_error, drop_weight_page_cache
+
+    shard1 = tmp_path / "model-00001.safetensors"
+    shard2 = tmp_path / "model-00002.gguf"
+    readme = tmp_path / "README.md"
+    shard1.write_bytes(b"weights1")
+    shard2.write_bytes(b"weights2")
+    readme.write_text("docs", encoding="utf-8")
+
+    monkeypatch.setenv("FREETOKEN_FADVISE_DONTNEED", "0")
+    assert drop_weight_page_cache(str(tmp_path)) == 0
+    monkeypatch.setenv("FREETOKEN_FADVISE_DONTNEED", "1")
+    assert drop_weight_page_cache(str(tmp_path)) == 2
+    assert drop_weight_page_cache(str(shard1)) == 1
+
+    # Sticky CUDA error drain helper drains non-zero error codes when enabled.
+    fake_api = types.SimpleNamespace(
+        cudaGetLastError=lambda: types.SimpleNamespace(value=2)
+    )
+    monkeypatch.setenv("FREETOKEN_CUDART_ERROR_DRAIN", "0")
+    assert drain_cuda_last_error(fake_api) == 0
+    monkeypatch.setenv("FREETOKEN_CUDART_ERROR_DRAIN", "1")
+    assert drain_cuda_last_error(fake_api) >= 1
+
+
+def test_skip_redundant_d2h_on_host_restored_kv_pages(monkeypatch):
+    from freetoken.scheduler.cache import CacheManager
+
+    cm = object.__new__(CacheManager)
+    cm.page_size = 4
+    cm._restored_kv_origin = {2: 10, 3: 11}
+    cm._restored_host_to_dev = {10: 2, 11: 3}
+    cm._skipped_restored_kv_d2h = 0
+
+    copied: list[tuple[list[int], list[int]]] = []
+    cm.kv_host = types.SimpleNamespace(
+        pages_to_host=lambda dev, host: copied.append((list(dev), list(host)))
+    )
+
+    # Demote page 2->10 (restored cleanly, should skip!), page 3->11 (restored cleanly, skip!),
+    # and page 5->12 (fresh/dirty, MUST copy!).
+    demoted = [
+        (
+            torch.tensor(
+                [8, 9, 10, 11, 12, 13, 14, 15, 20, 21, 22, 23], dtype=torch.int32
+            ),
+            torch.tensor(
+                [40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51], dtype=torch.int32
+            ),
+        )
+    ]
+    monkeypatch.setenv("FREETOKEN_SKIP_RESTORED_KV_D2H", "1")
+    cm._copy_kv_to_host(demoted)
+    assert cm._skipped_restored_kv_d2h == 2
+    assert copied == [([5], [12])]
+
+    # Toggle OFF: copies every page including previously restored origins.
+    copied.clear()
+    cm._restored_kv_origin = {2: 10}
+    cm._restored_host_to_dev = {10: 2}
+    monkeypatch.setenv("FREETOKEN_SKIP_RESTORED_KV_D2H", "0")
+    cm._copy_kv_to_host(
+        [
+            (
+                torch.tensor([8, 9, 10, 11], dtype=torch.int32),
+                torch.tensor([40, 41, 42, 43], dtype=torch.int32),
+            )
+        ]
+    )
+    assert copied == [([2], [10])]
+
+
+def test_kv_decode_headroom_backpressure(monkeypatch):
+    from freetoken.scheduler.cache import kv_admission_fits
+    from freetoken.scheduler.scheduler import Scheduler
+
+    # Single request (active_count=0) NEVER deadlocks even if prompt fills entire pool.
+    assert kv_admission_fits(0, 0, 1000, 32, 1000) is True
+    # Concurrent admission defers when active + job + headroom exceeds pool.
+    assert kv_admission_fits(1, 500 + 32, 450, 32, 1000) is False
+    assert kv_admission_fits(1, 500 + 32, 436, 32, 1000) is True
+
+    stub = object.__new__(Scheduler)
+    stub._kv_defer_last_log_at = float("-inf")
+    stub.decode_manager = types.SimpleNamespace(runnable=True, running_reqs={object()})
+    front_req = types.SimpleNamespace(input_len=450 * 64, chunked_req=None)
+    stub.prefill_manager = types.SimpleNamespace(
+        runnable=True, pending_list=[front_req]
+    )
+    stub.cache_manager = types.SimpleNamespace(
+        page_size=64, page_usage=lambda: (500, 1000)
+    )
+
+    monkeypatch.setenv("FREETOKEN_KV_DECODE_HEADROOM_PAGES", "32")
+    assert stub._kv_backpressure_defers_prefill() is True
+
+    # Already-admitted continuation chunk is never deferred.
+    front_req.chunked_req = object()
+    assert stub._kv_backpressure_defers_prefill() is False
+    front_req.chunked_req = None
+
+    # Disabling via env=0 permits admission immediately.
+    monkeypatch.setenv("FREETOKEN_KV_DECODE_HEADROOM_PAGES", "0")
+    assert stub._kv_backpressure_defers_prefill() is False

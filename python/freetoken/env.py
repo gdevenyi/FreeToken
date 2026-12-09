@@ -118,6 +118,18 @@ class EnvClassSingleton:
     PREFILL_AHEAD = EnvBool(False)
     # comma-separated static prefix file path(s) to warm-prefill & pin at server boot (PolyStrata server.py:5236)
     WARM_START_PREFIX = EnvStr("")
+    # row-bucketed prefill workspace/arena sizing and spike trim (magnitude 0b4dd8945)
+    PREFILL_ARENA_BUCKET = EnvBool(True)
+    # move GPU memory probe off the critical token-delivery path (magnitude b3f4b66c9)
+    OFFPATH_MEM_INFO = EnvBool(True)
+    # advise OS page cache (POSIX_FADV_DONTNEED) after loading model weights
+    FADVISE_DONTNEED = EnvBool(True)
+    # drain sticky libcudart errors across loaded RTLD_LOCAL cudart libs after pin/probe calls (kaiLLM engram.py)
+    CUDART_ERROR_DRAIN = EnvBool(True)
+    # skip redundant D2H copies when demoting unmodified host-restored KV pages (tqllm #180)
+    SKIP_RESTORED_KV_D2H = EnvBool(True)
+    # decode KV headroom pages reserved per active lane before admitting new concurrent prefills (SmallTide 4619182); 0 = off
+    KV_DECODE_HEADROOM_PAGES = EnvInt(32)
 
     def __new__(cls):
         # single instance

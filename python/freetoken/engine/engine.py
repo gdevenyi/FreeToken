@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import ctypes
 import errno
 import gc
 import math
 import os
 import socket
-from collections.abc import Callable, Iterable
+import threading
+from collections.abc import Callable, Iterable, Mapping
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, NamedTuple
 
 import torch
@@ -629,6 +632,197 @@ def _is_resource_failure(exc: Exception) -> bool:
     return isinstance(exc, RuntimeError) and "DefaultCPUAllocator" in str(exc)
 
 
+_WEIGHT_FADVISE_SUFFIXES = (".safetensors", ".gguf", ".gguf_file", ".ftw", ".bin")
+_CUDART_PATHS_CACHE: list[str] | None = None
+_CUDART_CACHE_LOCK = threading.Lock()
+
+PREFILL_ARENA_BUCKETS: tuple[int, ...] = (
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+)
+
+
+def prefill_arena_bucket_for(
+    num_rows: int, buckets: tuple[int, ...] = PREFILL_ARENA_BUCKETS
+) -> int:
+    """Smallest sealed prefill row bucket >= ``num_rows`` (or ``num_rows`` if past max bucket)."""
+    rows = max(1, int(num_rows))
+    for b in buckets:
+        if rows <= b:
+            return b
+    return rows
+
+
+def prefill_arena_bytes_for(
+    floor_workspace: int,
+    prefill_floor_workspace: int,
+    prefill_workspaces: Mapping[int, int],
+    places: int,
+    max_rows: int | None = None,
+) -> int:
+    """Row-bucketed prefill arena sizing (magnitude ``0b4dd8945``).
+
+    When ``FREETOKEN_PREFILL_ARENA_BUCKET=1``, ``places == 1``, and ``max_rows`` fits inside
+    ``prefill_workspaces`` (keyed by sealed prefill row bucket, with optional key ``0`` for
+    row-independent workspaces), sizes the arena to the smallest bucket ``>= max_rows`` minus
+    ``floor_workspace`` instead of reserving worst-case ``prefill_floor_workspace``.
+    """
+    if places <= 0:
+        return 0
+    if (
+        ENV.PREFILL_ARENA_BUCKET.current()
+        and places == 1
+        and max_rows is not None
+        and prefill_workspaces
+    ):
+        sorted_keys = sorted(prefill_workspaces)
+        bucket = next((k for k in sorted_keys if k >= max_rows), None)
+        if bucket is not None:
+            needed = max(
+                (prefill_workspaces[k] for k in sorted_keys if k <= bucket), default=0
+            )
+        else:
+            needed = prefill_floor_workspace
+    else:
+        needed = prefill_floor_workspace
+    return max(0, int(needed) - int(floor_workspace))
+
+
+def _bucketed_gdn_prefill_workspace_bytes(config: EngineConfig) -> int:
+    """GDN prefill workspace reserve, row-bucketed when ``FREETOKEN_PREFILL_ARENA_BUCKET=1``."""
+    raw = gdn_prefill_workspace_bytes(config)
+    if raw <= 0 or not ENV.PREFILL_ARENA_BUCKET.current():
+        return raw
+    extent = min(
+        getattr(config, "max_forward_len", getattr(config, "max_extend_tokens", 8192)),
+        config.max_seq_len,
+    )
+    bucket = prefill_arena_bucket_for(extent)
+    if bucket >= extent:
+        return raw
+    return int(math.ceil(raw * (bucket / max(1, extent))))
+
+
+def drop_weight_page_cache(model_path: str) -> int:
+    """Advise the kernel (``POSIX_FADV_DONTNEED``) to release page cache for loaded weight shards.
+
+    Controlled by ``FREETOKEN_FADVISE_DONTNEED`` (default ``1``). Safe no-op on non-POSIX hosts
+    or when ``model_path`` is not a local filesystem path. Returns the count of files advised.
+    """
+    if not ENV.FADVISE_DONTNEED.current():
+        return 0
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        return 0
+    if not model_path or not os.path.exists(model_path):
+        return 0
+    root = Path(model_path)
+    targets: list[Path] = []
+    if root.is_file():
+        if root.suffix.lower() in _WEIGHT_FADVISE_SUFFIXES:
+            targets.append(root)
+    elif root.is_dir():
+        try:
+            for entry in root.iterdir():
+                if entry.is_file() and entry.suffix.lower() in _WEIGHT_FADVISE_SUFFIXES:
+                    targets.append(entry)
+        except OSError:
+            return 0
+    advised = 0
+    for path in targets:
+        fd = -1
+        try:
+            fd = os.open(str(path), os.O_RDONLY)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            advised += 1
+        except OSError:
+            pass
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return advised
+
+
+def _discover_loaded_cudart_paths() -> list[str]:
+    global _CUDART_PATHS_CACHE
+    with _CUDART_CACHE_LOCK:
+        if _CUDART_PATHS_CACHE is not None:
+            return list(_CUDART_PATHS_CACHE)
+        found: list[str] = []
+        seen: set[str] = set()
+        try:
+            with open("/proc/self/maps", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if "libcudart" not in line:
+                        continue
+                    parts = line.strip().split()
+                    if not parts:
+                        continue
+                    path = parts[-1]
+                    if (
+                        path.startswith("/")
+                        and "libcudart" in os.path.basename(path)
+                        and path not in seen
+                    ):
+                        seen.add(path)
+                        found.append(path)
+        except OSError:
+            pass
+        _CUDART_PATHS_CACHE = found
+        return list(found)
+
+
+def drain_cuda_last_error(api: Any = None) -> int:
+    """Drain sticky CUDA runtime errors across all loaded ``libcudart`` copies (kaiLLM ``engram.py``).
+
+    PyTorch's ``torch.cuda.cudart()`` does not always expose ``cudaGetLastError()``, and pip
+    wheel copies of ``libcudart.so.*`` are often loaded with ``RTLD_LOCAL``. Calling
+    ``cudaGetLastError()`` across ``api``, every mapped ``libcudart`` in ``/proc/self/maps``,
+    and ``CDLL(None)`` prevents a rejected pin/probe call from poisoning subsequent CUDA ops.
+    Controlled by ``FREETOKEN_CUDART_ERROR_DRAIN`` (default ``1``). Returns count of non-zero errors drained.
+    """
+    if not ENV.CUDART_ERROR_DRAIN.current():
+        return 0
+    drained = 0
+    if api is not None:
+        fn = getattr(api, "cudaGetLastError", None)
+        if callable(fn):
+            try:
+                rc = fn()
+                val = getattr(rc, "value", rc)
+                if isinstance(val, int) and val != 0:
+                    drained += 1
+            except Exception:  # noqa: BLE001
+                pass
+    if not torch.cuda.is_available():
+        return drained
+    candidates: list[str | None] = [None, *_discover_loaded_cudart_paths()]
+    for lib_path in candidates:
+        try:
+            lib = ctypes.CDLL(lib_path)
+            fn = getattr(lib, "cudaGetLastError", None)
+            if fn is None:
+                continue
+            fn.restype = ctypes.c_int
+            rc = int(fn())
+            if rc != 0:
+                drained += 1
+        except OSError:
+            continue
+        except Exception:  # noqa: BLE001
+            continue
+    return drained
+
+
 @contextlib.contextmanager
 def _weight_load_context():
     """Wrap a checkpoint read so the startup failure reason (log and /health) starts with WeightLoadError."""
@@ -787,8 +981,10 @@ class Engine:
         if hasattr(self.model, "load_host_tables"):
             with _weight_load_context():
                 self._host_tables_bytes += int(self.model.load_host_tables(config) or 0)
+            drain_cuda_last_error()
         if is_offload_moe_strategy(config.moe_strategy):
             self._init_offload_moe_cache(config)
+            drain_cuda_last_error()
         if hasattr(self.model, "prepare_for_runtime"):
             self.model.prepare_for_runtime()
         self.encoder_cache = None
@@ -830,7 +1026,7 @@ class Engine:
         available_memory -= state_pool_bytes(config)
         # Reserve part of the GDN prefill transient (chunk states + v_new); the rest of the
         # prefill activations still live in the (1 - memory_ratio) headroom.
-        available_memory -= gdn_prefill_workspace_bytes(config)
+        available_memory -= _bucketed_gdn_prefill_workspace_bytes(config)
         if self.elastic_pool is not None:
             self.num_pages = self.elastic_pool.geo.usable_kv_pages
             kv_buf = self._wrap_elastic_kv_buffer(config)
@@ -1155,6 +1351,14 @@ class Engine:
         finalize_quant(self.model)
         if resident:
             self._load_resident_experts(config, resident)
+        if not config.use_dummy_weight:
+            advised = drop_weight_page_cache(config.model_path)
+            if advised > 0:
+                logger.debug_rank0(
+                    "posix_fadvise(POSIX_FADV_DONTNEED) applied to %d weight file(s)",
+                    advised,
+                )
+        drain_cuda_last_error()
 
     def _load_weight_state_dict(
         self,
@@ -2720,6 +2924,12 @@ class Engine:
                     self.model.forward()
                 # surface async faults here, at the failing length, not past the except
                 torch.cuda.synchronize(self.device)
+                if (
+                    ENV.PREFILL_ARENA_BUCKET.current()
+                    and length >= 4096
+                    and self.device.type == "cuda"
+                ):
+                    torch.cuda.empty_cache()
                 done.append(length)
         except Exception as exc:
             if self.config.tp_info.size > 1:
