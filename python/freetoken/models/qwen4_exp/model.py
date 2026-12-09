@@ -258,19 +258,12 @@ class Qwen4ExpModel(BaseOP):
         )
         orig_t = hidden.shape[0]
         meta = None
-        if self._ple:
-            from .ple import build_ple_metadata, commit_ngram_context
-
-            meta = build_ple_metadata(batch, self._ple[0].args, input_ids.device)
-            for ple in (
-                self._ple
-            ):  # gather the pinned-host PLE rows while the early layers run
-                ple.start_prefetch(batch, meta)
         features = batch.features
         wanted = features.wanted_layers if features is not None else ()
         layers = self.layers.op_list
         last_idx = len(layers) - 1
         ctx = get_global_ctx()
+        attn_backend = getattr(ctx, "attn_backend", None)
         kv_only_last = (
             batch.is_prefill
             and getattr(batch, "kld", None) is None
@@ -281,7 +274,7 @@ class Qwen4ExpModel(BaseOP):
             and (features is None or not getattr(features, "needs_final_hidden", True))
             and not layers[last_idx]._is_linear
             and layers[last_idx].ple is None
-            and hasattr(ctx.attn_backend, "qsa_store_kv_only")
+            and hasattr(attn_backend, "qsa_store_kv_only")
         )
         crop_indices: torch.Tensor | None = None
         if (
@@ -292,7 +285,7 @@ class Qwen4ExpModel(BaseOP):
             and features is None
             and not layers[last_idx]._is_linear
             and layers[last_idx].ple is None
-            and ctx.attn_backend is not None
+            and attn_backend is not None
             and hasattr(layers[last_idx].self_attn, "o_proj")
             and hasattr(layers[last_idx].self_attn, "qkv_proj")
             and hasattr(layers[last_idx].self_attn, "indexer")
@@ -307,6 +300,14 @@ class Qwen4ExpModel(BaseOP):
             assert last_idx not in wanted, "the last layer has no next layer to tap"
         pending = None
         try:
+            if self._ple:
+                from .ple import build_ple_metadata, commit_ngram_context
+
+                meta = build_ple_metadata(batch, self._ple[0].args, input_ids.device)
+                for ple in (
+                    self._ple
+                ):  # gather the pinned-host PLE rows while the early layers run
+                    ple.start_prefetch(batch, meta)
             for i, layer in enumerate(layers):
                 if i == last_idx and kv_only_last:
                     layer.forward_kv_only(hidden, batch, pending)

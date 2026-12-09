@@ -97,8 +97,8 @@ def read_ple_range(
                 (head + nbytes + _ODIRECT_ALIGN - 1) // _ODIRECT_ALIGN
             ) * _ODIRECT_ALIGN
             bounce = mmap.mmap(-1, span)
+            bmv = memoryview(bounce)
             try:
-                bmv = memoryview(bounce)
                 done = 0
                 need = head + nbytes
                 while done < need:
@@ -110,6 +110,7 @@ def read_ple_range(
                     done += got
                 mv[dest_offset : dest_offset + nbytes] = bmv[head : head + nbytes]
             finally:
+                bmv.release()
                 bounce.close()
         else:
             done = 0
