@@ -2520,11 +2520,15 @@ class Engine:
             and self.linear_state_pool.verify_scratch is not None
         ):
             self.linear_state_pool.commit_verify([gdn_slot(r) for r in reqs], counts)
+        from .sample import append_rep_window_tokens
+
         for req, n, tokens in zip(reqs, counts, out):
             if req.output_token_counts is not None:
                 req.output_token_counts.scatter_add_(
                     0, tokens[:n], req.output_token_counts.new_ones(n)
                 )
+            if getattr(req, "_rep_window_buf", None) is not None:
+                append_rep_window_tokens(req, tokens, int(n))
 
     def _spec_budget(self, config) -> tuple[int, int]:
         """(fixed bytes, draft KV bytes per page) speculative decoding adds next to the KV pool."""

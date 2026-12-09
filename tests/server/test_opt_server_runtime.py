@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import types
 
+import pytest
 import torch
 from freetoken.env import ENV
 from freetoken.tokenizer.tokenize import (
@@ -215,3 +216,184 @@ def test_tokenize_manager_uses_prefix_cache_toggle(monkeypatch):
         ),
     )
     _ = types  # keep import check clean if needed
+
+
+# --------------------------------------------------------------------------- #
+# P0 #9b — UVA Grammar Bitmask Pool, Fast CPU Filtering & Window Rep Penalty
+# --------------------------------------------------------------------------- #
+
+
+class _FakeGrammarMatcher:
+    """Minimal deterministic matcher allowing a fixed set of tokens per step."""
+
+    def __init__(self, allowed_by_step: list[set[int]], vocab_size: int) -> None:
+        self._steps = allowed_by_step
+        self._vocab = vocab_size
+        self._idx = 0
+        self.stop_token_accepted = False
+
+    def fill_next_token_bitmask(self, bitmask: torch.Tensor, row: int) -> None:
+        allowed = self._steps[min(self._idx, len(self._steps) - 1)]
+        words = (self._vocab + 31) // 32
+        row_words = [0] * words
+        for tid in allowed:
+            row_words[tid >> 5] |= 1 << (tid & 31)
+        for w, val in enumerate(row_words):
+            if val >= 0x80000000:
+                val -= 0x100000000
+            bitmask[row, w] = val
+
+    def accept_token(self, token_id: int) -> bool:
+        allowed = self._steps[min(self._idx, len(self._steps) - 1)]
+        if token_id in allowed:
+            self._idx += 1
+            return True
+        return False
+
+    def rollback(self, count: int) -> None:
+        self._idx = max(0, self._idx - count)
+
+
+def test_uva_bitmask_pool_round_robin_and_fallback(monkeypatch):
+    from freetoken.engine.sample import UvaBitmaskPool, _BitmaskSlot
+
+    monkeypatch.setenv("FREETOKEN_GRAMMAR_UVA", "1")
+    pool = UvaBitmaskPool(torch.device("cpu"), vocab_size=128, max_concurrency=3)
+    slot0, view0 = pool.acquire(2)
+    slot1, view1 = pool.acquire(2)
+    slot2, view2 = pool.acquire(2)
+    assert slot0 is not slot1 and slot1 is not slot2
+    assert view0.shape == (2, 4)
+    assert torch.all(view0 == -1)
+
+    # Simulated UVA tensor view: when FREETOKEN_GRAMMAR_UVA=1, device_tensor returns the UVA view directly.
+    fake_uva = torch.zeros_like(slot0.cpu)
+    slot_with_uva = _BitmaskSlot(cpu=slot0.cpu, np_view=slot0.np_view, uva=fake_uva)
+    dev_on = slot_with_uva.device_tensor(2, torch.device("cpu"))
+    assert dev_on.data_ptr() == fake_uva.data_ptr()
+
+    monkeypatch.setenv("FREETOKEN_GRAMMAR_UVA", "0")
+    dev_off = slot_with_uva.device_tensor(2, torch.device("cpu"))
+    assert dev_off.data_ptr() != fake_uva.data_ptr()
+    assert torch.equal(dev_off, slot0.cpu[:2])
+
+
+def test_fast_cpu_grammar_filter_and_verify_bitmask(monkeypatch):
+    from freetoken.core import Batch, Req, SamplingParams
+    from freetoken.engine.sample import (
+        Sampler,
+        _clear_bitmask_token,
+        filter_grammar_candidates_topk,
+    )
+
+    monkeypatch.setenv("FREETOKEN_GRAMMAR_FAST_FILTER", "1")
+    vocab = 96
+    # Verify bit-31 sign handling in numpy fast clear path.
+    bm = torch.full((1, 3), -1, dtype=torch.int32)
+    _clear_bitmask_token(bm, 0, 31, vocab)
+    assert (int(bm[0, 0].item()) >> 31) & 1 == 0
+    assert (int(bm[0, 0].item()) >> 30) & 1 == 1
+
+    # Verify descending logit-chunk filter matches brute-force masked top-k exactly.
+    torch.manual_seed(7)
+    logits = torch.randn(vocab)
+    allowed = {3, 17, 31, 42, 63, 77, 90}
+    mask_row = torch.zeros(3, dtype=torch.int32)
+    for tid in allowed:
+        val = (int(mask_row[tid >> 5].item()) & 0xFFFFFFFF) | (1 << (tid & 31))
+        if val >= 0x80000000:
+            val -= 0x100000000
+        mask_row[tid >> 5] = val
+    got_ids, got_vals = filter_grammar_candidates_topk(logits, mask_row, 4, vocab)
+    masked = torch.full_like(logits, float("-inf"))
+    for tid in allowed:
+        masked[tid] = logits[tid]
+    ref_vals, ref_ids = torch.topk(masked, k=4)
+    assert got_ids == ref_ids.tolist()
+    assert got_vals == pytest.approx(ref_vals.tolist(), rel=1e-6)
+
+    # Verify attach_verify_grammar uses cached rows_host and .tolist() cleanly.
+    sampler = Sampler(torch.device("cpu"), vocab_size=vocab)
+    req = Req(
+        input_ids=torch.tensor([1, 2, 3], dtype=torch.int32),
+        table_idx=0,
+        cached_len=0,
+        output_len=8,
+        uid=1,
+        sampling_params=SamplingParams(temperature=0.0, min_p=0.1),
+        cache_handle=None,  # type: ignore[arg-type]
+    )
+    req.grammar_matcher = _FakeGrammarMatcher([{5, 6}, {7, 8}, {9}], vocab)
+    req.grammar_ban_token_id = 6
+    batch = Batch(reqs=[req], phase="verify", rows_per_req=3)
+    args = sampler.prepare(batch)
+    assert args.plan is not None and args.plan.rows_host == [0]
+    drafts = torch.tensor([[5, 7]], dtype=torch.int32)
+    sampler.attach_verify_grammar(batch, args, drafts)
+    assert args.plan.grammar_per_verify_row is True
+    assert args.plan.grammar_bitmask is not None
+    assert args.plan.grammar_bitmask.shape == (3, 3)
+    # Slot 0 allows only 5 (6 was banned), slot 1 allows {7, 8}, slot 2 allows {9}.
+    assert (int(args.plan.grammar_bitmask[0, 0].item()) >> 5) & 1 == 1
+    assert (int(args.plan.grammar_bitmask[0, 0].item()) >> 6) & 1 == 0
+    assert (int(args.plan.grammar_bitmask[1, 0].item()) >> 7) & 1 == 1
+    assert (int(args.plan.grammar_bitmask[2, 0].item()) >> 9) & 1 == 1
+    # Matcher rolled back cleanly to step 0.
+    assert req.grammar_matcher._idx == 0
+
+
+def test_window_repetition_penalty_decode_and_verify_parity(monkeypatch):
+    from freetoken.core import Batch, Req, SamplingParams
+    from freetoken.engine.sample import (
+        Sampler,
+        append_rep_window_tokens,
+        apply_penalties,
+    )
+
+    vocab = 32
+    sampler = Sampler(torch.device("cpu"), vocab_size=vocab)
+    # Prompt has tokens [1, 2, 3, 4, 5, 5]; with window=4 only [3, 4, 5] should be penalized!
+    monkeypatch.setenv("FREETOKEN_REP_PENALTY_WINDOW", "4")
+    req = Req(
+        input_ids=torch.tensor([1, 2, 3, 4, 5, 5], dtype=torch.int32),
+        table_idx=0,
+        cached_len=0,
+        output_len=8,
+        uid=10,
+        sampling_params=SamplingParams(temperature=0.0, repetition_penalty=2.0),
+        cache_handle=None,  # type: ignore[arg-type]
+    )
+    batch = Batch(reqs=[req], phase="decode")
+    args = sampler.prepare(batch)
+    assert req.prompt_token_mask is None  # did not allocate full-vocab prompt mask
+    raw = torch.linspace(-4.0, 4.0, vocab).unsqueeze(0)
+    pen = apply_penalties(raw, args)
+    # Tokens 1 and 2 fell outside the window of 4 -> untouched!
+    assert pen[0, 1].item() == pytest.approx(raw[0, 1].item())
+    assert pen[0, 2].item() == pytest.approx(raw[0, 2].item())
+    # Tokens 3, 4, 5 are inside the window (5 duplicated -> penalized ONCE, not twice!).
+    for tid in (3, 4, 5):
+        v = raw[0, tid].item()
+        expected = v / 2.0 if v > 0 else v * 2.0
+        assert pen[0, tid].item() == pytest.approx(expected)
+
+    # Verify step parity with decode when drafts=[6, 7] advance the 4-token window!
+    drafts = torch.tensor([[6, 7]], dtype=torch.int32)
+    verify_logits = raw.repeat(3, 1)
+    v_pen = sampler._penalize_rows(verify_logits, args, drafts)
+    # Row 0: window [3, 4, 5, 5] -> matches pen[0]
+    assert torch.allclose(v_pen[0], pen[0])
+    # Row 1: after draft 6, oldest token (3) drops out -> window [4, 5, 5, 6]
+    assert v_pen[1, 3].item() == pytest.approx(raw[0, 3].item())
+    v6 = raw[0, 6].item()
+    assert v_pen[1, 6].item() == pytest.approx(v6 / 2.0 if v6 > 0 else v6 * 2.0)
+    # Row 2: after drafts 6, 7, oldest tokens (3, 4) drop out -> window [5, 5, 6, 7]
+    assert v_pen[2, 4].item() == pytest.approx(raw[0, 4].item())
+    v7 = raw[0, 7].item()
+    assert v_pen[2, 7].item() == pytest.approx(v7 / 2.0 if v7 > 0 else v7 * 2.0)
+
+    # Committing [6, 7] via append_rep_window_tokens matches verify row 2 exactly!
+    append_rep_window_tokens(req, torch.tensor([6, 7], dtype=torch.int32), 2)
+    args_after = sampler.prepare(batch)
+    pen_after = apply_penalties(raw, args_after)
+    assert torch.allclose(pen_after[0], v_pen[2])

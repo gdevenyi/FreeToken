@@ -108,6 +108,12 @@ class EnvClassSingleton:
     L2_PERSIST_MB = EnvInt(32)
     # incremental verified PrefixCache tokenizer splice at non-normalized special-token barriers (tessera #2690)
     TOKENIZE_PREFIX_CACHE = EnvBool(True)
+    # zero-copy UVA host-mapped pinned grammar bitmask pool (vllm #71717); 0 = explicit H2D copy fallback
+    GRAMMAR_UVA = EnvBool(True)
+    # fast CPU grammar bitmask traversal using .tolist()/.numpy() and cached host row maps (sglang #53389 / ik_llama #3116)
+    GRAMMAR_FAST_FILTER = EnvBool(True)
+    # window-only repetition penalty (0 = full prompt+output HF/vLLM semantics; >0 = last N tokens only, ik_llama #3001)
+    REP_PENALTY_WINDOW = EnvInt(0)
 
     def __new__(cls):
         # single instance

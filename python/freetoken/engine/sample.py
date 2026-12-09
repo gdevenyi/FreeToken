@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
+import numpy as np
 import torch
+import torch.nn.functional as F
 
-from freetoken.utils import is_sm90_supported, nvtx_annotate
+from freetoken.env import ENV
+from freetoken.utils import init_logger, is_sm90_supported, nvtx_annotate
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
+
+logger = init_logger(__name__)
 
 
 @dataclass
@@ -45,17 +50,23 @@ class LogitsPlan:
     # True when grammar_rows/grammar_bitmask are already expanded across verify slots 0..k
     # (so _verify_plan must pass them through instead of repeating slot 0).
     grammar_per_verify_row: bool = False
+    # Host copy of ``rows`` to avoid a synchronous D2H copy in attach_verify_grammar.
+    rows_host: list[int] | None = None
 
 
 class RowRepetition(NamedTuple):
     """One batch row's repetition_penalty. ``counts`` are the generated-token counts that the
     row's ``penalties`` entry keeps current on the device; ``prompt_mask`` [V] bool marks the
-    prompt's ids."""
+    prompt's ids. When ``window_buf`` is set (``FREETOKEN_REP_PENALTY_WINDOW > 0``), only the
+    last-W token ids in ``window_buf`` (ordered circularly starting at ``window_pos``) are
+    penalized in O(W) without scanning the full vocabulary."""
 
     row: int
     counts: torch.Tensor
     penalty: float
-    prompt_mask: torch.Tensor
+    prompt_mask: torch.Tensor | None
+    window_buf: torch.Tensor | None = None
+    window_pos: int = 0
 
 
 @dataclass
@@ -68,6 +79,8 @@ class BatchSamplingArgs:
         default_factory=list
     )
     repetitions: list[RowRepetition] = field(default_factory=list)
+    # Requests carrying a device repetition-penalty window ring buffer updated on token commit.
+    rep_window_reqs: list[tuple[int, Any]] = field(default_factory=list)
     plan: LogitsPlan | None = None
     # Rows that asked for logprobs, as an int64 device index built on the host (no nonzero
     # sync). None with logprob_all_rows set when every row asks: no gather then.
@@ -179,11 +192,68 @@ def disallowed_mask(ids: torch.Tensor, vocab_size: int) -> torch.Tensor:
     return block[:, :vocab_size]
 
 
+def _apply_window_repetition_row(
+    row_logits: torch.Tensor, window_buf: torch.Tensor, penalty: float
+) -> torch.Tensor:
+    """Apply HF/vLLM multiplicative repetition penalty ONLY to token IDs in ``window_buf``.
+
+    Sync-free & duplicate-safe: pads one scratch column at ``vocab_size`` so sentinel entries
+    and duplicate token IDs read the unmodified logit and scatter the same penalized value once
+    (O(W) work instead of scanning the full 248K vocabulary; ik_llama.cpp ``20eaec39``).
+    """
+    v = row_logits.shape[0]
+    x_pad = F.pad(row_logits, (0, 1))
+    orig = x_pad.index_select(0, window_buf)
+    pen = torch.where(orig > 0, orig / penalty, orig * penalty)
+    x_pad.index_copy_(0, window_buf, pen)
+    return x_pad[:v]
+
+
+def append_rep_window_tokens(req: Any, tokens: torch.Tensor, count: int) -> None:
+    """Append ``count`` committed device tokens into ``req._rep_window_buf`` circularly (no sync)."""
+    buf = getattr(req, "_rep_window_buf", None)
+    if buf is None or count <= 0:
+        return
+    w = int(buf.shape[0])
+    pos = int(getattr(req, "_rep_window_pos", 0))
+    tok = tokens[:count].to(dtype=torch.int64, device=buf.device)
+    if count >= w:
+        # Only the last ``w`` tokens survive in the window.
+        start = (pos + count - w) % w
+        tail = tok[-w:]
+        first = w - start
+        buf[start:] = tail[:first]
+        if start > 0:
+            buf[:start] = tail[first:]
+    else:
+        start = pos % w
+        end = start + count
+        if end <= w:
+            buf[start:end] = tok
+        else:
+            first = w - start
+            buf[start:] = tok[:first]
+            buf[: count - first] = tok[first:]
+    req._rep_window_pos = (pos + count) % w
+
+
 def apply_penalties(logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
     """A float32 copy of ``logits`` with each row's penalties applied in vLLM's order:
-    repetition (over prompt + generated ids), then frequency and presence (generated)."""
+    repetition (over prompt + generated ids, or last-W window when configured), then
+    frequency and presence (generated)."""
     logits = logits.float().clone()
-    for row, counts, penalty, prompt_mask in args.repetitions:
+    for rep in args.repetitions:
+        row, counts, penalty, prompt_mask = (
+            rep.row,
+            rep.counts,
+            rep.penalty,
+            rep.prompt_mask,
+        )
+        if rep.window_buf is not None:
+            logits[row] = _apply_window_repetition_row(
+                logits[row], rep.window_buf, penalty
+            )
+            continue
         x = logits[row]
         # HF / vLLM semantics: divide positive logits, multiply negative ones.
         penalized = torch.where(x > 0, x / penalty, x * penalty)
@@ -404,19 +474,212 @@ def _has_active_grammar(req) -> bool:
 
 
 def _clear_bitmask_token(
-    bitmask: torch.Tensor, row_idx: int, token_id: int | None, vocab_size: int
+    bitmask: torch.Tensor,
+    row_idx: int,
+    token_id: int | None,
+    vocab_size: int,
+    *,
+    np_view: np.ndarray | None = None,
 ) -> None:
     """Clear a single token bit (e.g. banned ``<think>`` when thinking is off) in a host bitmask row."""
     if token_id is None or not (0 <= token_id < vocab_size):
         return
     word = token_id >> 5
     bit = 1 << (token_id & 31)
+    if (
+        ENV.GRAMMAR_FAST_FILTER.current()
+        and bitmask.device.type == "cpu"
+        and bitmask.dtype == torch.int32
+    ):
+        arr = np_view if np_view is not None else bitmask.numpy()
+        cur = int(arr[row_idx, word]) & 0xFFFFFFFF
+        nxt = cur & (~bit & 0xFFFFFFFF)
+        if nxt >= 0x80000000:
+            nxt -= 0x100000000
+        arr[row_idx, word] = np.int32(nxt)
+        return
     # Use int64 arithmetic before casting back to int32 to avoid sign-bit overflow on bit 31.
     cur = int(bitmask[row_idx, word].item()) & 0xFFFFFFFF
     nxt = cur & (~bit & 0xFFFFFFFF)
     if nxt >= 0x80000000:
         nxt -= 0x100000000
     bitmask[row_idx, word] = nxt
+
+
+def filter_grammar_candidates_topk(
+    logits_row: torch.Tensor,
+    bitmask_row: torch.Tensor,
+    top_k: int,
+    vocab_size: int,
+) -> tuple[list[int], list[float]]:
+    """Descending logit-chunk grammar candidate filter (ik_llama.cpp ``6b7f5978``).
+
+    Inspects candidates in descending logit chunks starting at ``max(4 * top_k, 64)`` (growing
+    4x per pass) using ``.numpy()`` indexing (sglang ``8f51a5584d``) and exits as soon as the
+    top-``k`` grammar-valid tokens separate strictly above the next unchecked logit.
+    Returns ``(valid_token_ids, valid_logits)`` ordered descending for the top ``top_k`` valid
+    candidates (or all valid candidates when fewer than ``top_k`` exist).
+    """
+    if top_k <= 0 or vocab_size <= 0:
+        return [], []
+    logits_np = (
+        logits_row[:vocab_size].detach().to(device="cpu", dtype=torch.float32).numpy()
+    )
+    bm_np = bitmask_row.detach().to(device="cpu", dtype=torch.int32).numpy().reshape(-1)
+    n = int(logits_np.shape[0])
+    k = min(int(top_k), n)
+    order = np.argsort(-logits_np, kind="stable")
+    valid_ids: list[int] = []
+    valid_vals: list[float] = []
+    n_done = 0
+    n_step = max(4 * k, 64)
+    while n_done < n:
+        end = min(n, n_done + n_step)
+        chunk_idx = order[n_done:end].tolist()
+        for tid in chunk_idx:
+            word = int(bm_np[tid >> 5])
+            if (word >> (tid & 31)) & 1:
+                valid_ids.append(tid)
+                valid_vals.append(float(logits_np[tid]))
+        n_done = end
+        n_step *= 4
+        if len(valid_ids) >= k:
+            if n_done == n or valid_vals[k - 1] > float(logits_np[order[n_done]]):
+                return valid_ids[:k], valid_vals[:k]
+    return valid_ids[:k], valid_vals[:k]
+
+
+class _UvaArrayView:
+    """Minimal ``__cuda_array_interface__`` descriptor wrapping a device-mapped UVA pointer."""
+
+    def __init__(self, ptr: int, shape: tuple[int, ...], typestr: str = "<i4") -> None:
+        self.__cuda_array_interface__ = {
+            "shape": shape,
+            "typestr": typestr,
+            "data": (int(ptr), False),
+            "version": 3,
+        }
+
+
+def _try_make_uva_cuda_view(
+    cpu_buf: torch.Tensor, device: torch.device
+) -> torch.Tensor | None:
+    """Create a zero-copy CUDA tensor view of a pinned+mapped host buffer, or None on fallback."""
+    if device.type != "cuda" or not cpu_buf.is_pinned():
+        return None
+    # Prefer vLLM's C++ stable UVA view helper when available in the runtime environment.
+    c_ops = getattr(torch.ops, "_C", None)
+    vllm_uva_fn = (
+        getattr(c_ops, "get_cuda_view_from_cpu_tensor", None)
+        if c_ops is not None
+        else None
+    )
+    if callable(vllm_uva_fn):
+        try:
+            view = vllm_uva_fn(cpu_buf)
+            if (
+                view.is_cuda
+                and view.device == device
+                and tuple(view.shape) == tuple(cpu_buf.shape)
+            ):
+                return view
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        from freetoken.kernel.pinned import device_ptr
+
+        dev_ptr = int(device_ptr(cpu_buf))
+        view = torch.as_tensor(
+            _UvaArrayView(dev_ptr, tuple(cpu_buf.shape), "<i4"), device=device
+        )
+        if view.is_cuda and view.device == device and view.data_ptr() == dev_ptr:
+            return view
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+@dataclass
+class _BitmaskSlot:
+    cpu: torch.Tensor
+    np_view: np.ndarray
+    uva: torch.Tensor | None = None
+
+    def device_tensor(self, num_rows: int, device: torch.device) -> torch.Tensor:
+        if self.uva is not None and ENV.GRAMMAR_UVA.current():
+            return self.uva[:num_rows]
+        if device.type == "cuda":
+            return self.cpu[:num_rows].to(device, non_blocking=True)
+        return self.cpu[:num_rows].clone()
+
+
+class UvaBitmaskPool:
+    """Round-robin pinned host-mapped UVA bitmask pool (vLLM ``UvaBufferPool``, ``49042f1d19``).
+
+    Each bitmask word is read once by the Triton mask kernel, so mapping pinned host buffers
+    into GPU UVA eliminates the per-step H2D copy and GPU bitmask allocation. Gracefully falls
+    back to explicit async H2D copies whenever ``FREETOKEN_GRAMMAR_UVA=0``, on CPU, or when
+    UVA mapping is unavailable on the host/driver.
+    """
+
+    def __init__(
+        self, device: torch.device, vocab_size: int, max_concurrency: int = 3
+    ) -> None:
+        self.device = device
+        self.vocab_size = vocab_size
+        self.max_concurrency = max(2, max_concurrency)
+        self._slots: list[_BitmaskSlot | None] = [None] * self.max_concurrency
+        self._curr: int = 0
+        self._uva_unavailable: bool = False
+
+    def _alloc_slot(self, cap: int, words: int) -> _BitmaskSlot:
+        from freetoken.grammar.bitmask import allocate_host_bitmask
+
+        want_uva = (
+            self.device.type == "cuda"
+            and ENV.GRAMMAR_UVA.current()
+            and not self._uva_unavailable
+        )
+        cpu_buf: torch.Tensor | None = None
+        uva_view: torch.Tensor | None = None
+        if want_uva:
+            try:
+                from freetoken.kernel.pinned import alloc_pinned_tensor
+
+                cpu_buf = alloc_pinned_tensor(cap, words, dtype=torch.int32)
+            except Exception:  # noqa: BLE001
+                cpu_buf = None
+            if cpu_buf is None:
+                cpu_buf = allocate_host_bitmask(cap, self.vocab_size, pin_memory=True)
+            else:
+                cpu_buf.fill_(-1)
+            uva_view = _try_make_uva_cuda_view(cpu_buf, self.device)
+            if uva_view is None:
+                self._uva_unavailable = True
+                logger.info(
+                    "UVA grammar bitmask unavailable on %s; falling back to explicit H2D copies",
+                    self.device,
+                )
+        if cpu_buf is None:
+            cpu_buf = allocate_host_bitmask(
+                cap, self.vocab_size, pin_memory=(self.device.type == "cuda")
+            )
+        return _BitmaskSlot(cpu=cpu_buf, np_view=cpu_buf.numpy(), uva=uva_view)
+
+    def acquire(self, num_rows: int) -> tuple[_BitmaskSlot, torch.Tensor]:
+        from freetoken.grammar.bitmask import bitmask_word_count
+
+        words = bitmask_word_count(self.vocab_size)
+        slot_idx = self._curr
+        self._curr = (self._curr + 1) % self.max_concurrency
+        slot = self._slots[slot_idx]
+        if slot is None or slot.cpu.shape[0] < num_rows or slot.cpu.shape[1] != words:
+            cap = max(16, 1 << (max(1, num_rows) - 1).bit_length())
+            slot = self._alloc_slot(cap, words)
+            self._slots[slot_idx] = slot
+        view = slot.cpu[:num_rows]
+        view.fill_(-1)
+        return slot, view
 
 
 def _ends_with_ids(seq: list[int], suffix: tuple[int, ...]) -> bool:
@@ -428,28 +691,26 @@ def _ends_with_ids(seq: list[int], suffix: tuple[int, ...]) -> bool:
 class Sampler:
     device: torch.device
     vocab_size: int
-    # Double-buffered pinned host bitmask staging so step t's async H2D copy is never
-    # overwritten by step t+1's fill_(-1) before DMA finishes (flashinfer #7157).
-    _grammar_host_bufs: list[torch.Tensor | None] = field(
-        default_factory=lambda: [None, None], init=False, repr=False
-    )
-    _grammar_buf_idx: int = field(default=0, init=False, repr=False)
+    # Round-robin pinned/UVA bitmask pool so step t's GPU read / async H2D copy is never
+    # overwritten by step t+1's fill_(-1) before retirement (vllm #71717 / flashinfer #7157).
+    _grammar_pool: UvaBitmaskPool | None = field(default=None, init=False, repr=False)
+
+    def _get_grammar_pool(self) -> UvaBitmaskPool:
+        if (
+            self._grammar_pool is None
+            or self._grammar_pool.vocab_size != self.vocab_size
+            or self._grammar_pool.device != self.device
+        ):
+            self._grammar_pool = UvaBitmaskPool(self.device, self.vocab_size)
+        return self._grammar_pool
+
+    def _acquire_grammar_bitmask(
+        self, num_rows: int
+    ) -> tuple[_BitmaskSlot, torch.Tensor]:
+        return self._get_grammar_pool().acquire(num_rows)
 
     def _get_grammar_host_buf(self, num_rows: int) -> torch.Tensor:
-        from freetoken.grammar.bitmask import allocate_host_bitmask, bitmask_word_count
-
-        words = bitmask_word_count(self.vocab_size)
-        slot = self._grammar_buf_idx
-        self._grammar_buf_idx = 1 - slot
-        buf = self._grammar_host_bufs[slot]
-        if buf is None or buf.shape[0] < num_rows or buf.shape[1] != words:
-            cap = max(num_rows, 16)
-            buf = allocate_host_bitmask(
-                cap, self.vocab_size, pin_memory=(self.device.type == "cuda")
-            )
-            self._grammar_host_bufs[slot] = buf
-        view = buf[:num_rows]
-        view.fill_(-1)
+        _, view = self._acquire_grammar_bitmask(num_rows)
         return view
 
     def _plan(self, batch: Batch, params) -> LogitsPlan | None:
@@ -473,6 +734,7 @@ class Sampler:
         plan = LogitsPlan(
             rows=make_device_tensor(rows, torch.int64, self.device),
             temps=make_device_tensor(temps, torch.float32, self.device),
+            rows_host=list(rows),
         )
         pad = self.vocab_size
 
@@ -534,7 +796,7 @@ class Sampler:
                 if _has_active_grammar(req)
             ]
             if g_entries:
-                host_bm = self._get_grammar_host_buf(len(g_entries))
+                bm_slot, host_bm = self._acquire_grammar_bitmask(len(g_entries))
                 for g_i, (_, req, matcher) in enumerate(g_entries):
                     matcher.fill_next_token_bitmask(host_bm, g_i)
                     _clear_bitmask_token(
@@ -542,14 +804,13 @@ class Sampler:
                         g_i,
                         getattr(req, "grammar_ban_token_id", None),
                         self.vocab_size,
+                        np_view=bm_slot.np_view,
                     )
                 plan.grammar_rows = make_device_tensor(
                     [local for local, _, _ in g_entries], torch.int64, self.device
                 )
-                plan.grammar_bitmask = (
-                    host_bm.to(self.device, non_blocking=True)
-                    if self.device.type == "cuda"
-                    else host_bm.clone()
+                plan.grammar_bitmask = bm_slot.device_tensor(
+                    len(g_entries), self.device
                 )
 
         if any(p.min_p > 0.0 for _, p in picked):
@@ -576,7 +837,11 @@ class Sampler:
             return
         k = int(drafts.shape[1])
         width = k + 1
+        fast_filter = bool(ENV.GRAMMAR_FAST_FILTER.current())
         drafts_cpu = drafts.to("cpu") if k > 0 else None
+        drafts_list: list[list[int]] | None = (
+            drafts_cpu.tolist() if (fast_filter and drafts_cpu is not None) else None
+        )
 
         # Ensure every grammar request is present in args.plan (extending plan.rows if needed).
         MIN_T = 1e-6
@@ -596,10 +861,14 @@ class Sampler:
             args.plan = LogitsPlan(
                 rows=make_device_tensor(plan_rows_list, torch.int64, self.device),
                 temps=make_device_tensor(temps_list, torch.float32, self.device),
+                rows_host=list(plan_rows_list),
             )
             req_to_local = {req_idx: loc for loc, req_idx in enumerate(plan_rows_list)}
         else:
-            existing = args.plan.rows.to("cpu").tolist()
+            if fast_filter and args.plan.rows_host is not None:
+                existing = list(args.plan.rows_host)
+            else:
+                existing = args.plan.rows.to("cpu").tolist()
             req_to_local = {req_idx: loc for loc, req_idx in enumerate(existing)}
             extra_rows: list[int] = []
             extra_temps: list[list[float]] = []
@@ -619,6 +888,7 @@ class Sampler:
                     ],
                     dim=0,
                 )
+                args.plan.rows_host = existing + extra_rows
                 args.plan.temps = torch.cat(
                     [
                         args.plan.temps,
@@ -640,7 +910,7 @@ class Sampler:
                     )
 
         total_slots = len(grammar_reqs) * width
-        host_bm = self._get_grammar_host_buf(total_slots)
+        bm_slot, host_bm = self._acquire_grammar_bitmask(total_slots)
         local_slot_rows: list[int] = []
 
         for g_idx, (req_idx, req) in enumerate(grammar_reqs):
@@ -654,15 +924,26 @@ class Sampler:
                 else []
             )
             ban_id = getattr(req, "grammar_ban_token_id", None)
+            req_drafts = drafts_list[req_idx] if drafts_list is not None else None
             spec_accepted = 0
             for slot in range(width):
                 row_slot = g_idx * width + slot
                 local_slot_rows.append(local_base + slot)
                 if not waiting and not getattr(matcher, "stop_token_accepted", False):
                     matcher.fill_next_token_bitmask(host_bm, row_slot)
-                    _clear_bitmask_token(host_bm, row_slot, ban_id, self.vocab_size)
+                    _clear_bitmask_token(
+                        host_bm,
+                        row_slot,
+                        ban_id,
+                        self.vocab_size,
+                        np_view=bm_slot.np_view,
+                    )
                 if slot < k and drafts_cpu is not None:
-                    d_tok = int(drafts_cpu[req_idx, slot].item())
+                    d_tok = (
+                        int(req_drafts[slot])
+                        if req_drafts is not None
+                        else int(drafts_cpu[req_idx, slot].item())
+                    )
                     if waiting:
                         tail.append(d_tok)
                         if _ends_with_ids(tail, end_ids):
@@ -689,11 +970,7 @@ class Sampler:
         args.plan.grammar_rows = make_device_tensor(
             local_slot_rows, torch.int64, self.device
         )
-        args.plan.grammar_bitmask = (
-            host_bm.to(self.device, non_blocking=True)
-            if self.device.type == "cuda"
-            else host_bm.clone()
-        )
+        args.plan.grammar_bitmask = bm_slot.device_tensor(total_slots, self.device)
         args.plan.grammar_per_verify_row = True
 
     def _allowed(self, p) -> list[int]:
@@ -722,11 +999,37 @@ class Sampler:
         mask[ids] = True
         return mask[: self.vocab_size]
 
+    def _init_rep_window(self, req, window: int) -> tuple[torch.Tensor, int]:
+        """Initialize the per-request ``[window]`` int64 ring buffer seeded from prompt tail."""
+        prompt_len = req.max_device_len - req.output_len
+        start = max(0, prompt_len - window)
+        tail = (
+            req.input_ids[start:prompt_len]
+            .to(torch.int64)
+            .clamp(min=0, max=self.vocab_size)
+        )
+        n = int(tail.numel())
+        buf = torch.full(
+            (window,), self.vocab_size, dtype=torch.int64, device=self.device
+        )
+        if n > 0:
+            if self.device.type == "cuda":
+                tail = tail.pin_memory().to(self.device, non_blocking=True)
+            else:
+                tail = tail.to(self.device)
+            buf[:n] = tail
+        pos = n % window
+        req._rep_window_buf = buf
+        req._rep_window_pos = pos
+        return buf, pos
+
     def prepare(self, batch: Batch) -> BatchSamplingArgs:
         params = [r.sampling_params for r in batch.reqs]
         is_greedy = [p.is_greedy for p in params]
         penalties = []
         repetitions = []
+        rep_window_reqs: list[tuple[int, Any]] = []
+        rep_window = max(0, int(ENV.REP_PENALTY_WINDOW.current()))
         for row, req in enumerate(batch.reqs):
             p = req.sampling_params
             repetition = p.repetition_penalty
@@ -734,22 +1037,56 @@ class Sampler:
                 continue
             if not getattr(req, "can_decode", True):
                 continue
-            if req.output_token_counts is None:
-                req.output_token_counts = torch.zeros(
-                    self.vocab_size, dtype=torch.int32, device=self.device
-                )
-            # also for a repetition-only row: this entry keeps its counts current
-            penalties.append(
-                (row, req.output_token_counts, p.presence_penalty, p.frequency_penalty)
+            need_counts = bool(
+                p.presence_penalty
+                or p.frequency_penalty
+                or (repetition != 1.0 and rep_window == 0)
             )
-            if repetition != 1.0:
-                if req.prompt_token_mask is None:
-                    req.prompt_token_mask = self._prompt_mask(req)
-                repetitions.append(
-                    RowRepetition(
-                        row, req.output_token_counts, repetition, req.prompt_token_mask
+            if need_counts:
+                if req.output_token_counts is None:
+                    req.output_token_counts = torch.zeros(
+                        self.vocab_size, dtype=torch.int32, device=self.device
+                    )
+                # also for a repetition-only row (window == 0): this entry keeps its counts current
+                penalties.append(
+                    (
+                        row,
+                        req.output_token_counts,
+                        p.presence_penalty,
+                        p.frequency_penalty,
                     )
                 )
+            if repetition != 1.0:
+                if rep_window > 0:
+                    wbuf = getattr(req, "_rep_window_buf", None)
+                    if wbuf is None or int(wbuf.shape[0]) != rep_window:
+                        wbuf, wpos = self._init_rep_window(req, rep_window)
+                    else:
+                        wpos = int(getattr(req, "_rep_window_pos", 0))
+                    repetitions.append(
+                        RowRepetition(
+                            row,
+                            req.output_token_counts
+                            if req.output_token_counts is not None
+                            else wbuf,
+                            repetition,
+                            None,
+                            window_buf=wbuf,
+                            window_pos=wpos,
+                        )
+                    )
+                    rep_window_reqs.append((row, req))
+                else:
+                    if req.prompt_token_mask is None:
+                        req.prompt_token_mask = self._prompt_mask(req)
+                    repetitions.append(
+                        RowRepetition(
+                            row,
+                            req.output_token_counts,
+                            repetition,
+                            req.prompt_token_mask,
+                        )
+                    )
         plan = self._plan(batch, params)
         want_logprobs = [
             bool(p.logprobs and getattr(batch.reqs[i], "can_decode", True))
@@ -818,6 +1155,7 @@ class Sampler:
                 temperatures=None,
                 penalties=penalties,
                 repetitions=repetitions,
+                rep_window_reqs=rep_window_reqs,
                 plan=plan,
                 logprob_row_idx=logprob_row_idx,
                 logprob_all_rows=logprob_all_rows,
@@ -876,6 +1214,7 @@ class Sampler:
             greedy_mask=greedy_mask,
             penalties=penalties,
             repetitions=repetitions,
+            rep_window_reqs=rep_window_reqs,
             plan=plan,
             logprob_row_idx=logprob_row_idx,
             logprob_all_rows=logprob_all_rows,
@@ -898,7 +1237,7 @@ class Sampler:
         *,
         record_counts: bool = True,
     ) -> torch.Tensor:
-        if args.penalties:
+        if args.penalties or args.repetitions:
             logits = apply_penalties(logits, args)
         # after the penalties: min_p must see the final distribution
         if args.plan is not None:
@@ -939,6 +1278,8 @@ class Sampler:
         # batch before the previous token reaches Req.input_ids on the CPU.
         for row, counts, _, _ in args.penalties:
             counts.scatter_add_(0, tokens[row : row + 1].long(), counts.new_ones(1))
+        for row, req in args.rep_window_reqs:
+            append_rep_window_tokens(req, tokens[row : row + 1], 1)
 
     def compute_logprobs(
         self,
@@ -1129,7 +1470,7 @@ class Sampler:
         self, logits: torch.Tensor, args: BatchSamplingArgs, drafts: torch.Tensor
     ) -> torch.Tensor:
         width = drafts.shape[1] + 1
-        if args.penalties:
+        if args.penalties or args.repetitions:
             logits = self._penalize_rows(logits, args, drafts)
         if args.plan is not None:
             logits = apply_logits_processors(
@@ -1267,8 +1608,35 @@ class Sampler:
             width, k, offset=-1, device=logits.device
         )
         earlier = torch.ones(k, k, dtype=torch.bool, device=logits.device).tril(-1)
-        for req_row, counts, penalty, prompt_mask in args.repetitions:
+        for rep in args.repetitions:
+            req_row, counts, penalty, prompt_mask = (
+                rep.row,
+                rep.counts,
+                rep.penalty,
+                rep.prompt_mask,
+            )
             block = logits[req_row * width : (req_row + 1) * width]
+            if rep.window_buf is not None:
+                w = int(rep.window_buf.shape[0])
+                wpos = int(rep.window_pos)
+                d_row = drafts[req_row].long() if k > 0 else None
+                for j in range(width):
+                    if j == 0 or d_row is None:
+                        win = rep.window_buf
+                    elif j >= w:
+                        win = d_row[j - w : j]
+                    else:
+                        win = rep.window_buf.clone()
+                        start = wpos % w
+                        end = start + j
+                        if end <= w:
+                            win[start:end] = d_row[:j]
+                        else:
+                            first = w - start
+                            win[start:] = d_row[:first]
+                            win[: j - first] = d_row[first:j]
+                    block[j] = _apply_window_repetition_row(block[j], win, penalty)
+                continue
             seen = ((counts > 0) | prompt_mask).repeat(width, 1)
             if k > 0:
                 seen[pair_rows, drafts[req_row].long()[pair_drafts]] = True
