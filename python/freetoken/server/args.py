@@ -86,6 +86,9 @@ class ServerArgs(SchedulerConfig):
     gpu: tuple[str, ...] = ()
     # full UUIDs resolved from --gpu, entry i = TP rank i; None = NVML unavailable, each worker then resolves its raw entry against CUDA's own enumeration
     gpu_assigned: tuple[str, ...] | None = None
+    # Startup warm_start static prefix files (PolyStrata server.py:5236): prefilled into the
+    # tokenizer and KV/GDN prefix cache at server boot; preempted if interactive traffic arrives.
+    warm_start_prefix: tuple[str, ...] = ()
 
     @property
     def share_tokenizer(self) -> bool:
@@ -1108,6 +1111,18 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--warm-start-prefix",
+        action="append",
+        default=None,
+        metavar="FILE",
+        help=(
+            "Static system/tool prompt file (plain text or JSON with 'messages'/'tools') to "
+            "warm-prefill into the tokenizer and KV/GDN prefix cache at server boot (repeatable; "
+            "can also be set via FREETOKEN_WARM_START_PREFIX)."
+        ),
+    )
+
+    parser.add_argument(
         "--expert-load",
         default=ServerArgs.expert_load,
         choices=["auto", "serial", "parallel"],
@@ -1567,6 +1582,13 @@ def parse_args(
         processor_kwargs=kwargs.pop("mm_processor_kwargs") or {},
     )
     kwargs["hf_overrides"] = kwargs["hf_overrides"] or {}
+    warm_cli = kwargs.pop("warm_start_prefix", None) or []
+    warm_env_raw = os.environ.get("FREETOKEN_WARM_START_PREFIX", "")
+    warm_env = [p.strip() for p in warm_env_raw.split(",") if p.strip()]
+    warm_paths = tuple(
+        os.path.expanduser(p) for p in [*warm_env, *warm_cli] if p and p.strip()
+    )
+    kwargs["warm_start_prefix"] = warm_paths
     result = ServerArgs(**kwargs)
     logger.info(f"Parsed arguments:\n{result}")
     return result, run_shell

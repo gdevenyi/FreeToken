@@ -397,3 +397,150 @@ def test_window_repetition_penalty_decode_and_verify_parity(monkeypatch):
     args_after = sampler.prepare(batch)
     pen_after = apply_penalties(raw, args_after)
     assert torch.allclose(pen_after[0], v_pen[2])
+
+
+# --------------------------------------------------------------------------- #
+# P0 #9c — Idle prefill_ahead + Startup warm_start Static Prefix Pin
+# --------------------------------------------------------------------------- #
+
+
+def test_prefill_ahead_idle_enqueue_and_preempt(monkeypatch):
+    from collections import deque
+
+    from freetoken.core import Req, SamplingParams
+    from freetoken.message import UserMsg
+    from freetoken.scheduler.scheduler import (
+        _PREFILL_AHEAD_UID_START,
+        Scheduler,
+        is_prefill_ahead_uid,
+    )
+
+    stub = object.__new__(Scheduler)
+    stub._prefill_ahead_queue = deque(maxlen=4)
+    stub._prefill_ahead_uid_seq = _PREFILL_AHEAD_UID_START
+    stub._pending_rebuild = None
+    stub._pending_flush = None
+    stub.engine = types.SimpleNamespace(max_seq_len=2048)
+    stub.config = types.SimpleNamespace(logprob_read_isolate=False)
+    stub.prefill_budget = 512
+
+    added: list[UserMsg] = []
+
+    class _FakePrefill:
+        def add_one_req(self, msg: UserMsg) -> None:
+            added.append(msg)
+
+        def schedule_next_batch(self, budget: int):
+            return ("batch", added[-1].uid, int(added[-1].input_ids.numel()))
+
+    stub.prefill_manager = _FakePrefill()
+    stub.cache_manager = types.SimpleNamespace(
+        page_size=16,
+        prefix_cache=types.SimpleNamespace(
+            match_prefix=lambda ids: types.SimpleNamespace(cached_len=0)
+        ),
+    )
+
+    req = Req(
+        input_ids=torch.arange(40, dtype=torch.int32),
+        table_idx=0,
+        cached_len=0,
+        output_len=30,
+        uid=7,
+        sampling_params=SamplingParams(max_tokens=30, temperature=0.0),
+        cache_handle=None,  # type: ignore[arg-type]
+        prompt_len=16,
+    )
+
+    # Default OFF: does not enqueue.
+    monkeypatch.setenv("FREETOKEN_PREFILL_AHEAD", "0")
+    stub._maybe_enqueue_prefill_ahead(req)
+    assert len(stub._prefill_ahead_queue) == 0
+
+    # Opt-in ON: enqueues completed assistant turn and pops during idle tick.
+    monkeypatch.setenv("FREETOKEN_PREFILL_AHEAD", "1")
+    stub._maybe_enqueue_prefill_ahead(req)
+    assert len(stub._prefill_ahead_queue) == 1
+    assert stub._has_idle_prefill_ahead() is True
+    out = stub._pop_idle_prefill_ahead()
+    assert out is not None
+    assert is_prefill_ahead_uid(out[1])
+    assert out[2] == 40
+    assert added[-1].sampling_params.max_tokens == 1
+
+    # Synthetic UIDs are suppressed from PromptAdmittedMsg reporting.
+    sent: list = []
+    stub.send_result = sent.append
+    fake_batch = types.SimpleNamespace(
+        is_prefill=True, prompt_admissions=[(out[1], 40, 0), (5, 10, 0)]
+    )
+    stub._report_prompt_admissions(fake_batch)  # type: ignore[arg-type]
+    assert len(sent) == 1 and [m.uid for m in sent[0]] == [5]
+
+
+def test_warm_start_prefix_load_and_preempt(tmp_path):
+    import asyncio
+    import threading
+
+    from freetoken.message import UserReply
+    from freetoken.server.api_server import (
+        load_warm_start_spec,
+        run_warm_start_prefixes,
+    )
+
+    txt_file = tmp_path / "sys.txt"
+    txt_file.write_text("You are a helpful hospital assistant.", encoding="utf-8")
+    json_file = tmp_path / "chat.json"
+    json_file.write_text(
+        json.dumps(
+            {
+                "messages": [{"role": "system", "content": "Static tools prompt"}],
+                "tools": [{"type": "function", "function": {"name": "lookup"}}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    s_txt = load_warm_start_spec(str(txt_file))
+    assert s_txt["text"] == "You are a helpful hospital assistant."
+    assert s_txt["tools"] is None
+    s_json = load_warm_start_spec(str(json_file))
+    assert isinstance(s_json["text"], list) and len(s_json["tools"]) == 1
+
+    sent_msgs: list = []
+
+    class _FakeState:
+        def __init__(self):
+            self.config = types.SimpleNamespace(warm_start_prefix=())
+            self._warm_stop = threading.Event()
+            self._uid = 0
+
+        def new_user(self, *, _internal_warm: bool = False) -> int:
+            if not _internal_warm:
+                self._warm_stop.set()
+            uid = self._uid
+            self._uid += 1
+            return uid
+
+        async def send_one(self, msg):
+            sent_msgs.append(msg)
+
+        async def wait_for_ack(self, uid: int):
+            yield UserReply(uid=uid, incremental_output="", finished=True)
+
+        async def abort_user(self, uid: int):
+            pass
+
+        def forget_unsent_user(self, uid: int):
+            pass
+
+    state = _FakeState()
+    n = asyncio.run(run_warm_start_prefixes(state, [str(txt_file), str(json_file)]))
+    assert n == 2
+    assert len(sent_msgs) == 2
+
+    # Preemption: once an interactive request arrives (new_user()), warm_start stops immediately.
+    state2 = _FakeState()
+    state2.new_user()  # sets _warm_stop
+    n2 = asyncio.run(run_warm_start_prefixes(state2, [str(txt_file)]))
+    assert n2 == 0

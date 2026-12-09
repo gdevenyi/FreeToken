@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeAlias
 
 import torch
 
-from freetoken.core import Batch, Req
+from freetoken.core import Batch, Req, SamplingParams
 from freetoken.env import ENV
 from freetoken.gpu_select import gpu_identity
 from freetoken.kernel.sm_upload import upload_step_tensor
@@ -82,6 +83,14 @@ ForwardData: TypeAlias = "tuple[ForwardInput, ForwardOutput]"
 
 # one-token chat-turn ends, in order of preference (ChatML, Llama 3, Gemma, Phi)
 _TURN_END_MARKERS = ("<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|end|>")
+
+# Negative synthetic UID ceiling for idle prefill_ahead requests (never collides with user UIDs >= 0 or dummy -1).
+_PREFILL_AHEAD_UID_START = -100_000
+_PREFILL_AHEAD_MIN_GENERATED = 16
+
+
+def is_prefill_ahead_uid(uid: int) -> bool:
+    return uid <= _PREFILL_AHEAD_UID_START
 
 
 class Scheduler(SchedulerIOMixin):
@@ -178,6 +187,11 @@ class Scheduler(SchedulerIOMixin):
         self._pending_rebuild: CacheRebuildBackendMsg | None = None
         # A /v1/cache/flush waiting for the idle safe point, with its time.monotonic() deadline.
         self._pending_flush: tuple[FlushCacheBackendMsg, float] | None = None
+        # Idle prefill_ahead queue (FREETOKEN_PREFILL_AHEAD=1, tqllm 2847e23): holds completed
+        # prompt+assistant token sequences to prefill into the KV/GDN prefix cache during idle ticks.
+        # Maintained identically on every TP rank so scheduling stays 100% lockstep-safe.
+        self._prefill_ahead_queue: deque[torch.Tensor] = deque(maxlen=4)
+        self._prefill_ahead_uid_seq: int = _PREFILL_AHEAD_UID_START
         self.tokenizer = load_tokenizer(
             config.model_path, chat_template=getattr(config, "chat_template", None)
         )
@@ -350,6 +364,7 @@ class Scheduler(SchedulerIOMixin):
             is not None  # a queued rebuild to drain toward + execute
             or self._pending_flush
             is not None  # a deferred flush to run at idle or time out
+            or self._has_idle_prefill_ahead()
         )
         for msg in self.receive_msg(blocking=blocking):
             self._process_one_msg(msg)
@@ -410,6 +425,7 @@ class Scheduler(SchedulerIOMixin):
             or self._pending_rebuild is not None  # a queued rebuild to execute at idle
             or self._pending_flush
             is not None  # a deferred flush to run at idle or time out
+            or self._has_idle_prefill_ahead()
         )
         for msg in self.receive_msg(blocking=blocking):
             self._process_one_msg(msg)
@@ -641,6 +657,13 @@ class Scheduler(SchedulerIOMixin):
                         # are freed below/already; shipping this token would append past the
                         # client's terminal reply.
                         continue
+                    if is_prefill_ahead_uid(req.uid):
+                        # Synthetic idle prefill_ahead request: emit no frontend reply; let
+                        # deferred_free commit its KV + GDN snapshot into the prefix cache.
+                        self.decode_manager.remove_req(req)
+                        deferred_free.append(req)
+                        new_finished_reqs.add(req)
+                        continue
                     msg, _ = self._commit_tokens(req, next_tokens_cpu[i : i + 1])
                     if msg.finished and getattr(self, "_kld_jobs", None):
                         msg.kld = self._finish_kld(req.uid)
@@ -683,6 +706,7 @@ class Scheduler(SchedulerIOMixin):
                         self.decode_manager.remove_req(req)
                         deferred_free.append(req)
                         new_finished_reqs.add(req)
+                        self._maybe_enqueue_prefill_ahead(req)
                     elif batch.is_prefill and req.table_idx != -1:
                         # Defer prefix-cache insertion until after send_result(reply) so the
                         # client gets the first token before radix-tree / host-tier bookkeeping.
@@ -988,6 +1012,10 @@ class Scheduler(SchedulerIOMixin):
             raise KeyboardInterrupt
         elif isinstance(msg, UserMsg):
             logger.debug_rank0("Received user msg: %s", msg)
+            ahead_q = getattr(self, "_prefill_ahead_queue", None)
+            if ahead_q:
+                # Real interactive traffic immediately preempts queued background prefill_ahead work.
+                ahead_q.clear()
             tombstones = getattr(self, "_abort_tombstones", None)
             if tombstones is not None and msg.uid in tombstones:
                 tombstones.pop(msg.uid, None)
@@ -1560,6 +1588,77 @@ class Scheduler(SchedulerIOMixin):
                 f"an image of {hi - lo} tokens does not fit one prefill chunk (--max-extend-tokens {self.prefill_budget}, or the sliding-window pool's share of it): its earlier rows attend within the first part only"
             )
 
+    def _has_idle_prefill_ahead(self) -> bool:
+        return bool(
+            ENV.PREFILL_AHEAD.current()
+            and getattr(self, "_prefill_ahead_queue", None)
+            and getattr(self, "_pending_rebuild", None) is None
+            and getattr(self, "_pending_flush", None) is None
+        )
+
+    def _maybe_enqueue_prefill_ahead(self, req: Req) -> None:
+        """Record a just-completed assistant turn for idle KV/GDN prefix-cache prefill (tqllm 2847e23)."""
+        if not ENV.PREFILL_AHEAD.current():
+            return
+        ahead_q = getattr(self, "_prefill_ahead_queue", None)
+        if ahead_q is None:
+            return
+        if (
+            is_prefill_ahead_uid(req.uid)
+            or req.aborted
+            or req.mm_items
+            or getattr(req, "grammar_error", None)
+        ):
+            return
+        sp = req.sampling_params
+        isolate = bool(
+            getattr(getattr(self, "config", None), "logprob_read_isolate", False)
+        )
+        if sp is None or sp.isolated(isolate) or sp.is_logprob_read:
+            return
+        generated = int(req.input_ids.numel()) - int(req.prompt_len)
+        max_seq_len = getattr(getattr(self, "engine", None), "max_seq_len", 0)
+        if generated < _PREFILL_AHEAD_MIN_GENERATED:
+            return
+        if max_seq_len > 0 and int(req.input_ids.numel()) >= max_seq_len:
+            return
+        ahead_q.append(req.input_ids.detach().cpu().clone())
+
+    def _pop_idle_prefill_ahead(self) -> Batch | None:
+        """Pop one queued assistant turn during an idle scheduler tick and schedule a 1-token prefill."""
+        if not self._has_idle_prefill_ahead():
+            return None
+        ahead_q = self._prefill_ahead_queue
+        cm = getattr(self, "cache_manager", None)
+        ps = getattr(cm, "page_size", 1) if cm is not None else 1
+        while ahead_q:
+            ahead_ids = ahead_q.popleft()
+            n_tok = int(ahead_ids.numel())
+            if n_tok <= 0:
+                continue
+            # Skip if the entire page-aligned span is already warm in the prefix cache.
+            if cm is not None and hasattr(cm, "prefix_cache"):
+                pc = cm.prefix_cache
+                if hasattr(pc, "match_prefix"):
+                    try:
+                        matched = pc.match_prefix(ahead_ids)
+                        cached = int(getattr(matched, "cached_len", 0))
+                        if cached >= (n_tok // max(1, ps)) * max(1, ps):
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
+            uid = int(getattr(self, "_prefill_ahead_uid_seq", _PREFILL_AHEAD_UID_START))
+            self._prefill_ahead_uid_seq = uid - 1
+            self.prefill_manager.add_one_req(
+                UserMsg(
+                    uid=uid,
+                    input_ids=ahead_ids,
+                    sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+                )
+            )
+            return self.prefill_manager.schedule_next_batch(self.prefill_budget)
+        return None
+
     def _schedule_next_batch(self) -> ForwardInput | None:
         # Prefill keeps priority -- a request that never prefills never starts -- but a
         # long run of prefill chunks must not starve in-flight decodes. When the policy
@@ -1586,6 +1685,8 @@ class Scheduler(SchedulerIOMixin):
             if batch is not None and policy is not None:
                 policy.note_decode()
         if batch is None:
+            batch = self._pop_idle_prefill_ahead()
+        if batch is None:
             return None
         forward_input = self._prepare_batch(batch)
         self._report_prompt_admissions(batch)
@@ -1599,14 +1700,15 @@ class Scheduler(SchedulerIOMixin):
         """
         if not batch.is_prefill or not batch.prompt_admissions:
             return
-        self.send_result(
-            [
-                PromptAdmittedMsg(
-                    uid=uid, prompt_tokens=prompt_tokens, cached_tokens=cached_tokens
-                )
-                for uid, prompt_tokens, cached_tokens in batch.prompt_admissions
-            ]
-        )
+        admissions = [
+            PromptAdmittedMsg(
+                uid=uid, prompt_tokens=prompt_tokens, cached_tokens=cached_tokens
+            )
+            for uid, prompt_tokens, cached_tokens in batch.prompt_admissions
+            if not is_prefill_ahead_uid(uid)
+        ]
+        if admissions:
+            self.send_result(admissions)
 
     def _flush_abort_acks(self) -> None:
         pending = getattr(self, "_pending_abort_acks", None)

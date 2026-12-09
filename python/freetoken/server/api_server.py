@@ -11,7 +11,7 @@ import signal
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -224,6 +224,10 @@ class FrontendManager:
     _frontend_tokenizer_lock: Any = field(default_factory=threading.Lock)
     # One-shot guard for warm_frontend_tokenizer(); benign if two polls race it.
     _frontend_warm_started: bool = False
+    # Preemption signal for startup --warm-start-prefix prefill: set as soon as any interactive
+    # user request enters or shutdown starts (PolyStrata server.py:5236).
+    _warm_stop: Any = field(default_factory=threading.Event)
+    _warm_task: Any = None
 
     def __post_init__(self) -> None:
         if self.stats is None:
@@ -265,11 +269,13 @@ class FrontendManager:
             target=_warm, daemon=True, name="frontend-tokenizer-warm"
         ).start()
 
-    def new_user(self) -> int:
+    def new_user(self, *, _internal_warm: bool = False) -> int:
         if self.maintenance_state != "serving":
             raise AdmissionClosedError(
                 f"server unavailable: engine is {self.maintenance_state}"
             )
+        if not _internal_warm:
+            self._warm_stop.set()
         uid = self.uid_counter
         self.uid_counter += 1
         self.ack_map[uid] = []
@@ -522,15 +528,127 @@ class FrontendManager:
         _terminate_backend_workers(self.backend_processes)
 
 
+def load_warm_start_spec(path: str) -> dict[str, Any]:
+    """Load one ``--warm-start-prefix`` file (plain UTF-8 text or JSON with ``messages``/``tools``)."""
+    with open(path, encoding="utf-8") as fh:
+        raw = fh.read()
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError(f"warm-start prefix file is empty: {path}")
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            obj = None
+        if isinstance(obj, dict) and isinstance(obj.get("messages"), list):
+            return {
+                "text": obj["messages"],
+                "tools": obj.get("tools"),
+                "chat_template_kwargs": obj.get("chat_template_kwargs") or {},
+            }
+    return {"text": raw, "tools": None, "chat_template_kwargs": None}
+
+
+async def run_warm_start_prefixes(
+    state: FrontendManager, paths: Sequence[str] | None = None
+) -> int:
+    """Warm-prefill static system/tool prefix files into the tokenizer and KV/GDN prefix cache.
+
+    Yields immediately if an interactive request arrives (``state._warm_stop``) or shutdown starts.
+    Returns the number of prefix files successfully prefilled.
+    """
+    from freetoken.env import ENV
+
+    if paths is None:
+        cfg_paths = list(getattr(state.config, "warm_start_prefix", ()) or ())
+        env_raw = ENV.WARM_START_PREFIX.current()
+        env_paths = [p.strip() for p in env_raw.split(",") if p.strip()]
+        seen: set[str] = set()
+        resolved: list[str] = []
+        for p in [*cfg_paths, *env_paths]:
+            if p not in seen:
+                seen.add(p)
+                resolved.append(p)
+        paths = resolved
+    if not paths:
+        return 0
+    completed = 0
+    for path in paths:
+        if state._warm_stop.is_set() or _SHUTTING_DOWN.is_set():
+            logger.info("Warm-start prefix prefill preempted by traffic/shutdown")
+            break
+        try:
+            spec = load_warm_start_spec(path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Skipping warm-start prefix %s: %s", path, exc)
+            continue
+        uid = state.new_user(_internal_warm=True)
+        msg = TokenizeMsg(
+            uid=uid,
+            text=spec["text"],
+            sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+            tools=spec["tools"],
+            chat_template_kwargs=spec["chat_template_kwargs"],
+        )
+        try:
+            await state.send_one(msg)
+            async for ack in state.wait_for_ack(uid):
+                if state._warm_stop.is_set() or _SHUTTING_DOWN.is_set():
+                    await state.abort_user(uid)
+                    return completed
+                if ack.finished:
+                    break
+            completed += 1
+            logger.info("Warm-start prefix prefilled: %s", path)
+        except asyncio.CancelledError:
+            await state.abort_user(uid)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Warm-start prefix prefill failed for %s: %s", path, exc)
+            state.forget_unsent_user(uid)
+    return completed
+
+
+def _schedule_warm_start(state: FrontendManager) -> None:
+    from freetoken.env import ENV
+
+    has_paths = bool(
+        getattr(state.config, "warm_start_prefix", ())
+        or ENV.WARM_START_PREFIX.current().strip()
+    )
+    if not has_paths or state._warm_task is not None:
+        return
+    loop = state._loop
+    if loop is None:
+        return
+
+    def _spawn() -> None:
+        if state._warm_task is None and not state._warm_stop.is_set():
+            state._warm_task = asyncio.create_task(run_warm_start_prefixes(state))
+
+    try:
+        loop.call_soon_threadsafe(_spawn)
+    except RuntimeError:
+        pass
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    global _GLOBAL_STATE
+    if _GLOBAL_STATE is not None:
+        _GLOBAL_STATE._loop = asyncio.get_running_loop()
+        if _GLOBAL_STATE.maintenance_state == "serving":
+            _schedule_warm_start(_GLOBAL_STATE)
     yield
     # Orderly shutdown (uvicorn traps SIGINT/SIGTERM and runs this on the way out). Flag it
     # BEFORE tearing anything down so the backend supervisor treats the workers' ensuing
     # exit as expected rather than a crash — no spurious ERROR / "failed" latch during stop.
     _SHUTTING_DOWN.set()
-    global _GLOBAL_STATE
     if _GLOBAL_STATE is not None:
+        _GLOBAL_STATE._warm_stop.set()
+        if _GLOBAL_STATE._warm_task is not None and not _GLOBAL_STATE._warm_task.done():
+            _GLOBAL_STATE._warm_task.cancel()
+            await asyncio.gather(_GLOBAL_STATE._warm_task, return_exceptions=True)
         _GLOBAL_STATE.shutdown()
 
 
@@ -1425,6 +1543,7 @@ def run_api_server(
             _GLOBAL_STATE.maintenance_state = "serving"
             _GLOBAL_STATE.ready_at = time.monotonic()
             logger.info(f"API server is ready to serve on {host}:{port}")
+            _schedule_warm_start(_GLOBAL_STATE)
 
     def _on_failure(message: str) -> None:
         _GLOBAL_STATE.fatal_error = message

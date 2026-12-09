@@ -114,6 +114,10 @@ class EnvClassSingleton:
     GRAMMAR_FAST_FILTER = EnvBool(True)
     # window-only repetition penalty (0 = full prompt+output HF/vLLM semantics; >0 = last N tokens only, ik_llama #3001)
     REP_PENALTY_WINDOW = EnvInt(0)
+    # idle prefill_ahead of just-completed assistant turns into the KV/GDN prefix cache (tqllm 2847e23, opt-in)
+    PREFILL_AHEAD = EnvBool(False)
+    # comma-separated static prefix file path(s) to warm-prefill & pin at server boot (PolyStrata server.py:5236)
+    WARM_START_PREFIX = EnvStr("")
 
     def __new__(cls):
         # single instance
