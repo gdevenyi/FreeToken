@@ -118,6 +118,8 @@ def l2_group_size_m_for_bytes(l2_bytes: int, *, wave_tune: bool = True) -> int:
 
 @functools.lru_cache(maxsize=None)
 def _device_l2_bytes(device_index: int) -> int:
+    if not torch.cuda.is_available():
+        return 0
     return int(torch.cuda.get_device_properties(device_index).L2_cache_size)
 
 
