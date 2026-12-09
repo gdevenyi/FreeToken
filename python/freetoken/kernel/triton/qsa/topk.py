@@ -22,6 +22,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from freetoken.env import ENV
 from freetoken.kernel.triton.bf16_linear import pdl_enabled
 
 # Shared with kernel/triton/dsv41/topk.py.
@@ -97,6 +98,70 @@ def _resident_prefix(
 
 
 @triton.jit
+def _resident_prefix_hist12(key, k_eff):
+    """1-pass 12-bit top histogram (4096 bins, 16 KiB SMEM) + at most two 10-bit refinements.
+
+    Because QSA block scores are non-negative fp32 values, the top 12 bits of the monotone uint32
+    key cover sign + all 8 exponent bits + top 3 mantissa bits, pinning the threshold bin in one
+    pass and exiting early whenever the bin boundary is exact or all keys in the bin share one value.
+    Exact bit-for-bit tie-breaking (lowest block wins) matches ``_resident_prefix``.
+    """
+    u32_zero = tl.zeros((), tl.uint32)
+    u32_max = tl.full((), 0xFFFFFFFF, tl.uint32)
+    prefix = u32_zero
+    keep = u32_zero
+    k_rem = k_eff
+    ties = k_eff
+    done = False
+    if k_eff <= 0:
+        prefix = u32_max
+        ties = tl.zeros((), tl.int32)
+        done = True
+    if not done:
+        hist12 = tl.histogram(((key >> 20) & 0xFFF).to(tl.int32), 4096, mask=key != 0)
+        if tl.sum(hist12) <= k_eff:
+            done = True
+        else:
+            prefix, keep, k_rem, exact_bin = _narrow(
+                hist12, prefix, keep, k_rem, 20, 4096
+            )
+            if exact_bin:
+                done = True
+            else:
+                in_bin = (key != 0) & ((key & keep) == prefix)
+                bmin = tl.min(tl.where(in_bin, key, u32_max), axis=0)
+                bmax = tl.max(tl.where(in_bin, key, u32_zero), axis=0)
+                if bmin == bmax:
+                    prefix = bmin
+                    ties = k_rem
+                    done = True
+    if not done:
+        in_bin = (key != 0) & ((key & keep) == prefix)
+        hist10_hi = tl.histogram(((key >> 10) & 0x3FF).to(tl.int32), 1024, mask=in_bin)
+        prefix, keep, k_rem, exact_bin = _narrow(
+            hist10_hi, prefix, keep, k_rem, 10, 1024
+        )
+        if exact_bin:
+            done = True
+        else:
+            in_bin = (key != 0) & ((key & keep) == prefix)
+            bmin = tl.min(tl.where(in_bin, key, u32_max), axis=0)
+            bmax = tl.max(tl.where(in_bin, key, u32_zero), axis=0)
+            if bmin == bmax:
+                prefix = bmin
+                ties = k_rem
+                done = True
+    if not done:
+        in_bin = (key != 0) & ((key & keep) == prefix)
+        hist10_lo = tl.histogram((key & 0x3FF).to(tl.int32), 1024, mask=in_bin)
+        prefix, keep, k_rem, exact_bin = _narrow(
+            hist10_lo, prefix, keep, k_rem, 0, 1024
+        )
+        ties = tl.where(exact_bin, k_eff, k_rem)
+    return prefix, ties
+
+
+@triton.jit
 def _tile_ranks(key, prefix, ties, above_base, equal_base):
     """Rank every winner of one tile, and carry the running counts past it.
 
@@ -140,9 +205,13 @@ def select_tile(
     BINS: tl.constexpr,
     RADIX: tl.constexpr,
     PASSES: tl.constexpr,
+    USE_HIST12: tl.constexpr = False,
 ):
     """Top ``k_eff`` of one resident tile, expanded into ``out_row``; returns how many it wrote."""
-    prefix, ties = _resident_prefix(key, k_eff, BINS, RADIX, PASSES)
+    if USE_HIST12:
+        prefix, ties = _resident_prefix_hist12(key, k_eff)
+    else:
+        prefix, ties = _resident_prefix(key, k_eff, BINS, RADIX, PASSES)
     rank, take, above, equal = _tile_ranks(key, prefix, ties, 0, 0)
     emit_tokens(out_row, rank, take, block, seq_len, TOP_K, RATIO)
     return above + tl.minimum(equal, ties)
@@ -161,11 +230,22 @@ def select_logits(
     BINS: tl.constexpr,
     RADIX: tl.constexpr,
     PASSES: tl.constexpr,
+    USE_HIST12: tl.constexpr = False,
 ):
     blocks = tl.arange(0, TILE)
     key = _load_keys(logits_row, blocks, limit)
     return select_tile(
-        key, blocks, k_eff, out_row, seq_len, TOP_K, RATIO, BINS, RADIX, PASSES
+        key,
+        blocks,
+        k_eff,
+        out_row,
+        seq_len,
+        TOP_K,
+        RATIO,
+        BINS,
+        RADIX,
+        PASSES,
+        USE_HIST12,
     )
 
 
@@ -183,6 +263,7 @@ def select_candidates(
     BINS: tl.constexpr,
     RADIX: tl.constexpr,
     PASSES: tl.constexpr,
+    USE_HIST12: tl.constexpr = False,
 ):
     # NOTE: .cg, since other programs of the row wrote these and L1 may hold stale lines
     slots = tl.arange(0, TILE)
@@ -192,7 +273,17 @@ def select_candidates(
     )
     block = tl.load(block_row + slots, mask=live, other=-1, cache_modifier=".cg")
     return select_tile(
-        key, block, k_eff, out_row, seq_len, TOP_K, RATIO, BINS, RADIX, PASSES
+        key,
+        block,
+        k_eff,
+        out_row,
+        seq_len,
+        TOP_K,
+        RATIO,
+        BINS,
+        RADIX,
+        PASSES,
+        USE_HIST12,
     )
 
 
@@ -210,33 +301,111 @@ def select_candidates_streamed(
     BINS: tl.constexpr,
     RADIX: tl.constexpr,
     PASSES: tl.constexpr,
+    USE_HIST12: tl.constexpr = False,
 ):
     """``select_candidates`` for more candidates than one tile holds: every pass re-reads them."""
     slots = tl.arange(0, TILE)
     tiles = tl.cdiv(count, TILE)
-    prefix = tl.zeros((), tl.uint32)
-    keep = tl.zeros((), tl.uint32)
+    u32_zero = tl.zeros((), tl.uint32)
+    u32_max = tl.full((), 0xFFFFFFFF, tl.uint32)
+    prefix = u32_zero
+    keep = u32_zero
     k_rem = k_eff
-    settled = False
-    for step in tl.static_range(PASSES):
-        shift = RADIX * (PASSES - 1 - step)
-        if not settled:
-            hist = tl.zeros((BINS,), tl.int32)
+    if USE_HIST12:
+        ties = k_eff
+        done = False
+        if k_eff <= 0:
+            prefix = u32_max
+            ties = tl.zeros((), tl.int32)
+            done = True
+        if not done:
+            hist12 = tl.zeros((4096,), tl.int32)
             for tile in range(tiles):
                 index = tile * TILE + slots
                 key = tl.load(
                     key_row + index, mask=index < count, other=0, cache_modifier=".cg"
+                ).to(tl.uint32, bitcast=True)
+                hist12 += tl.histogram(
+                    ((key >> 20) & 0xFFF).to(tl.int32), 4096, mask=key != 0
                 )
-                key = key.to(tl.uint32, bitcast=True)
-                hist += tl.histogram(
-                    ((key >> shift) & (BINS - 1)).to(tl.int32),
-                    BINS,
-                    mask=(key != 0) & ((key & keep) == prefix),
+            if tl.sum(hist12) <= k_eff:
+                done = True
+            else:
+                prefix, keep, k_rem, exact_bin = _narrow(
+                    hist12, prefix, keep, k_rem, 20, 4096
                 )
-            prefix, keep, k_rem, settled = _narrow(
-                hist, prefix, keep, k_rem, shift, BINS
-            )
-    ties = tl.where(settled, k_eff, k_rem)
+                if exact_bin:
+                    done = True
+        if not done:
+            hist10_hi = tl.zeros((1024,), tl.int32)
+            bmin = u32_max
+            bmax = u32_zero
+            for tile in range(tiles):
+                index = tile * TILE + slots
+                key = tl.load(
+                    key_row + index, mask=index < count, other=0, cache_modifier=".cg"
+                ).to(tl.uint32, bitcast=True)
+                in_bin = (key != 0) & ((key & keep) == prefix)
+                bmin = tl.minimum(bmin, tl.min(tl.where(in_bin, key, u32_max), axis=0))
+                bmax = tl.maximum(bmax, tl.max(tl.where(in_bin, key, u32_zero), axis=0))
+                hist10_hi += tl.histogram(
+                    ((key >> 10) & 0x3FF).to(tl.int32), 1024, mask=in_bin
+                )
+            if bmin == bmax:
+                prefix = bmin
+                ties = k_rem
+                done = True
+            else:
+                prefix, keep, k_rem, exact_bin = _narrow(
+                    hist10_hi, prefix, keep, k_rem, 10, 1024
+                )
+                if exact_bin:
+                    done = True
+        if not done:
+            hist10_lo = tl.zeros((1024,), tl.int32)
+            bmin = u32_max
+            bmax = u32_zero
+            for tile in range(tiles):
+                index = tile * TILE + slots
+                key = tl.load(
+                    key_row + index, mask=index < count, other=0, cache_modifier=".cg"
+                ).to(tl.uint32, bitcast=True)
+                in_bin = (key != 0) & ((key & keep) == prefix)
+                bmin = tl.minimum(bmin, tl.min(tl.where(in_bin, key, u32_max), axis=0))
+                bmax = tl.maximum(bmax, tl.max(tl.where(in_bin, key, u32_zero), axis=0))
+                hist10_lo += tl.histogram((key & 0x3FF).to(tl.int32), 1024, mask=in_bin)
+            if bmin == bmax:
+                prefix = bmin
+                ties = k_rem
+            else:
+                prefix, keep, k_rem, exact_bin = _narrow(
+                    hist10_lo, prefix, keep, k_rem, 0, 1024
+                )
+                ties = tl.where(exact_bin, k_eff, k_rem)
+    else:
+        settled = False
+        for step in tl.static_range(PASSES):
+            shift = RADIX * (PASSES - 1 - step)
+            if not settled:
+                hist = tl.zeros((BINS,), tl.int32)
+                for tile in range(tiles):
+                    index = tile * TILE + slots
+                    key = tl.load(
+                        key_row + index,
+                        mask=index < count,
+                        other=0,
+                        cache_modifier=".cg",
+                    )
+                    key = key.to(tl.uint32, bitcast=True)
+                    hist += tl.histogram(
+                        ((key >> shift) & (BINS - 1)).to(tl.int32),
+                        BINS,
+                        mask=(key != 0) & ((key & keep) == prefix),
+                    )
+                prefix, keep, k_rem, settled = _narrow(
+                    hist, prefix, keep, k_rem, shift, BINS
+                )
+        ties = tl.where(settled, k_eff, k_rem)
     above = 0
     equal = 0
     for tile in range(tiles):
@@ -263,9 +432,13 @@ def write_candidates(
     BINS: tl.constexpr,
     RADIX: tl.constexpr,
     PASSES: tl.constexpr,
+    USE_HIST12: tl.constexpr = False,
 ):
     """A chunk's top-k as ranked ``(key, block)`` candidates; key 0 marks an empty slot."""
-    prefix, ties = _resident_prefix(key, k_eff, BINS, RADIX, PASSES)
+    if USE_HIST12:
+        prefix, ties = _resident_prefix_hist12(key, k_eff)
+    else:
+        prefix, ties = _resident_prefix(key, k_eff, BINS, RADIX, PASSES)
     rank, take, above, equal = _tile_ranks(key, prefix, ties, 0, 0)
     write = take & (rank < TOP_K)
     tl.store(key_out + rank, key.to(tl.int32, bitcast=True), mask=write)
@@ -341,6 +514,7 @@ def qsa_select_kernel(
     PASSES: tl.constexpr,
     USE_PDL: tl.constexpr,
     WRITE_COUNT: tl.constexpr = False,
+    USE_HIST12: tl.constexpr = False,
 ) -> None:
     tl.static_assert(
         CHUNK <= 0xFFFF and MERGE_RESIDENT <= 0xFFFF,
@@ -408,6 +582,7 @@ def qsa_select_kernel(
                     BINS,
                     RADIX,
                     PASSES,
+                    USE_HIST12,
                 )
             elif limit <= 4096:
                 emitted = select_logits(
@@ -422,6 +597,7 @@ def qsa_select_kernel(
                     BINS,
                     RADIX,
                     PASSES,
+                    USE_HIST12,
                 )
             else:
                 emitted = select_logits(
@@ -436,6 +612,7 @@ def qsa_select_kernel(
                     BINS,
                     RADIX,
                     PASSES,
+                    USE_HIST12,
                 )
         finish_row(
             out_row,
@@ -469,6 +646,7 @@ def qsa_select_kernel(
             BINS,
             RADIX,
             PASSES,
+            USE_HIST12,
         )
         tl.debug_barrier()
         if tl.atomic_add(counter, 1, sem="acq_rel", scope="gpu") == chunks - 1:
@@ -487,6 +665,7 @@ def qsa_select_kernel(
                     BINS,
                     RADIX,
                     PASSES,
+                    USE_HIST12,
                 )
             elif candidates <= 4096:
                 emitted = select_candidates(
@@ -502,6 +681,7 @@ def qsa_select_kernel(
                     BINS,
                     RADIX,
                     PASSES,
+                    USE_HIST12,
                 )
             elif candidates <= MERGE_RESIDENT:
                 emitted = select_candidates(
@@ -517,6 +697,7 @@ def qsa_select_kernel(
                     BINS,
                     RADIX,
                     PASSES,
+                    USE_HIST12,
                 )
             else:
                 emitted = select_candidates_streamed(
@@ -532,6 +713,7 @@ def qsa_select_kernel(
                     BINS,
                     RADIX,
                     PASSES,
+                    USE_HIST12,
                 )
             finish_row(
                 out_row,
@@ -573,6 +755,7 @@ def qsa_select(
     token_topk: int,
     out: torch.Tensor,
     scratch: torch.Tensor | None = None,
+    use_hist12: bool | None = None,
 ) -> torch.Tensor:
     """Each row's selected token indices: the top ``token_topk // compress_ratio`` complete visible blocks, expanded, then the open group's causal tail.
 
@@ -623,6 +806,7 @@ def qsa_select(
     else:
         candidates = out
     pdl = pdl_enabled()
+    hist12 = bool(ENV.QSA_HIST_TOPK.value) if use_hist12 is None else bool(use_hist12)
     qsa_select_kernel[(rows, splits)](
         logits,
         block_table,
@@ -653,6 +837,7 @@ def qsa_select(
         PASSES=SELECT_PASSES,
         USE_PDL=pdl,
         WRITE_COUNT=write_count,
+        USE_HIST12=hist12,
         num_warps=SELECT_WARPS,
         num_stages=1,
         **({"launch_pdl": True} if pdl else {}),
@@ -660,4 +845,75 @@ def qsa_select(
     return out
 
 
-__all__ = ["qsa_select", "qsa_select_scratch_width", "qsa_select_splits"]
+def hist12_select_prefix_cpu(values: torch.Tensor, k_eff: int) -> tuple[int, int, int]:
+    """Pure-Python/PyTorch CPU mirror of ``_resident_prefix_hist12`` for deterministic verification.
+
+    Returns ``(prefix_u32, ties, passes_used)`` where ``prefix_u32`` and ``ties`` feed the exact
+    same rank rule as ``_tile_ranks`` (higher score wins; ties go to lower block index).
+    """
+    if k_eff <= 0:
+        return 0xFFFFFFFF, 0, 0
+    vals = values.to(torch.float32)
+    bits = vals.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    valid = vals > -float("inf")
+    keys = torch.where(
+        valid,
+        torch.where((bits >> 31) == 0, bits | 0x80000000, (~bits) & 0xFFFFFFFF),
+        torch.zeros_like(bits),
+    )
+
+    def narrow(
+        hist: torch.Tensor, prefix: int, keep: int, k_rem: int, shift: int, nbins: int
+    ):
+        above = int(hist.sum().item()) - torch.cumsum(hist, dim=0)
+        inside = above < k_rem
+        bins = torch.arange(nbins, dtype=torch.int64)
+        bin_id = int(
+            torch.where(inside, bins, torch.full_like(bins, nbins - 1)).min().item()
+        )
+        prefix |= bin_id << shift
+        keep |= (nbins - 1) << shift
+        k_rem -= int(above[bin_id].item())
+        exact = k_rem == int(hist[bin_id].item())
+        return prefix, keep, k_rem, exact
+
+    nz = keys != 0
+    if int(nz.sum().item()) <= k_eff:
+        return 0, k_eff, 1
+
+    # Pass 1: 12-bit top histogram (4096 bins)
+    hist12 = torch.bincount(((keys[nz] >> 20) & 0xFFF).to(torch.int64), minlength=4096)
+    prefix, keep, k_rem, exact = narrow(hist12, 0, 0, k_eff, 20, 4096)
+    if exact:
+        return prefix, k_eff, 1
+    in_bin = nz & ((keys & keep) == prefix)
+    bmin = int(keys[in_bin].min().item())
+    bmax = int(keys[in_bin].max().item())
+    if bmin == bmax:
+        return bmin, k_rem, 1
+
+    # Pass 2: 10-bit mid histogram (1024 bins)
+    hist10_hi = torch.bincount(
+        ((keys[in_bin] >> 10) & 0x3FF).to(torch.int64), minlength=1024
+    )
+    prefix, keep, k_rem, exact = narrow(hist10_hi, prefix, keep, k_rem, 10, 1024)
+    if exact:
+        return prefix, k_eff, 2
+    in_bin = nz & ((keys & keep) == prefix)
+    bmin = int(keys[in_bin].min().item())
+    bmax = int(keys[in_bin].max().item())
+    if bmin == bmax:
+        return bmin, k_rem, 2
+
+    # Pass 3: 10-bit low histogram (1024 bins)
+    hist10_lo = torch.bincount((keys[in_bin] & 0x3FF).to(torch.int64), minlength=1024)
+    prefix, keep, k_rem, exact = narrow(hist10_lo, prefix, keep, k_rem, 0, 1024)
+    return prefix, (k_eff if exact else k_rem), 3
+
+
+__all__ = [
+    "hist12_select_prefix_cpu",
+    "qsa_select",
+    "qsa_select_scratch_width",
+    "qsa_select_splits",
+]
