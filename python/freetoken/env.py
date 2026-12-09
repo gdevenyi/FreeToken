@@ -173,6 +173,10 @@ class EnvClassSingleton:
     # DFlash2 ring-attention query sub-group split for sm_89 register-spill avoidance (4 = TensorFold G_SUB=4; 0 = off)
     DFLASH_GSUB = EnvInt(4)
 
+    # MoE / FP8 / sm_89 optimizations (opt/moe-fp8-sm89)
+    # W8A16 Marlin MoE for 128x128 block-FP8 and per-channel FP8 experts on sm_80..sm_99 (0 = Triton fallback)
+    FP8_MOE_MARLIN = EnvBool(True)
+
     def __new__(cls):
         # single instance
         if cls._instance is None:
@@ -186,6 +190,14 @@ class EnvClassSingleton:
             attr_value = getattr(self, attr_name)
             assert isinstance(attr_value, BaseEnv)
             attr_value._init(f"{ENV_PREFIX}{attr_name}")
+
+
+def env_bool(name: str, default: bool) -> bool:
+    """Read a boolean ``FREETOKEN_*`` environment toggle dynamically (honors runtime monkeypatching)."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return _TO_BOOL(raw)
 
 
 ENV = EnvClassSingleton()
