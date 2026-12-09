@@ -166,6 +166,12 @@ class EnvClassSingleton:
     SUFFIX_BYPASS_MIN = EnvInt(6)
     # Enable lazy JSON-escaped / unified-diff ShadowSam when FREETOKEN_SUFFIX_DRAFT=1
     SUFFIX_SHADOW = EnvBool(True)
+    # Fuse DFlash2 grouped_conv.finish + residual add + RMSNorm into 1 launch (-2*num_layers launches/draft)
+    DFLASH_FUSED_CONV_NORM = EnvBool(True)
+    # 1-launch Triton DFlash committed block & accept-pack kernel (replaces multi-op eq/cumprod/sum/cat)
+    DFLASH_FUSED_COMMIT = EnvBool(True)
+    # DFlash2 ring-attention query sub-group split for sm_89 register-spill avoidance (4 = TensorFold G_SUB=4; 0 = off)
+    DFLASH_GSUB = EnvInt(4)
 
     def __new__(cls):
         # single instance

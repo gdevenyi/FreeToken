@@ -1,10 +1,50 @@
-"""Triton kernels of the DFlash 2 draft block: attention over the per-request KV ring, and the grouped 2-tap convolution."""
+"""Triton kernels of the DFlash 2 draft block: attention over the per-request KV ring, grouped 2-tap convolution, fused conv+residual+norm, max-len guarded RoPE/KV store, and 1-launch committed block packing."""
 
 from __future__ import annotations
+
+import os
 
 import torch
 import triton
 import triton.language as tl
+from freetoken.env import ENV
+
+
+def dflash_fused_conv_norm_enabled() -> bool:
+    """Whether ``FREETOKEN_DFLASH_FUSED_CONV_NORM`` is active (default True)."""
+    raw = os.getenv("FREETOKEN_DFLASH_FUSED_CONV_NORM")
+    if raw is not None and raw.strip():
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return bool(ENV.DFLASH_FUSED_CONV_NORM.value)
+
+
+def dflash_fused_commit_enabled() -> bool:
+    """Whether ``FREETOKEN_DFLASH_FUSED_COMMIT`` is active (default True)."""
+    raw = os.getenv("FREETOKEN_DFLASH_FUSED_COMMIT")
+    if raw is not None and raw.strip():
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return bool(ENV.DFLASH_FUSED_COMMIT.value)
+
+
+def dflash_gsub() -> int:
+    """Resolve ``FREETOKEN_DFLASH_GSUB`` (default 4 for sm_89 zero-spill G_SUB=4; 0 disables split)."""
+    raw = os.getenv("FREETOKEN_DFLASH_GSUB")
+    if raw is not None and raw.strip():
+        return max(0, int(raw.strip()))
+    return max(0, int(ENV.DFLASH_GSUB.value))
+
+
+def ring_attn_subgroups(group: int) -> tuple[int, int]:
+    """Return ``(g_sub, g_splits)`` splitting ``group`` query heads per KV head for sm_89 register safety.
+
+    With ``G_SUB = 4`` (TensorFold ``653fb3065``), Qwen3.8/Qwen4 ``GROUP = 8`` splits into
+    ``2`` sub-groups of ``4`` heads, cutting ``BLOCK_M`` in half (``64 -> 32`` at ``block=8``)
+    so the accumulator tile stays in registers with zero spills while doubling CTA occupancy.
+    """
+    gsub = dflash_gsub()
+    if gsub > 0 and group > gsub and group % gsub == 0:
+        return gsub, group // gsub
+    return group, 1
 
 
 @triton.jit
@@ -21,9 +61,12 @@ def _ring_attn_split_kernel(
     num_rows,
     ring_len,
     window,
+    max_pos,
     scale,
     NUM_KV_HEADS: tl.constexpr,
     GROUP: tl.constexpr,
+    G_SUB: tl.constexpr,
+    G_SPLITS: tl.constexpr,
     BLOCK: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -34,17 +77,20 @@ def _ring_attn_split_kernel(
     pid = tl.program_id(0)
     split = tl.program_id(1)
     num_splits = tl.num_programs(1)
-    b = pid // NUM_KV_HEADS
-    kvh = pid % NUM_KV_HEADS
+    kv_pid = pid // G_SPLITS
+    g_split = pid % G_SPLITS
+    g0 = g_split * G_SUB
+    b = kv_pid // NUM_KV_HEADS
+    kvh = kv_pid % NUM_KV_HEADS
     row = tl.load(rows_ptr + b)
     start = tl.load(starts_ptr + b)
 
     m_idx = tl.arange(0, BLOCK_M)
     g = m_idx // BLOCK
     j = m_idx % BLOCK
-    m_ok = m_idx < GROUP * BLOCK
+    m_ok = m_idx < G_SUB * BLOCK
     d = tl.arange(0, HEAD_DIM)
-    q_off = ((b * BLOCK + j) * (NUM_KV_HEADS * GROUP) + kvh * GROUP + g) * HEAD_DIM
+    q_off = ((b * BLOCK + j) * (NUM_KV_HEADS * GROUP) + kvh * GROUP + g0 + g) * HEAD_DIM
     q = tl.load(q_ptr + q_off[:, None] + d[None, :], mask=m_ok[:, None], other=0.0)
 
     top = start + BLOCK - 1
@@ -62,7 +108,7 @@ def _ring_attn_split_kernel(
         kv_off = ((base + slot) * NUM_KV_HEADS + kvh) * HEAD_DIM
         k = tl.load(k_ptr + kv_off[:, None] + d[None, :], mask=s_ok[:, None], other=0.0)
         qk = tl.dot(q, tl.trans(k)) * scale
-        keep = s_ok[None, :] & (pos[None, :] >= lo[:, None])
+        keep = s_ok[None, :] & (pos[None, :] >= lo[:, None]) & (pos[None, :] < max_pos)
         if CAUSAL:
             keep &= pos[None, :] <= (start + j)[:, None]
         qk = tl.where(keep, qk, float("-inf"))
@@ -88,6 +134,8 @@ def _ring_attn_merge_kernel(
     num_splits,
     NUM_KV_HEADS: tl.constexpr,
     GROUP: tl.constexpr,
+    G_SUB: tl.constexpr,
+    G_SPLITS: tl.constexpr,
     BLOCK: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -95,8 +143,11 @@ def _ring_attn_merge_kernel(
 ):
     pid = tl.program_id(0)
     m = tl.program_id(1)
-    b = pid // NUM_KV_HEADS
-    kvh = pid % NUM_KV_HEADS
+    kv_pid = pid // G_SPLITS
+    g_split = pid % G_SPLITS
+    g0 = g_split * G_SUB
+    b = kv_pid // NUM_KV_HEADS
+    kvh = kv_pid % NUM_KV_HEADS
     sp = tl.arange(0, MAX_SPLITS)
     sp_ok = sp < num_splits
     d = tl.arange(0, HEAD_DIM)
@@ -110,7 +161,9 @@ def _ring_attn_merge_kernel(
     acc = tl.sum(o * w[:, None], axis=0) / tl.sum(w * ls, axis=0)
     g = m // BLOCK
     j = m % BLOCK
-    out_off = ((b * BLOCK + j) * (NUM_KV_HEADS * GROUP) + kvh * GROUP + g) * HEAD_DIM
+    out_off = (
+        (b * BLOCK + j) * (NUM_KV_HEADS * GROUP) + kvh * GROUP + g0 + g
+    ) * HEAD_DIM
     tl.store(out_ptr + out_off + d, acc.to(out_ptr.dtype.element_ty))
 
 
@@ -132,11 +185,14 @@ def ring_attention_workspace(
     device,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The fp32 split partials (out, max, sum) ``ring_attention`` needs for up to ``max_bs`` requests; on the meta device they only size the budget."""
+    group = num_heads // num_kv_heads
+    g_sub, g_splits = ring_attn_subgroups(group)
     parts = (
         max_bs
         * num_kv_heads
+        * g_splits
         * triton.cdiv(ring_len, _KEYS_PER_SPLIT)
-        * _block_m(num_heads // num_kv_heads, block)
+        * _block_m(g_sub, block)
     )
     f32 = dict(dtype=torch.float32, device=device)
     return (
@@ -157,6 +213,8 @@ def ring_attention(
     scale: float,
     workspace,
     causal: bool = False,
+    *,
+    max_pos: int = 0x7FFFFFFF,
 ) -> torch.Tensor:
     """Block attention of ``[bs*block, heads*head_dim]`` queries over a ``[layers, rows, ring_len, kv_heads, head_dim]`` KV ring.
 
@@ -165,10 +223,12 @@ def ring_attention(
     ring_len, num_kv_heads, head_dim = ring_k.shape[2:]
     bs = starts.shape[0]
     block, group = q.shape[0] // bs, q.shape[1] // (num_kv_heads * head_dim)
-    block_m, num_splits = _block_m(group, block), triton.cdiv(ring_len, _KEYS_PER_SPLIT)
+    g_sub, g_splits = ring_attn_subgroups(group)
+    block_m, num_splits = _block_m(g_sub, block), triton.cdiv(ring_len, _KEYS_PER_SPLIT)
+    split_warps = 8 if block_m >= 64 else 4
     part_o, part_m, part_l = workspace
     out = torch.empty_like(q)
-    _ring_attn_split_kernel[(bs * num_kv_heads, num_splits)](
+    _ring_attn_split_kernel[(bs * num_kv_heads * g_splits, num_splits)](
         q,
         ring_k,
         ring_v,
@@ -181,18 +241,21 @@ def ring_attention(
         ring_k.shape[1],
         ring_len,
         window,
+        max_pos,
         scale,
         NUM_KV_HEADS=num_kv_heads,
         GROUP=group,
+        G_SUB=g_sub,
+        G_SPLITS=g_splits,
         BLOCK=block,
         HEAD_DIM=head_dim,
         BLOCK_M=block_m,
         BLOCK_N=_BLOCK_N,
         KEYS_PER_SPLIT=_KEYS_PER_SPLIT,
         CAUSAL=causal,
-        num_warps=4,
+        num_warps=split_warps,
     )
-    _ring_attn_merge_kernel[(bs * num_kv_heads, group * block)](
+    _ring_attn_merge_kernel[(bs * num_kv_heads * g_splits, g_sub * block)](
         part_o,
         part_m,
         part_l,
@@ -200,6 +263,8 @@ def ring_attention(
         num_splits,
         NUM_KV_HEADS=num_kv_heads,
         GROUP=group,
+        G_SUB=g_sub,
+        G_SPLITS=g_splits,
         BLOCK=block,
         HEAD_DIM=head_dim,
         BLOCK_M=block_m,
@@ -254,6 +319,18 @@ def grouped_conv(
         and x.is_contiguous()
         and base.is_contiguous()
     )
+    if not x.is_cuda:
+        out = torch.zeros_like(x, dtype=torch.float32)
+        xf = x.float()
+        bf = base.float()
+        cf = coef.float().repeat_interleave(group_size, dim=-1)  # [N, taps, H]
+        row_in_block = torch.arange(n, device=x.device) % block
+        for t in range(taps):
+            live = (row_in_block >= t).unsqueeze(1)
+            src_idx = (torch.arange(n, device=x.device) - t).clamp(min=0)
+            w = bf[t].unsqueeze(0) + cf[:, t]
+            out = out + torch.where(live, w * xf[src_idx], torch.zeros_like(out))
+        return out.to(x.dtype)
     out = torch.empty_like(x)
     block_h = 512
     _grouped_conv_kernel[(n, triton.cdiv(hidden, block_h))](
@@ -271,6 +348,116 @@ def grouped_conv(
         num_warps=4,
     )
     return out
+
+
+@triton.jit
+def _grouped_conv_residual_norm_kernel(
+    x_ptr,
+    coef_ptr,
+    base_ptr,
+    res_ptr,
+    norm_w_ptr,
+    out_ptr,
+    hidden,
+    coef_row_stride,
+    block,
+    eps,
+    TAPS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    WRITE_RES: tl.constexpr,
+):
+    """Fused DFlash2 grouped causal conv.finish + residual add + RMSNorm (magnitude c5e4bed5f).
+
+    Covers the entire row ``[H]`` in one CTA (single pass, zero HBM round-trip for conv output).
+    """
+    n = tl.program_id(0)
+    h = tl.arange(0, BLOCK_H)
+    h_ok = h < hidden
+    grp = h // GROUP_SIZE
+    first = n % block
+    acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+    for t in tl.static_range(TAPS):
+        coef = tl.load(base_ptr + t * hidden + h, mask=h_ok, other=0.0).to(tl.float32)
+        coef += tl.load(
+            coef_ptr + n * coef_row_stride + t * NUM_GROUPS + grp, mask=h_ok, other=0.0
+        ).to(tl.float32)
+        live = first >= t
+        xv = tl.load(x_ptr + (n - t) * hidden + h, mask=h_ok & live, other=0.0).to(
+            tl.float32
+        )
+        acc += coef * xv
+    # Match unfused grouped_conv dtype rounding before residual add.
+    conv_val = acc.to(x_ptr.dtype.element_ty).to(tl.float32)
+    res_old = tl.load(res_ptr + n * hidden + h, mask=h_ok, other=0.0).to(tl.float32)
+    res_new = (res_old + conv_val).to(res_ptr.dtype.element_ty)
+    if WRITE_RES:
+        tl.store(res_ptr + n * hidden + h, res_new, mask=h_ok)
+    res_f32 = res_new.to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(res_f32 * res_f32, axis=0) / hidden + eps)
+    nw = tl.load(norm_w_ptr + h, mask=h_ok, other=0.0).to(tl.float32)
+    normed = (res_f32 * rstd * nw).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + n * hidden + h, normed, mask=h_ok)
+
+
+def grouped_conv_residual_norm(
+    x: torch.Tensor,
+    coef: torch.Tensor,
+    base: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    block: int,
+    group_size: int,
+    *,
+    write_residual: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``res = residual + grouped_conv(x, coef, base); out = rmsnorm(res, norm_weight, eps)``.
+
+    Updates ``residual`` in-place when ``write_residual=True`` (matching ``RMSNormFused.forward``).
+    """
+    n, hidden = x.shape
+    taps, groups = coef.shape[1], coef.shape[2]
+    assert (
+        coef.stride(2) == 1
+        and coef.stride(1) == groups
+        and x.is_contiguous()
+        and base.is_contiguous()
+        and residual.is_contiguous()
+    )
+    if not x.is_cuda or hidden > 8192:
+        conv_out = grouped_conv(x, coef, base, block, group_size)
+        res_new = (residual.float() + conv_out.float()).to(residual.dtype)
+        if write_residual:
+            residual.copy_(res_new)
+        rf = res_new.float()
+        rstd = torch.rsqrt(rf.pow(2).mean(dim=-1, keepdim=True) + eps)
+        out = (rf * rstd * norm_weight.float()).to(x.dtype)
+        return out, residual if write_residual else res_new
+
+    out = torch.empty_like(x)
+    block_h = triton.next_power_of_2(hidden)
+    warps = 8 if block_h >= 2048 else 4
+    _grouped_conv_residual_norm_kernel[(n,)](
+        x,
+        coef,
+        base,
+        residual,
+        norm_weight,
+        out,
+        hidden,
+        coef.stride(0),
+        block,
+        eps,
+        TAPS=taps,
+        GROUP_SIZE=group_size,
+        NUM_GROUPS=groups,
+        BLOCK_H=block_h,
+        WRITE_RES=write_residual,
+        num_warps=warps,
+    )
+    return out, residual
 
 
 @triton.jit
@@ -313,6 +500,7 @@ def _norm_rope_store_kernel(
     layer0,
     num_rows,
     ring_len,
+    max_pos,
     eps,
     NUM_Q_HEADS: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
@@ -329,41 +517,49 @@ def _norm_rope_store_kernel(
     x1 = tl.load(base + d).to(tl.float32)
     x2 = tl.load(base + half + d).to(tl.float32)
     pos = tl.load(pos_ptr + n)
-    slot = pos.to(tl.int64) % ring_len
+    # vllm 9141342719 guard: never index cos_sin OOB and never write a KV slot for pos >= max_pos
+    # (or pos < 0), whose wrapped `pos % ring_len` would overwrite an earlier valid context position.
+    pos_ok = (pos >= 0) & (pos < max_pos)
+    safe_pos = tl.where(pos_ok, pos, 0)
+    slot = safe_pos.to(tl.int64) % ring_len
     row = tl.load(rows_ptr + n)
-    cos = tl.load(cos_sin_ptr + pos * HEAD_DIM + d)
-    sin = tl.load(cos_sin_ptr + pos * HEAD_DIM + half + d)
+    cos = tl.load(cos_sin_ptr + safe_pos * HEAD_DIM + d)
+    sin = tl.load(cos_sin_ptr + safe_pos * HEAD_DIM + half + d)
     if h >= NUM_Q_HEADS + NUM_KV_HEADS:
-        dst = (
-            ring_v_ptr
-            + (
-                ((layer * num_rows + row) * ring_len + slot) * NUM_KV_HEADS
-                + h
-                - NUM_Q_HEADS
-                - NUM_KV_HEADS
+        if pos_ok:
+            dst = (
+                ring_v_ptr
+                + (
+                    ((layer * num_rows + row) * ring_len + slot) * NUM_KV_HEADS
+                    + h
+                    - NUM_Q_HEADS
+                    - NUM_KV_HEADS
+                )
+                * HEAD_DIM
             )
-            * HEAD_DIM
-        )
-        tl.store(dst + d, x1.to(ring_v_ptr.dtype.element_ty))
-        tl.store(dst + half + d, x2.to(ring_v_ptr.dtype.element_ty))
+            tl.store(dst + d, x1.to(ring_v_ptr.dtype.element_ty))
+            tl.store(dst + half + d, x2.to(ring_v_ptr.dtype.element_ty))
     elif h < NUM_Q_HEADS:
         o1, o2 = _norm_rope(x1, x2, q_norm_ptr, cos, sin, eps, half)
         dst = q_out_ptr + (n * NUM_Q_HEADS + h) * HEAD_DIM
         tl.store(dst + d, o1.to(q_out_ptr.dtype.element_ty))
         tl.store(dst + half + d, o2.to(q_out_ptr.dtype.element_ty))
     else:
-        o1, o2 = _norm_rope(x1, x2, k_norm_ptr + layer * HEAD_DIM, cos, sin, eps, half)
-        dst = (
-            ring_k_ptr
-            + (
-                ((layer * num_rows + row) * ring_len + slot) * NUM_KV_HEADS
-                + h
-                - NUM_Q_HEADS
+        if pos_ok:
+            o1, o2 = _norm_rope(
+                x1, x2, k_norm_ptr + layer * HEAD_DIM, cos, sin, eps, half
             )
-            * HEAD_DIM
-        )
-        tl.store(dst + d, o1.to(ring_k_ptr.dtype.element_ty))
-        tl.store(dst + half + d, o2.to(ring_k_ptr.dtype.element_ty))
+            dst = (
+                ring_k_ptr
+                + (
+                    ((layer * num_rows + row) * ring_len + slot) * NUM_KV_HEADS
+                    + h
+                    - NUM_Q_HEADS
+                )
+                * HEAD_DIM
+            )
+            tl.store(dst + d, o1.to(ring_k_ptr.dtype.element_ty))
+            tl.store(dst + half + d, o2.to(ring_k_ptr.dtype.element_ty))
 
 
 def norm_rope_store(
@@ -381,18 +577,58 @@ def norm_rope_store(
     ring_v: torch.Tensor,
     layer0: int,
     eps: float,
+    max_pos: int | None = None,
 ) -> None:
     """Per-head RMSNorm + NeoX RoPE of ``[n, num_layers*(q|k|v heads)*head_dim]`` rows: q into ``q_out``, k and v into the ring at ``positions % ring_len``.
 
-    ``k_norms`` is ``[layers, head_dim]`` indexed by ``layer0 + layer``; ``cos_sin`` is ``[max_pos, head_dim]`` (cos half, sin half).
+    Guards KV ring writes against ``pos < 0`` or ``pos >= max_pos`` (``cos_sin.shape[0]`` by default)
+    so out-of-context draft/verify positions never clobber earlier ring slots (vllm ``9141342719``).
     """
     n = src.shape[0]
     num_kv_heads, head_dim = ring_k.shape[3], ring_k.shape[4]
+    eff_max_pos = int(
+        cos_sin.shape[0] if max_pos is None else min(max_pos, cos_sin.shape[0])
+    )
     assert (
         src.stride(1) == 1
         and cos_sin.dtype == torch.float32
         and cos_sin.shape[1] == head_dim
     )
+    if not src.is_cuda:
+        # Exact CPU reference path (enables CPU unit testing of max-len KV write guard).
+        half = head_dim // 2
+        per_layer = num_q_heads + 2 * num_kv_heads
+        view = src.view(n, num_layers, per_layer, head_dim).float()
+        pos_l = positions.long()
+        pos_ok = (pos_l >= 0) & (pos_l < eff_max_pos)
+        safe_pos = pos_l.clamp(0, max(0, eff_max_pos - 1))
+        cos = cos_sin[safe_pos, :half].unsqueeze(1)  # [n, 1, half]
+        sin = cos_sin[safe_pos, half:].unsqueeze(1)
+        slots = safe_pos % ring_k.shape[2]
+        rows_l = rows.long()
+        for l_loc in range(num_layers):
+            layer = layer0 + l_loc
+            if num_q_heads > 0 and q_out is not None and q_norm is not None:
+                q_in = view[:, l_loc, :num_q_heads, :]
+                rstd = torch.rsqrt(q_in.pow(2).mean(dim=-1, keepdim=True) + eps)
+                qn = q_in * rstd * q_norm.float()
+                q1, q2 = qn[..., :half], qn[..., half:]
+                q_rot = torch.cat([q1 * cos - q2 * sin, q2 * cos + q1 * sin], dim=-1)
+                q_out.view(n, num_q_heads, head_dim).copy_(q_rot.to(q_out.dtype))
+            valid_idx = pos_ok.nonzero(as_tuple=True)[0]
+            if valid_idx.numel() == 0:
+                continue
+            k_in = view[valid_idx, l_loc, num_q_heads : num_q_heads + num_kv_heads, :]
+            v_in = view[valid_idx, l_loc, num_q_heads + num_kv_heads :, :]
+            rstd_k = torch.rsqrt(k_in.pow(2).mean(dim=-1, keepdim=True) + eps)
+            kn = k_in * rstd_k * k_norms[layer].float()
+            k1, k2 = kn[..., :half], kn[..., half:]
+            c_v, s_v = cos[valid_idx], sin[valid_idx]
+            k_rot = torch.cat([k1 * c_v - k2 * s_v, k2 * c_v + k1 * s_v], dim=-1)
+            ring_k[layer, rows_l[valid_idx], slots[valid_idx]] = k_rot.to(ring_k.dtype)
+            ring_v[layer, rows_l[valid_idx], slots[valid_idx]] = v_in.to(ring_v.dtype)
+        return
+
     _norm_rope_store_kernel[(n, num_layers * (num_q_heads + 2 * num_kv_heads))](
         src,
         src.stride(0),
@@ -407,11 +643,67 @@ def norm_rope_store(
         layer0,
         ring_k.shape[1],
         ring_k.shape[2],
+        eff_max_pos,
         eps,
         NUM_Q_HEADS=num_q_heads,
         NUM_KV_HEADS=num_kv_heads,
         HEAD_DIM=head_dim,
         num_warps=1,
+    )
+
+
+@triton.jit
+def _window_write_guarded_kernel(
+    dst_ptr,  # [slots, R, H]
+    rows_ptr,  # [N, H]
+    pos_ptr,  # [N] int32/int64
+    slots_ptr,  # [N] int64
+    R,
+    H,
+    max_pos,
+    BLOCK_H: tl.constexpr,
+):
+    n = tl.program_id(0).to(tl.int64)
+    pos = tl.load(pos_ptr + n).to(tl.int64)
+    if pos < 0 or pos >= max_pos:
+        return
+    slot = tl.load(slots_ptr + n).to(tl.int64)
+    r_idx = pos % R
+    h = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    ok = h < H
+    val = tl.load(rows_ptr + n * H + h, mask=ok, other=0)
+    tl.store(dst_ptr + (slot * R + r_idx) * H + h, val, mask=ok)
+
+
+def window_write_guarded(
+    window_tensor: torch.Tensor,
+    rows: torch.Tensor,
+    positions: torch.Tensor,
+    slots: torch.Tensor,
+    max_pos: int,
+) -> None:
+    """CUDA-graph-safe guarded write into ``DFlashWindow`` skipping positions ``< 0`` or ``>= max_pos``."""
+    n, H = rows.shape
+    R = window_tensor.shape[1]
+    if n == 0:
+        return
+    if not rows.is_cuda:
+        pos_l = positions.long()
+        ok = (pos_l >= 0) & (pos_l < max_pos)
+        if ok.any():
+            window_tensor[slots[ok], pos_l[ok] % R] = rows[ok]
+        return
+    block_h = 512
+    _window_write_guarded_kernel[(n, triton.cdiv(H, block_h))](
+        window_tensor,
+        rows.contiguous(),
+        positions,
+        slots,
+        R,
+        H,
+        max_pos,
+        BLOCK_H=block_h,
+        num_warps=4,
     )
 
 
@@ -491,3 +783,159 @@ def selector_walk(ids, unary, state, anchor, pre, suc, temperature, greedy, unif
         num_warps=4,
     )
     return tokens, q
+
+
+# ---------------------------------------------------------------------- 1-launch committed block kernels (sglang 1b38828fea)
+
+
+@triton.jit
+def _dflash_accept_and_pack_kernel(
+    target_ptr,  # [bs, width] int64
+    drafts_ptr,  # [bs, k] int64
+    packed_ptr,  # [bs, width + 1] int64
+    target_row_stride,
+    drafts_row_stride,
+    packed_row_stride,
+    k,
+    width,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    in_w = cols < width
+    t_val = tl.load(target_ptr + row * target_row_stride + cols, mask=in_w, other=0).to(
+        tl.int64
+    )
+    tl.store(packed_ptr + row * packed_row_stride + cols, t_val, mask=in_w)
+    in_k = cols < k
+    d_val = tl.load(drafts_ptr + row * drafts_row_stride + cols, mask=in_k, other=0).to(
+        tl.int64
+    )
+    # First mismatch column in [0, k); if all match, min returns k.
+    mismatch = tl.where(in_k & (d_val != t_val), cols, k)
+    emitted = tl.min(mismatch, axis=0).to(tl.int64)
+    tl.store(packed_ptr + row * packed_row_stride + width, emitted)
+
+
+@triton.jit
+def _dflash_commit_block_kernel(
+    drafts_ptr,  # [bs, k] int64
+    emitted_ptr,  # [bs] int64
+    bonus_ptr,  # [bs] int64
+    packed_ptr,  # [bs, width + 1] int64
+    drafts_row_stride,
+    packed_row_stride,
+    k,
+    width,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    emitted = tl.load(emitted_ptr + row).to(tl.int64)
+    bonus = tl.load(bonus_ptr + row).to(tl.int64)
+    d_val = tl.load(
+        drafts_ptr + row * drafts_row_stride + cols, mask=cols < k, other=0
+    ).to(tl.int64)
+    out_val = tl.where(cols == emitted, bonus, d_val)
+    tl.store(packed_ptr + row * packed_row_stride + cols, out_val, mask=cols < width)
+    tl.store(packed_ptr + row * packed_row_stride + width, emitted)
+
+
+@triton.jit
+def _dflash_chain_accept_indices_kernel(
+    emitted_ptr,  # [bs] int64 (0..k accepted drafts; commits emitted + 1 tokens)
+    out_ptr,  # [bs, block_size] int64
+    block_size,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    commit_len = tl.load(emitted_ptr + row).to(tl.int64) + 1
+    flat = row * block_size + cols.to(tl.int64)
+    val = tl.where(cols < commit_len, flat, -1)
+    tl.store(out_ptr + row * block_size + cols, val, mask=cols < block_size)
+
+
+def dflash_accept_and_pack(
+    target: torch.Tensor, drafts: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute ``(out [bs, width], emitted [bs], packed [bs, width + 1])`` in 1 kernel launch."""
+    bs, k = drafts.shape
+    width = k + 1
+    target_2d = target.view(bs, width).to(torch.int64).contiguous()
+    if not target_2d.is_cuda or bs == 0:
+        emitted = (drafts == target_2d[:, :k]).to(torch.int64).cumprod(dim=1).sum(dim=1)
+        packed = torch.cat([target_2d, emitted.unsqueeze(1)], dim=1)
+        return packed[:, :width], packed[:, width], packed
+    drafts_2d = drafts.to(torch.int64).contiguous()
+    packed = torch.empty((bs, width + 1), dtype=torch.int64, device=target_2d.device)
+    _dflash_accept_and_pack_kernel[(bs,)](
+        target_2d,
+        drafts_2d,
+        packed,
+        target_2d.stride(0),
+        drafts_2d.stride(0),
+        packed.stride(0),
+        k,
+        width,
+        BLOCK=max(16, triton.next_power_of_2(width)),
+        num_warps=1,
+    )
+    return packed[:, :width], packed[:, width], packed
+
+
+def dflash_commit_block(
+    drafts: torch.Tensor,
+    emitted: torch.Tensor,
+    bonus_tokens: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build committed block ``(out [bs, width], packed [bs, width + 1])`` in 1 kernel launch (sglang ``1b38828fea``)."""
+    bs, k = drafts.shape
+    width = k + 1
+    em_i64 = emitted.to(torch.int64).contiguous()
+    bonus_i64 = bonus_tokens.to(torch.int64).contiguous()
+    if not drafts.is_cuda or bs == 0:
+        out = torch.empty((bs, width), dtype=torch.int64, device=drafts.device)
+        if k > 0:
+            out[:, :k] = drafts.to(torch.int64)
+            out[:, k] = 0
+        else:
+            out.zero_()
+        out.scatter_(1, em_i64.view(-1, 1), bonus_i64.view(-1, 1))
+        packed = torch.cat([out, em_i64.unsqueeze(1)], dim=1)
+        return packed[:, :width], packed
+    drafts_i64 = drafts.to(torch.int64).contiguous()
+    packed = torch.empty((bs, width + 1), dtype=torch.int64, device=drafts.device)
+    _dflash_commit_block_kernel[(bs,)](
+        drafts_i64,
+        em_i64,
+        bonus_i64,
+        packed,
+        drafts_i64.stride(0),
+        packed.stride(0),
+        k,
+        width,
+        BLOCK=max(16, triton.next_power_of_2(width)),
+        num_warps=1,
+    )
+    return packed[:, :width], packed
+
+
+def dflash_chain_accept_indices(emitted: torch.Tensor, block_size: int) -> torch.Tensor:
+    """Build ``[bs, block_size]`` flat committed indices (``row * block_size + j`` if ``j <= emitted[row]`` else ``-1``) in 1 launch."""
+    bs = emitted.shape[0]
+    em_i64 = emitted.to(torch.int64).contiguous()
+    if not em_i64.is_cuda or bs == 0:
+        cols = torch.arange(block_size, dtype=torch.int64, device=em_i64.device)
+        rows = torch.arange(bs, dtype=torch.int64, device=em_i64.device)
+        flat = rows[:, None] * block_size + cols[None, :]
+        return torch.where(cols[None, :] <= em_i64[:, None], flat, -1)
+    out = torch.empty((bs, block_size), dtype=torch.int64, device=em_i64.device)
+    _dflash_chain_accept_indices_kernel[(bs,)](
+        em_i64,
+        out,
+        block_size,
+        BLOCK=max(16, triton.next_power_of_2(block_size)),
+        num_warps=1,
+    )
+    return out

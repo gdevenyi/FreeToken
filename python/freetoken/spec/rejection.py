@@ -26,8 +26,16 @@ def reject(
     sampler: Sampler,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """(out [bs, k+1], emitted [bs]): emitted counts the accepted drafts (0..k); a request commits ``out[i, : emitted[i] + 1]``."""
+    from freetoken.kernel.triton.dflash import (
+        dflash_accept_and_pack,
+        dflash_fused_commit_enabled,
+    )
+
     bs, k = drafts.shape
     target = sampler.sample_verify(logits, args, drafts).view(bs, k + 1).to(torch.int64)
+    if dflash_fused_commit_enabled():
+        out, emitted, _ = dflash_accept_and_pack(target, drafts)
+        return out, emitted
     emitted = (drafts == target[:, :k]).to(torch.int64).cumprod(dim=1).sum(dim=1)
     return target, emitted
 
@@ -78,8 +86,16 @@ def reject_with_draft_probs(
     total = pick.sum(dim=-1, keepdim=True)
     pick = torch.where(total > 0, pick / total.clamp_min(1e-30), p[rows, emitted])
     recovered = sampling_module(logits.device).sampling_from_probs(pick).to(torch.int64)
-    out = torch.cat([drafts, drafts[:, -1:]], dim=1)
-    out.scatter_(1, emitted.view(-1, 1), recovered.view(-1, 1))
+    from freetoken.kernel.triton.dflash import (
+        dflash_commit_block,
+        dflash_fused_commit_enabled,
+    )
+
+    if dflash_fused_commit_enabled():
+        out, _ = dflash_commit_block(drafts, emitted, recovered)
+    else:
+        out = torch.cat([drafts, drafts[:, -1:]], dim=1)
+        out.scatter_(1, emitted.view(-1, 1), recovered.view(-1, 1))
     if args.seeded_rows:
         # Target-deterministic chain verification using the exact same vectorized inverse-CDF
         # path as Sampler.sample() and Sampler.sample_verify() so spec-on == spec-off.

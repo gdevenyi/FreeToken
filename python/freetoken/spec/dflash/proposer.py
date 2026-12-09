@@ -678,7 +678,9 @@ class DFlashProposer(Proposer):
         ctx = self.draft.context_rows(features)
         self.draft.store_context(ctx, positions, rows, self.dflash_ring)
         if self.window is not None:
-            self.window.write(ctx, positions, slots)
+            cos_sin = getattr(self.dflash_ring, "cos_sin", None)
+            max_pos = int(cos_sin.shape[0]) if cos_sin is not None else None
+            self.window.write(ctx, positions, slots, max_pos=max_pos)
 
     def capture_graphs(
         self, bs_list: list[int], pool, rows_per_req: int | None = None
@@ -1192,8 +1194,13 @@ class DFlashProposer(Proposer):
         )
         if window is None:
             return
+        cos_sin = getattr(self.dflash_ring, "cos_sin", None)
+        max_pos = int(cos_sin.shape[0]) if cos_sin is not None else None
         window.write(
-            ctx, positions, make_device_tensor(slots, torch.int64, self.device)
+            ctx,
+            positions,
+            make_device_tensor(slots, torch.int64, self.device),
+            max_pos=max_pos,
         )
         fla = batch.fla_metadata
         if fla is not None and fla.track_dst is not None:

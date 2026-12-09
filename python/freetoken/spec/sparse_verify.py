@@ -435,11 +435,19 @@ def sparse_reject(
     sampler: Sampler | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact one-hot speculative verify over the sparse top-K support ``(sup_vals, sup_ids)``."""
+    from freetoken.kernel.triton.dflash import (
+        dflash_accept_and_pack,
+        dflash_fused_commit_enabled,
+    )
+
     del sampler
     bs, k = drafts.shape
     width = k + 1
     if args.temperatures is None:
         target = sup_ids[:, 0].view(bs, width).to(torch.int64)
+        if dflash_fused_commit_enabled():
+            out, emitted, _ = dflash_accept_and_pack(target, drafts)
+            return out, emitted
         emitted = (drafts == target[:, :k]).to(torch.int64).cumprod(dim=1).sum(dim=1)
         return target, emitted
 
@@ -463,6 +471,9 @@ def sparse_reject(
             args.greedy_mask.repeat_interleave(width), greedy_toks, sampled
         )
     target = sampled.view(bs, width).to(torch.int64)
+    if dflash_fused_commit_enabled():
+        out, emitted, _ = dflash_accept_and_pack(target, drafts)
+        return out, emitted
     emitted = (drafts == target[:, :k]).to(torch.int64).cumprod(dim=1).sum(dim=1)
     return target, emitted
 
@@ -533,8 +544,16 @@ def sparse_reject_with_draft_probs(
     pick = torch.where(total > 0, pick / total.clamp_min(1e-30), p[rows, emitted])
     recovered = _sample_from_support(pick, row_sids).to(torch.int64)
 
-    out = torch.cat([drafts, drafts[:, -1:]], dim=1)
-    out.scatter_(1, emitted.view(-1, 1), recovered.view(-1, 1))
+    from freetoken.kernel.triton.dflash import (
+        dflash_commit_block,
+        dflash_fused_commit_enabled,
+    )
+
+    if dflash_fused_commit_enabled():
+        out, _ = dflash_commit_block(drafts, emitted, recovered)
+    else:
+        out = torch.cat([drafts, drafts[:, -1:]], dim=1)
+        out.scatter_(1, emitted.view(-1, 1), recovered.view(-1, 1))
 
     if args.seeded_rows:
         s_idx, y = _sample_seeded_support_subset(probs_2d, sup_ids, args, width)

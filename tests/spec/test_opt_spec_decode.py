@@ -1045,3 +1045,165 @@ def test_spec_runner_suffix_mode_a_gpu_bypass_and_mixed_splice():
     assert runner._proposal.draft_token_ids[1].tolist() == [777, 777, 777, 777]
     assert float(runner._proposal.draft_support_probs[0].sum()) == 0.0
     assert float(runner._proposal.draft_support_probs[1, 0].sum()) == 1.0
+
+
+# ==============================================================================
+# P0 #11 Spec Fixes + P1 #13 DFlash2 Kernels
+# ==============================================================================
+
+
+def test_dflash_max_len_kv_write_guard_ring_and_window():
+    """Positions >= max_pos (or < 0) never overwrite earlier valid ring or DFlashWindow slots (vllm 9141342719)."""
+    from freetoken.kernel.triton.dflash import norm_rope_store
+    from freetoken.spec.dflash.window import DFlashWindow
+
+    max_pos, ring_len, num_layers, num_rows = 128, 32, 1, 2
+    num_q, num_kv, head_dim = 2, 1, 16
+    ring_k = torch.zeros(
+        num_layers, num_rows, ring_len, num_kv, head_dim, dtype=torch.bfloat16
+    )
+    ring_v = torch.zeros_like(ring_k)
+    cos_sin = torch.ones(max_pos, head_dim, dtype=torch.float32)
+    q_norm = torch.ones(head_dim, dtype=torch.bfloat16)
+    k_norms = torch.ones(num_layers, head_dim, dtype=torch.bfloat16)
+
+    # First store valid position 96 -> slot 96 % 32 == 0!
+    src_valid = (
+        torch.ones(1, (num_q + 2 * num_kv) * head_dim, dtype=torch.bfloat16) * 2.0
+    )
+    q_out = torch.zeros(1, num_q * head_dim, dtype=torch.bfloat16)
+    norm_rope_store(
+        src_valid,
+        num_layers=num_layers,
+        num_q_heads=num_q,
+        q_out=q_out,
+        q_norm=q_norm,
+        k_norms=k_norms,
+        cos_sin=cos_sin,
+        positions=torch.tensor([96], dtype=torch.int32),
+        rows=torch.tensor([0], dtype=torch.int64),
+        ring_k=ring_k,
+        ring_v=ring_v,
+        layer0=0,
+        eps=1e-6,
+        max_pos=max_pos,
+    )
+    saved_k = ring_k[0, 0, 0].clone()
+    saved_v = ring_v[0, 0, 0].clone()
+    assert float(saved_v.abs().sum()) > 0
+
+    # Now attempt to write pos=128 (== max_pos -> 128 % 32 == 0!) and pos=-1: MUST NOT overwrite slot 0!
+    src_oob = torch.ones(2, (num_q + 2 * num_kv) * head_dim, dtype=torch.bfloat16) * 9.0
+    q_out2 = torch.zeros(2, num_q * head_dim, dtype=torch.bfloat16)
+    norm_rope_store(
+        src_oob,
+        num_layers=num_layers,
+        num_q_heads=num_q,
+        q_out=q_out2,
+        q_norm=q_norm,
+        k_norms=k_norms,
+        cos_sin=cos_sin,
+        positions=torch.tensor([128, -1], dtype=torch.int32),
+        rows=torch.tensor([0, 0], dtype=torch.int64),
+        ring_k=ring_k,
+        ring_v=ring_v,
+        layer0=0,
+        eps=1e-6,
+        max_pos=max_pos,
+    )
+    assert torch.equal(ring_k[0, 0, 0], saved_k)
+    assert torch.equal(ring_v[0, 0, 0], saved_v)
+
+    # Also verify DFlashWindow.write(max_pos=128) protects slot 96 % 32 == 0 from pos=128!
+    R, H = 32, 8
+    win_tensor = torch.zeros(2, R, H, dtype=torch.bfloat16)
+    win = DFlashWindow({DFlashWindow.NAME: win_tensor}, R, H)
+    good = torch.full((1, H), 3.0, dtype=torch.bfloat16)
+    win.write(
+        good, torch.tensor([96], dtype=torch.int32), torch.tensor([0]), max_pos=128
+    )
+    bad = torch.full((2, H), 99.0, dtype=torch.bfloat16)
+    win.write(
+        bad,
+        torch.tensor([128, -2], dtype=torch.int32),
+        torch.tensor([0, 0]),
+        max_pos=128,
+    )
+    assert torch.equal(win_tensor[0, 0], good[0])
+
+
+def test_dflash_fused_conv_residual_norm_and_gsub_and_commit_block(monkeypatch):
+    """Verify fused conv+res+norm parity, G_SUB=4 sm_89 subgrouping, and 1-launch commit block helpers."""
+    from freetoken.kernel.triton.dflash import (
+        dflash_accept_and_pack,
+        dflash_chain_accept_indices,
+        dflash_commit_block,
+        grouped_conv,
+        grouped_conv_residual_norm,
+        ring_attention_workspace,
+        ring_attn_subgroups,
+    )
+
+    # 1) Fused conv + residual + RMSNorm matches unfused grouped_conv + residual add + RMSNorm exactly.
+    torch.manual_seed(55)
+    bs, block, hidden, taps, group_size = 2, 4, 64, 2, 16
+    n = bs * block
+    groups = hidden // group_size
+    x = torch.randn(n, hidden, dtype=torch.bfloat16)
+    coef = torch.randn(n, taps, groups, dtype=torch.bfloat16)
+    base = torch.randn(taps, hidden, dtype=torch.bfloat16)
+    residual = torch.randn(n, hidden, dtype=torch.bfloat16)
+    norm_w = (1.0 + 0.1 * torch.randn(hidden)).to(torch.bfloat16)
+    eps = 1e-6
+
+    # Unfused reference
+    conv_ref = grouped_conv(x, coef, base, block, group_size)
+    res_ref = (residual.float() + conv_ref.float()).to(torch.bfloat16)
+    rf = res_ref.float()
+    out_ref = (
+        rf * torch.rsqrt(rf.pow(2).mean(dim=-1, keepdim=True) + eps) * norm_w.float()
+    ).to(torch.bfloat16)
+
+    # Fused
+    res_fused = residual.clone()
+    out_fused, res_ret = grouped_conv_residual_norm(
+        x, coef, base, res_fused, norm_w, eps, block, group_size, write_residual=True
+    )
+    assert res_ret is res_fused
+    assert torch.equal(res_fused, res_ref)
+    assert torch.equal(out_fused, out_ref)
+
+    # 2) G_SUB=4 splits Qwen3.8/Qwen4 GROUP=8 into 2 subgroups of 4 while keeping workspace exact.
+    monkeypatch.setenv("FREETOKEN_DFLASH_GSUB", "4")
+    assert ring_attn_subgroups(8) == (4, 2)
+    ws4 = ring_attention_workspace(4, 8, 16, 2, 128, 256, torch.device("meta"))
+    monkeypatch.setenv("FREETOKEN_DFLASH_GSUB", "0")
+    assert ring_attn_subgroups(8) == (8, 1)
+    ws0 = ring_attention_workspace(4, 8, 16, 2, 128, 256, torch.device("meta"))
+    assert (
+        ws4[0].shape == ws0[0].shape
+    )  # exact same partial buffer size, 2x smaller BLOCK_M per CTA!
+
+    # 3) 1-launch committed block helpers (sglang 1b38828fea).
+    drafts = torch.tensor([[10, 20, 30], [10, 99, 30], [88, 20, 30]], dtype=torch.int64)
+    target = torch.tensor(
+        [[10, 20, 30, 40], [10, 21, 30, 40], [11, 20, 30, 40]], dtype=torch.int64
+    )
+    out, emitted, packed = dflash_accept_and_pack(target, drafts)
+    assert emitted.tolist() == [3, 1, 0]
+    assert torch.equal(out, target)
+    assert torch.equal(packed[:, :4], target) and torch.equal(packed[:, 4], emitted)
+
+    bonus = torch.tensor([40, 21, 11], dtype=torch.int64)
+    c_out, c_packed = dflash_commit_block(drafts, emitted, bonus)
+    assert c_out[0].tolist() == [10, 20, 30, 40]
+    assert c_out[1, :2].tolist() == [10, 21]
+    assert c_out[2, :1].tolist() == [11]
+    assert torch.equal(c_packed[:, 4], emitted)
+
+    indices = dflash_chain_accept_indices(emitted, block_size=4)
+    assert indices.tolist() == [
+        [0, 1, 2, 3],
+        [4, 5, -1, -1],
+        [8, -1, -1, -1],
+    ]

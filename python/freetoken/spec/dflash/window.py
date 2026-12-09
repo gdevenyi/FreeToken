@@ -21,25 +21,51 @@ class DFlashWindow:
         return window + max(block, CHUNK_SIZE)
 
     @classmethod
-    def slot_specs(cls, R: int, H: int, fmt: str = "unquantized") -> tuple[SlotStateSpec, ...]:
+    def slot_specs(
+        cls, R: int, H: int, fmt: str = "unquantized"
+    ) -> tuple[SlotStateSpec, ...]:
         cls._check(fmt)
         return (SlotStateSpec(name=cls.NAME, shape=(R, H)),)
 
     @classmethod
     def _check(cls, fmt: str) -> None:
         if fmt not in cls.FORMATS:
-            raise ValueError(f"unknown DFlash window format {fmt!r}, known: {cls.FORMATS}")
+            raise ValueError(
+                f"unknown DFlash window format {fmt!r}, known: {cls.FORMATS}"
+            )
 
-    def __init__(self, tensors: dict[str, torch.Tensor], R: int, H: int, fmt: str = "unquantized") -> None:
+    def __init__(
+        self, tensors: dict[str, torch.Tensor], R: int, H: int, fmt: str = "unquantized"
+    ) -> None:
         self._check(fmt)
         self.R, self.H, self.fmt = R, H, fmt
         self.tensor = tensors[self.NAME]
-        assert tuple(self.tensor.shape[1:]) == (R, H), f"window tensor {tuple(self.tensor.shape)} is not [slots, {R}, {H}]"
+        assert tuple(self.tensor.shape[1:]) == (R, H), (
+            f"window tensor {tuple(self.tensor.shape)} is not [slots, {R}, {H}]"
+        )
 
-    def write(self, rows: torch.Tensor, positions: torch.Tensor, slots: torch.Tensor) -> None:
-        """``rows [n, H]`` of ``positions`` into ``slots``; positions distinct modulo R within one call."""
+    def write(
+        self,
+        rows: torch.Tensor,
+        positions: torch.Tensor,
+        slots: torch.Tensor,
+        *,
+        max_pos: int | None = None,
+    ) -> None:
+        """``rows [n, H]`` of ``positions`` into ``slots``; positions distinct modulo R within one call.
+
+        When ``max_pos`` is given, out-of-context positions (``< 0`` or ``>= max_pos``) are skipped
+        so wrapped indices never clobber earlier valid window rows (vllm ``9141342719``).
+        """
+        if max_pos is not None:
+            from freetoken.kernel.triton.dflash import window_write_guarded
+
+            window_write_guarded(self.tensor, rows, positions, slots, int(max_pos))
+            return
         self.tensor[slots, positions.long() % self.R] = rows
 
     def read(self, slot: int, start: int, n: int) -> torch.Tensor:
         """``[n, H]`` rows of positions ``start .. start+n-1`` held by ``slot``."""
-        return self.tensor[slot, torch.arange(start, start + n, device=self.tensor.device) % self.R]
+        return self.tensor[
+            slot, torch.arange(start, start + n, device=self.tensor.device) % self.R
+        ]

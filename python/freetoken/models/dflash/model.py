@@ -15,7 +15,9 @@ import torch
 from freetoken.distributed import get_parallel, get_tp_info
 from freetoken.kernel.backend import is_flashinfer_installed
 from freetoken.kernel.triton.dflash import (
+    dflash_fused_conv_norm_enabled,
     grouped_conv,
+    grouped_conv_residual_norm,
     norm_rope_store,
     ring_attention,
     ring_attention_workspace,
@@ -55,6 +57,7 @@ from .gguf import gguf_quant, iter_gguf_weights, kv_context_weights
 from .weight import iter_weights
 
 logger = init_logger(__name__)
+_DEFAULT_RING_ATTENTION = ring_attention
 
 
 def use_int8_dflash(config: DFlashDraftConfig) -> bool:
@@ -121,6 +124,29 @@ class DFlashGroupedConv(BaseOP):
 
     def finish(self, x: torch.Tensor, coef: torch.Tensor, block: int) -> torch.Tensor:
         return grouped_conv(x, coef, self.base_kernel[1], block, self.group_size)
+
+    def finish_residual_norm(
+        self,
+        x: torch.Tensor,
+        coef: torch.Tensor,
+        residual: torch.Tensor,
+        norm_op: RMSNormFused,
+        block: int,
+        *,
+        write_residual: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fused ``conv.finish + residual add + RMSNorm`` in 1 launch (magnitude ``c5e4bed5f``)."""
+        return grouped_conv_residual_norm(
+            x,
+            coef,
+            self.base_kernel[1],
+            residual,
+            norm_op.weight,
+            norm_op.eps,
+            block,
+            self.group_size,
+            write_residual=write_residual,
+        )
 
 
 class DFlashAttention(BaseOP):
@@ -529,10 +555,16 @@ class DFlash2DraftModel(BaseOP):
         )
         token_rows = rows.repeat_interleave(block)
         scale = c.head_dim**-0.5
+        max_pos = int(dflash_ring.cos_sin.shape[0])
+        fused_conv_norm = dflash_fused_conv_norm_enabled()
+        layers = self.layers.op_list
+        num_layers = len(layers)
         residual = None
-        for i, layer in enumerate(self.layers.op_list):
+        h = None
+        for i, layer in enumerate(layers):
             attn = layer.self_attn
-            h, residual = layer.input_layernorm.forward(x, residual)
+            if h is None:
+                h, residual = layer.input_layernorm.forward(x, residual)
             h, conv = layer.attention_conv.prepare(h, block)
             q = torch.empty(
                 bs * block,
@@ -555,9 +587,24 @@ class DFlash2DraftModel(BaseOP):
                 ring_v=dflash_ring.v,
                 layer0=i,
                 eps=c.rms_norm_eps,
+                max_pos=max_pos,
             )
-            o = attn.o_proj.forward(
-                ring_attention(
+            if ring_attention is _DEFAULT_RING_ATTENTION:
+                attn_out = ring_attention(
+                    q,
+                    dflash_ring.k,
+                    dflash_ring.v,
+                    i,
+                    rows,
+                    starts,
+                    c.window,
+                    scale,
+                    dflash_ring.workspace,
+                    c.causal,
+                    max_pos=max_pos,
+                )
+            else:
+                attn_out = ring_attention(
                     q,
                     dflash_ring.k,
                     dflash_ring.v,
@@ -569,11 +616,34 @@ class DFlash2DraftModel(BaseOP):
                     dflash_ring.workspace,
                     c.causal,
                 )
-            )
-            o = layer.attention_conv.finish(o, conv, block)
-            h, residual = layer.post_attention_layernorm.forward(o, residual)
+            o = attn.o_proj.forward(attn_out)
+            if fused_conv_norm and residual is not None:
+                h, residual = layer.attention_conv.finish_residual_norm(
+                    o, conv, residual, layer.post_attention_layernorm, block
+                )
+            else:
+                o = layer.attention_conv.finish(o, conv, block)
+                h, residual = layer.post_attention_layernorm.forward(o, residual)
             h, conv = layer.mlp_conv.prepare(h, block)
-            x = layer.mlp_conv.finish(layer.mlp.forward(h), conv, block)
+            mlp_out = layer.mlp.forward(h)
+            if fused_conv_norm and residual is not None:
+                if i + 1 < num_layers:
+                    h, residual = layer.mlp_conv.finish_residual_norm(
+                        mlp_out, conv, residual, layers[i + 1].input_layernorm, block
+                    )
+                else:
+                    h, _ = layer.mlp_conv.finish_residual_norm(
+                        mlp_out,
+                        conv,
+                        residual,
+                        self.norm,
+                        block,
+                        write_residual=False,
+                    )
+                    return h
+            else:
+                x = layer.mlp_conv.finish(mlp_out, conv, block)
+                h = None
         return self.norm.forward(x, residual)[0]
 
     # ---------------------------------------------------------------- selector
