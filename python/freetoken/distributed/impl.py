@@ -8,7 +8,6 @@ import torch
 import torch.distributed as dist
 
 if TYPE_CHECKING:
-    from freetoken.distributed import DistributedInfo
     from freetoken.kernel import PyNCCLCommunicator
 
 
@@ -23,36 +22,41 @@ class DistributedImpl(ABC):
 
 @dataclass
 class TorchDistributedImpl(DistributedImpl):
+    group: dist.ProcessGroup | None = None
+
     def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
-        tp_size = dist.get_world_size()
+        tp_size = dist.get_world_size(self.group)
         if tp_size == 1:
             return x
-        dist.all_reduce(x, op=dist.ReduceOp.SUM)
+        dist.all_reduce(x, op=dist.ReduceOp.SUM, group=self.group)
         return x
 
     def all_gather(self, x: torch.Tensor) -> torch.Tensor:
-        tp_size = dist.get_world_size()
+        tp_size = dist.get_world_size(self.group)
         if tp_size == 1:
             return x
         shape = list(x.shape)
         shape[0] = shape[0] * tp_size
         out = torch.empty(shape, dtype=x.dtype, device=x.device)
-        dist.all_gather_into_tensor(out, x)
+        dist.all_gather_into_tensor(out, x, group=self.group)
         return out
 
 
 @dataclass
 class PyNCCLDistributedImpl(DistributedImpl):
     comm: PyNCCLCommunicator
+    size: int | None = None
 
     def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
         self.comm.all_reduce(x, "sum")
         return x
 
     def all_gather(self, x: torch.Tensor) -> torch.Tensor:
-        from .info import get_tp_info
+        world_size = self.size
+        if world_size is None:
+            from .info import get_tp_info
 
-        world_size = get_tp_info().size
+            world_size = get_tp_info().size
         output_shape = list(x.shape)
         output_shape[0] *= world_size
         result = x.new_empty(output_shape)
@@ -96,28 +100,15 @@ class PcieSysmemDistributedImpl(DistributedImpl):
     def all_gather(self, x: torch.Tensor) -> torch.Tensor:
         return self.fallback.all_gather(x)
 
-
-class DistributedCommunicator:
-    plugins: ClassVar[list[DistributedImpl]] = [TorchDistributedImpl()]
-
-    def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
-        return self.plugins[-1].all_reduce(x)
-
-    def all_gather(self, x: torch.Tensor) -> torch.Tensor:
-        return self.plugins[-1].all_gather(x)
+    def close(self) -> None:
+        if self.pcie_comm is not None and hasattr(self.pcie_comm, "close"):
+            self.pcie_comm.close()
 
 
-def enable_pynccl_distributed(
-    tp_info: DistributedInfo,
-    tp_cpu_group: torch.distributed.ProcessGroup,
-    max_bytes: int,
-) -> None:
-    """
-    Enable PyNCCL-based distributed communication for tensor parallelism
-    (and optional pinned-sysmem PCIe TP=2 AllReduce when FREETOKEN_PCIE_ALLREDUCE=1).
-    """
-    if tp_info.size == 1:
-        return
+def create_pynccl_impl(
+    rank: int, size: int, tp_cpu_group: torch.distributed.ProcessGroup, max_bytes: int
+) -> DistributedImpl:
+    """Create a PyNCCL communicator for a group of ``size`` ranks (wrapping with pinned-sysmem PCIe AllReduce for TP=2 when enabled)."""
     from freetoken.kernel import (
         init_pcie_allreduce,
         init_pynccl,
@@ -125,39 +116,22 @@ def enable_pynccl_distributed(
     )
 
     comm = init_pynccl(
-        tp_rank=tp_info.rank,
-        tp_size=tp_info.size,
+        tp_rank=rank,
+        tp_size=size,
         tp_cpu_group=tp_cpu_group,
         max_size_bytes=max_bytes,
     )
-    pynccl_impl = PyNCCLDistributedImpl(comm)
-    DistributedCommunicator.plugins.append(pynccl_impl)
-
-    if tp_info.size == 2 and pcie_allreduce_enabled():
+    pynccl_impl = PyNCCLDistributedImpl(comm=comm, size=size)
+    if size == 2 and pcie_allreduce_enabled():
         pcie_comm = init_pcie_allreduce(
-            tp_rank=tp_info.rank,
-            tp_size=tp_info.size,
+            tp_rank=rank,
+            tp_size=size,
             tp_cpu_group=tp_cpu_group,
         )
         if pcie_comm is not None:
-            DistributedCommunicator.plugins.append(
-                PcieSysmemDistributedImpl(
-                    pcie_comm=pcie_comm,
-                    fallback=pynccl_impl,
-                    max_bytes=pcie_comm.max_bytes,
-                )
+            return PcieSysmemDistributedImpl(
+                pcie_comm=pcie_comm,
+                fallback=pynccl_impl,
+                max_bytes=pcie_comm.max_bytes,
             )
-
-
-def destroy_distributed() -> None:
-    """
-    Destroy all the distributed communication plugins.
-    """
-    from .info import set_tp_cpu_group
-
-    for plugin in reversed(DistributedCommunicator.plugins):
-        pcie_comm = getattr(plugin, "pcie_comm", None)
-        if pcie_comm is not None and hasattr(pcie_comm, "close"):
-            pcie_comm.close()
-    DistributedCommunicator.plugins = [TorchDistributedImpl()]
-    set_tp_cpu_group(None)
+    return pynccl_impl

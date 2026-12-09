@@ -237,6 +237,19 @@ def parse_args(
 
         return gpu_arg(value)
 
+    def _is_qwen4_gguf(model_path: str) -> bool:
+        # Qwen4 and Qwen3.8-Flash GGUFs share the qwen4exp architecture; llama.cpp's converter marks the Qwen4 tokenizer as pre "qwen4"
+        from freetoken.models.gguf.reader import gguf_config_source, load_gguf_metadata
+
+        try:
+            src = gguf_config_source(model_path)
+            return (
+                src is not None
+                and load_gguf_metadata(src).get("tokenizer.ggml.pre") == "qwen4"
+            )
+        except Exception:
+            return False  # an unreadable file fails later with the loader's own error
+
     def _infer_tool_call_parser(model_path: str) -> str:
         try:
             from freetoken.utils import cached_load_hf_config
@@ -277,21 +290,18 @@ def parse_args(
             return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
-        if (
-            "qwen4_moe" in marker
-            or "qwen4moe" in marker
-            or "qwen4-" in model_path.lower()
-            or (
-                "qwen4" in marker
-                and "qwen4_exp" not in marker
-                and "qwen4exp" not in marker
-                and "qwen3.8" not in marker
-                and "qwen3_8" not in marker
-            )
-        ):
+        if _is_qwen4_gguf(model_path) or "qwen4-" in model_path.lower():
             return "qwen4"
-        if "qwen4" in marker or "qwen3.8-flash" in marker:
+        # Qwen3.8-Flash (qwen4_exp) keeps the Qwen3 think and tool layout, so it must not match the bare "qwen4" below
+        if (
+            "qwen4_exp" in marker
+            or "qwen4exp" in marker
+            or "qwen3.8" in marker
+            or "qwen3_8" in marker
+        ):
             return "qwen3_coder"
+        if "qwen4" in marker:
+            return "qwen4"
         if (
             "qwen3_5" in marker
             or "qwen3.5" in marker
@@ -339,21 +349,17 @@ def parse_args(
             tag in marker for tag in ("v4", "deepseek_v4", "v3.2", "v32")
         ):
             return "deepseekv32"
-        if (
-            "qwen4_moe" in marker
-            or "qwen4moe" in marker
-            or "qwen4-" in model_path.lower()
-            or (
-                "qwen4" in marker
-                and "qwen4_exp" not in marker
-                and "qwen4exp" not in marker
-                and "qwen3.8" not in marker
-                and "qwen3_8" not in marker
-            )
-        ):
+        if _is_qwen4_gguf(model_path) or "qwen4-" in model_path.lower():
             return "qwen4"
-        if "qwen4" in marker or "qwen3.8-flash" in marker:
+        if (
+            "qwen4_exp" in marker
+            or "qwen4exp" in marker
+            or "qwen3.8" in marker
+            or "qwen3_8" in marker
+        ):
             return "qwen3"
+        if "qwen4" in marker:
+            return "qwen4"
         if "qwen3" in marker or "qwen3.5" in marker or "qwen3_5" in marker:
             return "qwen3"
         if "glm" in marker:
@@ -987,7 +993,7 @@ def parse_args(
         help=(
             "Reasoning parser that splits chain-of-thought into reasoning_content "
             "for OpenAI responses. 'auto' selects per model family (gpt-oss Harmony, "
-            "<think> for qwen3/glm/minimax, <mm:think> for minimax-m3, ATEM to=self "
+            "<think> for qwen3/qwen4/glm/minimax, <mm:think> for minimax-m3, ATEM to=self "
             "channels for muse-glimmer, gemma thought, dsv4, inkling2 message segments); 'off' disables it."
         ),
     )
@@ -1196,7 +1202,7 @@ def parse_args(
         default=ServerArgs.moe_cpu_threads,
         help=(
             "Number of CPU worker threads for --moe-strategy cpu decode experts. "
-            "0 = auto (physical cores)."
+            "0 = auto (physical cores, fewer under a cgroup CPU quota)."
         ),
     )
 
@@ -1230,6 +1236,17 @@ def parse_args(
             "step's misses (perfect overlap; needs the `ft bench bw` row of the layer's kind, "
             "from `ft bench bw --model <checkpoint>`, else 1). "
             "0 = never fetch (all misses on CPU); large = behaves like plain offload."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-host-pool",
+        choices=["numa", "rank"],
+        default=ServerArgs.moe_host_pool,
+        help=(
+            "With --tp N where the routed experts split (DeepSeek-V4, GLM-5.3): 'rank' (default) keeps a host bank and "
+            "a CPU pool per GPU, each on its GPU's node; 'numa' keeps one host copy of the expert slices of each NUMA "
+            "node's GPUs, bound to that node and shared by them, and one CPU expert pool per node computing it."
         ),
     )
 

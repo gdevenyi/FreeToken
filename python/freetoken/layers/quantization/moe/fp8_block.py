@@ -22,7 +22,7 @@ FP8 = torch.float8_e4m3fn
 
 
 def _pad_scale(rows: int, cols: int) -> int:
-    from freetoken.kernel.aot_models import fp8_block_scale_pad
+    from freetoken.moe.offload_cache import fp8_block_scale_pad
 
     return fp8_block_scale_pad(rows, cols)
 
@@ -31,6 +31,7 @@ class TritonFp8BlockMoEKernel(MoEKernel):
     name = "triton"
     cpu_format = "fp8_block"
     supports_inactive_slots = True
+    shards = True
 
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
         reason = self._common_reject(
@@ -51,6 +52,10 @@ class TritonFp8BlockMoEKernel(MoEKernel):
         if cfg.apply_router_weight_on_input:
             return "fp8 block MoE kernel cannot apply the router weight on the input"
         return None
+
+    def shard_alignment(self, cfg: MoEConfig) -> int:
+        # whole scale blocks; the padded scale banks are not byte runs of a wider bank, so no bank_axes
+        return BLOCK
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
         i, h, b = cfg.local_intermediate, cfg.hidden, BLOCK

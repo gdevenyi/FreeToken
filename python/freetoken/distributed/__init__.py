@@ -1,7 +1,9 @@
 from .impl import (
-    DistributedCommunicator,
-    destroy_distributed,
-    enable_pynccl_distributed,
+    DistributedImpl,
+    PcieSysmemDistributedImpl,
+    PyNCCLDistributedImpl,
+    TorchDistributedImpl,
+    create_pynccl_impl,
 )
 from .info import (
     DistributedInfo,
@@ -11,15 +13,41 @@ from .info import (
     try_get_tp_cpu_group,
     try_get_tp_info,
 )
+from .plan import (
+    SINGLE_GROUP,
+    ParallelGroup,
+    ParallelState,
+    ShardSpec,
+    collect_shard_specs,
+    destroy_parallel_state,
+    get_parallel,
+    parallel_state,
+    set_parallel_state,
+    shard_weights,
+    try_get_parallel,
+)
 
 __all__ = [
-    "DistributedCommunicator",
+    "DistributedImpl",
     "DistributedInfo",
-    "destroy_distributed",
-    "enable_pynccl_distributed",
+    "ParallelGroup",
+    "ParallelState",
+    "PcieSysmemDistributedImpl",
+    "PyNCCLDistributedImpl",
+    "SINGLE_GROUP",
+    "ShardSpec",
+    "TorchDistributedImpl",
+    "collect_shard_specs",
+    "create_pynccl_impl",
+    "destroy_parallel_state",
+    "get_parallel",
     "get_tp_info",
+    "parallel_state",
+    "set_parallel_state",
     "set_tp_cpu_group",
     "set_tp_info",
+    "shard_weights",
+    "try_get_parallel",
     "try_get_tp_cpu_group",
     "try_get_tp_info",
 ]

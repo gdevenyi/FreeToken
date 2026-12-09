@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from .common import Fixture, requires_cuda, parsed_config, selection_spy
+from .common import Fixture, parsed_config, requires_cuda, selection_spy
 
 QSA_LAYER = 3
 
@@ -25,15 +25,20 @@ def _inputs(fixture: Fixture, lengths, extra: int = 0, seed: int = 11):
     generator = torch.Generator(device=fixture.device).manual_seed(seed)
     return [
         torch.randn(
-            n + extra, fixture.config.hidden_size, device=fixture.device,
-            dtype=fixture.dtype, generator=generator,
+            n + extra,
+            fixture.config.hidden_size,
+            device=fixture.device,
+            dtype=fixture.dtype,
+            generator=generator,
         )
         * 0.5
         for n in lengths
     ]
 
 
-def _assert_selection_is_causal_prefix(indices: torch.Tensor, positions: torch.Tensor) -> None:
+def _assert_selection_is_causal_prefix(
+    indices: torch.Tensor, positions: torch.Tensor
+) -> None:
     for row, position in enumerate(positions.tolist()):
         selected = indices[row][indices[row] >= 0]
         assert torch.equal(
@@ -90,7 +95,8 @@ def test_decode_is_dense_below_the_budget(monkeypatch):
 
     steps_x = [torch.cat([row[:n] for row, n in zip(inputs, lengths)])]
     steps_x += [
-        torch.stack([row[n + step] for row, n in zip(inputs, lengths)]) for step in range(steps)
+        torch.stack([row[n + step] for row, n in zip(inputs, lengths)])
+        for step in range(steps)
     ]
     for step, x in enumerate(steps_x):
         if step:
@@ -120,10 +126,19 @@ def test_flashinfer_dense_matches_the_sparse_path():
     got = attn.forward(x, fixture.batch([req], "prefill"))
 
     dense = FlashInferBackend(config)
+    oracle = _dense_oracle(fixture)
+    kv = {}
+
+    def prepare(attn, index, layer_id, batch):
+        q, kv["k"], kv["v"], gate = oracle.project(attn, batch)
+        return q, gate
+
     fixture.ctx.attn_backend = SimpleNamespace(
-        qsa_select=lambda index, layer_id, batch: None,
-        qsa_attend=lambda q, k, v, indices, layer_id, batch: dense.forward(
-            q, k, v, layer_id, batch
+        qsa_plan=lambda layer_id, batch: None,
+        qsa_prepare=prepare,
+        qsa_select=lambda layer_id, batch: None,
+        qsa_attend=lambda q, indices, layer_id, batch: dense.forward(
+            q, kv["k"], kv["v"], layer_id, batch
         ),
     )
     batch = fixture.batch([req], "prefill")
@@ -133,25 +148,27 @@ def test_flashinfer_dense_matches_the_sparse_path():
 
 
 @requires_cuda
-@pytest.mark.parametrize("cut", [1001, 4096, 4097], ids=["unaligned", "page-boundary", "boundary+1"])
-def test_chunked_prefill_matches_one_shot(cut: int):
-    """Cut points that are not multiples of index_ratio exercise the dual-source compress.
-
-    Not bit for bit: the projections see a different M (5000 vs 5000 - cut rows) and cuBLAS
-    may pick a different kernel per shape, so the indexer's q and k round differently and a
-    few rows flip one block at the top-k margin. Same tolerance as the oracle tests above."""
+@pytest.mark.parametrize(
+    "cut", [1001, 4096, 4097], ids=["unaligned", "page-boundary", "boundary+1"]
+)
+def test_chunked_prefill_matches_one_shot(cut: int, monkeypatch):
+    """Cut points that are not multiples of index_ratio exercise the dual-source compress."""
     config = parsed_config()
     fixture = Fixture(config, num_pages=512)
     attn = fixture.layer(QSA_LAYER)
     length = 5000
     x = _inputs(fixture, [length])[0]
+    seen = selection_spy(monkeypatch, fixture.backend)
 
     one_shot = attn.forward(x, fixture.batch([fixture.req(0, 0, length)], "prefill"))
+    one_shot_indices = seen["indices"]
     head = fixture.req(1, 0, cut)
     attn.forward(x[:cut], fixture.batch([head], "prefill"))
     tail = fixture.req(1, cut, length)
     got = attn.forward(x[cut:], fixture.batch([tail], "prefill"))
-    torch.testing.assert_close(got.float(), one_shot[cut:].float(), rtol=2e-2, atol=2e-2)
+    assert torch.equal(seen["indices"], one_shot_indices[cut:])
+    # NOTE: cuBLAS may take another algorithm (split-K on sm_89) for the shorter tail, so the bf16 projections can differ by an ulp
+    torch.testing.assert_close(got, one_shot[cut:], rtol=2**-6, atol=2**-10)
 
     # A wrong key for the group straddling the cut only swaps one block in a few rows, which
     # the output tolerance hides; the unit-scale slab rows show it as an O(1) error.
@@ -159,7 +176,8 @@ def test_chunked_prefill_matches_one_shot(cut: int):
     slab = fixture.pool.cmp_k_cache(0)
     group_starts = slice(0, length - length % ratio, ratio)
     one_shot_rows, chunked_rows = (
-        (fixture.page_table[table_idx, group_starts] // ratio).long() for table_idx in (0, 1)
+        (fixture.page_table[table_idx, group_starts] // ratio).long()
+        for table_idx in (0, 1)
     )
     torch.testing.assert_close(
         slab[chunked_rows].float(), slab[one_shot_rows].float(), rtol=2e-2, atol=2e-2
@@ -182,24 +200,41 @@ def test_decode_graph_replay_matches_eager(rows_per_req):
         fixture.batch(reqs, "prefill"),
     )
 
-    fixture.backend.init_capture_graph(max_seq_len=fixture.page_table.shape[1], bs_list=[bs], rows_per_req=rows_per_req)
+    fixture.backend.init_capture_graph(
+        max_seq_len=fixture.page_table.shape[1], bs_list=[bs], rows_per_req=rows_per_req
+    )
     dummy = SimpleNamespace(
-        table_idx=fixture.num_req_slots - 1, cached_len=1, device_len=1 + rows_per_req, extend_len=rows_per_req
+        table_idx=fixture.num_req_slots - 1,
+        cached_len=1,
+        device_len=1 + rows_per_req,
+        extend_len=rows_per_req,
     )
     rows = bs * rows_per_req
     static = {
-        "x": torch.zeros(rows, config.hidden_size, device=fixture.device, dtype=fixture.dtype),
+        "x": torch.zeros(
+            rows, config.hidden_size, device=fixture.device, dtype=fixture.dtype
+        ),
         "positions": torch.zeros(rows, dtype=torch.int32, device=fixture.device),
         "out_loc": torch.zeros(rows, dtype=torch.int32, device=fixture.device),
     }
     capture_batch = SimpleNamespace(
-        padded_reqs=[dummy] * bs, reqs=[dummy] * bs, phase=phase, size=bs, padded_size=bs,
-        is_prefill=False, is_decode=rows_per_req == 1, positions=static["positions"],
+        padded_reqs=[dummy] * bs,
+        reqs=[dummy] * bs,
+        phase=phase,
+        size=bs,
+        padded_size=bs,
+        is_prefill=False,
+        is_decode=rows_per_req == 1,
+        positions=static["positions"],
         get_attn_positions=lambda: static["positions"],
-        out_loc=static["out_loc"], attn_metadata=None, active_table_idx=None,
+        out_loc=static["out_loc"],
+        attn_metadata=None,
+        active_table_idx=None,
     )
     fixture.backend.prepare_for_capture(capture_batch)
-    attn.forward(static["x"], capture_batch)  # warmup, same metadata object as the capture
+    attn.forward(
+        static["x"], capture_batch
+    )  # warmup, same metadata object as the capture
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -209,13 +244,21 @@ def test_decode_graph_replay_matches_eager(rows_per_req):
     # verify graph once baked in a prefill row-tile map built there, and its replay read freed memory)
     capture_batch.attn_metadata = None
     # refill the freed small blocks (a tile map is a few hundred bytes) with -1 and keep them through the replays
-    scrub = [torch.full((128,), -1, dtype=torch.int32, device=fixture.device) for _ in range(8192)]
+    scrub = [
+        torch.full((128,), -1, dtype=torch.int32, device=fixture.device)
+        for _ in range(8192)
+    ]
 
     for step in range(steps):
         for req in reqs:
             fixture.step(req, rows_per_req)
         start = step * rows_per_req
-        x = torch.cat([row[n + start : n + start + rows_per_req] for row, n in zip(inputs, lengths)])
+        x = torch.cat(
+            [
+                row[n + start : n + start + rows_per_req]
+                for row, n in zip(inputs, lengths)
+            ]
+        )
         batch = fixture.batch(reqs, phase)
         static["x"].copy_(x)
         static["positions"].copy_(batch.positions)
@@ -223,11 +266,16 @@ def test_decode_graph_replay_matches_eager(rows_per_req):
         fixture.backend.prepare_for_replay(batch)
         # replay must stage into the captured buffers, never reallocate them
         md = batch.attn_metadata
-        assert md.block_table.data_ptr() == fixture.backend._graph["block_table"].data_ptr()
+        assert (
+            md.block_table.data_ptr()
+            == fixture.backend._graph["block_table"].data_ptr()
+        )
         graph.replay()
         replayed = captured_out.clone()
         eager = attn.forward(x, fixture.batch(reqs, phase))
-        assert torch.equal(replayed, eager), f"graph replay diverged at {phase} step {step}"
+        assert torch.equal(replayed, eager), (
+            f"graph replay diverged at {phase} step {step}"
+        )
     del scrub
 
 
@@ -255,7 +303,10 @@ def test_verify_after_rejected_rows_compresses_like_decode():
 
     group = length - length % ratio
     slab = fixture.pool.cmp_k_cache(0)
-    got, want = (slab[int(fixture.page_table[r.table_idx, group]) // ratio].float() for r in (spec, decode))
+    got, want = (
+        slab[int(fixture.page_table[r.table_idx, group]) // ratio].float()
+        for r in (spec, decode)
+    )
     torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
 
 
@@ -290,7 +341,10 @@ def test_two_qsa_layers_keep_separate_slab_slots(monkeypatch):
     reqs = [fixture.req(i, 0, n) for i, n in enumerate(lengths)]
 
     xs = [torch.cat([row[:n] for row, n in zip(inputs, lengths)])]
-    xs += [torch.stack([row[n + step] for row, n in zip(inputs, lengths)]) for step in range(steps)]
+    xs += [
+        torch.stack([row[n + step] for row, n in zip(inputs, lengths)])
+        for step in range(steps)
+    ]
     for step, x in enumerate(xs):
         if step:
             for req in reqs:
@@ -301,7 +355,9 @@ def test_two_qsa_layers_keep_separate_slab_slots(monkeypatch):
             got = attn.forward(x, batch)
             fixture.ctx.attn_backend = oracle
             reference = attn.forward(x, batch)
-            torch.testing.assert_close(got.float(), reference.float(), rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(
+                got.float(), reference.float(), rtol=2e-2, atol=2e-2
+            )
 
     slab = fixture.pool.cmp_k_cache
     assert not torch.equal(slab(0), slab(1))
@@ -314,15 +370,24 @@ def test_only_prefill_scores_in_row_tiles(monkeypatch):
 
     monkeypatch.setattr(qsa, "_CPU_PINNED", {"device": "cpu", "dtype": torch.int32})
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self, *a, **k: self)
-    monkeypatch.setattr(qsa, "get_global_ctx", lambda: SimpleNamespace(page_table=torch.zeros(4, 256, dtype=torch.int32)))
+    monkeypatch.setattr(
+        qsa,
+        "get_global_ctx",
+        lambda: SimpleNamespace(page_table=torch.zeros(4, 256, dtype=torch.int32)),
+    )
     backend = object.__new__(qsa.QSASparseAttnBackend)
     backend.device, backend.page_size, backend.index_heads = torch.device("cpu"), 64, 4
-    reqs = [SimpleNamespace(extend_len=3, device_len=40, table_idx=0), SimpleNamespace(extend_len=3, device_len=9, table_idx=1)]
+    reqs = [
+        SimpleNamespace(extend_len=3, device_len=40, table_idx=0),
+        SimpleNamespace(extend_len=3, device_len=9, table_idx=1),
+    ]
     for phase in ("prefill", "verify", "decode"):
         batch = SimpleNamespace(phase=phase, reqs=reqs, padded_reqs=reqs)
         backend.prepare_metadata(batch)
         assert batch.attn_metadata.is_prefill is (phase == "prefill"), phase
-        assert backend._scores_in_row_tiles(batch.attn_metadata) is (phase == "prefill"), phase
+        assert backend._scores_in_row_tiles(batch.attn_metadata) is (
+            phase == "prefill"
+        ), phase
     backend.index_heads = 2  # the tiled kernel is written for 4 index heads
     batch = SimpleNamespace(phase="prefill", reqs=reqs, padded_reqs=reqs)
     backend.prepare_metadata(batch)
@@ -335,22 +400,32 @@ def test_selection_stats_match_a_token_loop():
     from freetoken.attention.qsa_sparse import QSA_SELECTION_AGES, qsa_selection_stats
 
     gen = torch.Generator().manual_seed(3)
-    uids = [7, 7, 9, 9, 4, 4]                                     # two verify rows per request
-    positions = torch.tensor([300_000, 300_001, 70_000, 70_001, 20_000, 20_001], dtype=torch.int32)
+    uids = [7, 7, 9, 9, 4, 4]  # two verify rows per request
+    positions = torch.tensor(
+        [300_000, 300_001, 70_000, 70_001, 20_000, 20_001], dtype=torch.int32
+    )
 
     def sample():
         idx = torch.randint(0, 20_000, (6, 24), generator=gen, dtype=torch.int32)
-        idx = idx * (positions.unsqueeze(1) // 20_000) + torch.randint(0, 3, (6, 24), generator=gen, dtype=torch.int32)
-        idx[torch.rand(6, 24, generator=gen) < 0.2] = -1        # padding
-        idx[1, :12] = idx[0, :12]                                 # verify rows share blocks
+        idx = idx * (positions.unsqueeze(1) // 20_000) + torch.randint(
+            0, 3, (6, 24), generator=gen, dtype=torch.int32
+        )
+        idx[torch.rand(6, 24, generator=gen) < 0.2] = -1  # padding
+        idx[1, :12] = idx[0, :12]  # verify rows share blocks
         return idx
 
     first, second = sample(), sample()
-    second[2, :10] = first[3, :10]                                # request 9 keeps part of its selection
+    second[2, :10] = first[3, :10]  # request 9 keeps part of its selection
     counts, prev = qsa_selection_stats(first, positions, uids, {})
     counts, _ = qsa_selection_stats(second, positions, uids, prev)
 
-    want = {"rows": 6, "tokens": 0, "overlap_hits": 0, "overlap_tokens": 0, "overlap_reqs": 0}
+    want = {
+        "rows": 6,
+        "tokens": 0,
+        "overlap_hits": 0,
+        "overlap_tokens": 0,
+        "overlap_reqs": 0,
+    }
     want.update({f"old{a}": 0 for a in QSA_SELECTION_AGES})
     for r in range(6):
         for t in second[r].tolist():
@@ -377,14 +452,29 @@ def test_selection_sampler_takes_every_verify_row():
     from freetoken.core import Batch, Req, SamplingParams
 
     rows_per_req, uids, width = 4, [5, 6], 24
-    reqs = [Req(input_ids=torch.arange(70_000, dtype=torch.int32), table_idx=i, cached_len=69_996, output_len=8,
-                uid=uid, sampling_params=SamplingParams(), cache_handle=None) for i, uid in enumerate(uids)]
+    reqs = [
+        Req(
+            input_ids=torch.arange(70_000, dtype=torch.int32),
+            table_idx=i,
+            cached_len=69_996,
+            output_len=8,
+            uid=uid,
+            sampling_params=SamplingParams(),
+            cache_handle=None,
+        )
+        for i, uid in enumerate(uids)
+    ]
     batch = Batch(reqs=reqs, phase="verify", rows_per_req=rows_per_req)
-    batch.positions = torch.arange(69_996, 70_000).repeat(3)       # 2 requests and one padding request
+    batch.positions = torch.arange(69_996, 70_000).repeat(
+        3
+    )  # 2 requests and one padding request
     gen = torch.Generator().manual_seed(5)
-    steps = [torch.randint(0, 70_000, (12, width), generator=gen, dtype=torch.int32) for _ in range(2)]
-    steps[1][4:8, :12] = steps[0][4:8, :12]                         # request 6 keeps part of its selection
-    buffer = steps[0].clone()                                       # the static buffer, padding rows included
+    steps = [
+        torch.randint(0, 70_000, (12, width), generator=gen, dtype=torch.int32)
+        for _ in range(2)
+    ]
+    steps[1][4:8, :12] = steps[0][4:8, :12]  # request 6 keeps part of its selection
+    buffer = steps[0].clone()  # the static buffer, padding rows included
     backend = SimpleNamespace(selection_view=lambda rows: buffer[:rows])
     sampler = QSASelectionSampler(1)
     sampler.after_forward(batch, backend)
@@ -395,8 +485,13 @@ def test_selection_sampler_takes_every_verify_row():
     row_uids = [u for u in uids for _ in range(rows_per_req)]
     first, prev = qsa_selection_stats(steps[0][:8], batch.positions[:8], row_uids, {})
     second, _ = qsa_selection_stats(steps[1][:8], batch.positions[:8], row_uids, prev)
-    assert f"samples=2 skipped=0 rows=16 tokens={first['tokens'] + second['tokens']} " in line
-    assert line.endswith(f"overlap={second['overlap_hits'] / second['overlap_tokens']:.3f}/2")
+    assert (
+        f"samples=2 skipped=0 rows=16 tokens={first['tokens'] + second['tokens']} "
+        in line
+    )
+    assert line.endswith(
+        f"overlap={second['overlap_hits'] / second['overlap_tokens']:.3f}/2"
+    )
 
 
 @requires_cuda
@@ -429,7 +524,9 @@ def test_host_page_restore_into_shuffled_pages_matches_decode():
     restored.cached_len = length
     offsets = torch.arange(ps, dtype=torch.int32, device=fixture.device)
     for idx, page in enumerate(dst_pages):
-        fixture.page_table[restored.table_idx, idx * ps : (idx + 1) * ps] = page * ps + offsets
+        fixture.page_table[restored.table_idx, idx * ps : (idx + 1) * ps] = (
+            page * ps + offsets
+        )
 
     for step in range(steps):
         fixture.step(orig)
@@ -438,4 +535,6 @@ def test_host_page_restore_into_shuffled_pages_matches_decode():
         for attn in layers:
             out_orig = attn.forward(step_x, fixture.batch([orig], "decode"))
             out_restored = attn.forward(step_x, fixture.batch([restored], "decode"))
-            assert torch.equal(out_restored, out_orig), f"decode diverged at step {step}"
+            assert torch.equal(out_restored, out_orig), (
+                f"decode diverged at step {step}"
+            )

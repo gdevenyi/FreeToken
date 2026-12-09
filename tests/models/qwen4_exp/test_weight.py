@@ -13,7 +13,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 from freetoken.distributed import set_tp_info, try_get_tp_info
-from freetoken.kernel.aot_models import SUPPORTED_MODELS, expert_bank_row_bytes
 from freetoken.models.qwen4_exp.weight import (
     _ZERO_CENTERED_NORM_SUFFIXES,
     _DenseReader,
@@ -609,32 +608,6 @@ def test_read_range_into_rejects_a_short_destination(blob):
         read_range_into(bank.memoryview(), path, file_offset=0, nbytes=1 << 20)
 
 
-# ======================================================================================
-# AOT shape table
-# ======================================================================================
-
-
-def test_aot_entry_carries_the_checkpoint_geometry():
-    entry = next(m for m in SUPPORTED_MODELS
-                 if m.architecture == "Qwen4ExpForConditionalGeneration")
-    assert (entry.hidden_size, entry.moe_intermediate_size, entry.top_k) == (2560, 640, 10)
-    assert entry.kv_groups == ((2, 256),)
-    rows = expert_bank_row_bytes("nvfp4", entry.hidden_size, entry.moe_intermediate_size)
-    assert set(rows) == {"gate_up_packed", "gate_up_scale", "gate_up_global",
-                         "down_packed", "down_scale", "down_global"}
-    for name, nbytes in rows.items():
-        assert nbytes % 16 == 0, name  # fused multi-bank copy only engages on 16B multiples
-
-
-def test_every_registry_architecture_is_claimed_by_an_aot_entry():
-    from freetoken.models.register import _MODEL_REGISTRY
-
-    claimed = {m.architecture for m in SUPPORTED_MODELS}
-    claimed |= {a for m in SUPPORTED_MODELS for a in m.arch_aliases}
-    assert "Qwen4ExpForConditionalGeneration" in claimed
-    assert set(_MODEL_REGISTRY) - claimed == set()
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs cuda")
 def test_fusion_pad_rides_the_tensor_device():
     """safetensors loads straight to cuda; a cpu-allocated pad row would break torch.cat."""
@@ -794,14 +767,15 @@ def _g_kv(value) -> tuple[int, bytes]:
 
 
 def _g_write(path, kv: dict, tensors: dict[str, tuple[int, torch.Tensor]]) -> str:
-    """A minimal qwen4exp GGUF: header, the given KVs and tensors ``name -> (ggml type, torch-order tensor or packed rows)``."""
+    """A minimal qwen4exp GGUF: header, the given KVs (under ``qwen4exp.``, ``tokenizer.*`` as given) and tensors ``name -> (ggml type, torch-order tensor or packed rows)``."""
     import struct
 
     from freetoken.third_party.gguf import GGML_QUANT_SIZES, GGMLQuantizationType, quants
 
     path.parent.mkdir(parents=True, exist_ok=True)
     out = bytearray(b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kv) + 1))
-    for name, (vtype, payload) in [("general.architecture", _g_kv("qwen4exp")), *((f"qwen4exp.{k}", _g_kv(v)) for k, v in kv.items())]:
+    for name, value in [("general.architecture", "qwen4exp"), *((k if k.startswith("tokenizer.") else f"qwen4exp.{k}", v) for k, v in kv.items())]:
+        vtype, payload = _g_kv(value)
         out += struct.pack("<Q", len(name)) + name.encode() + struct.pack("<I", vtype) + payload
     data, infos = bytearray(), []
     for name, (ggml_type, t) in tensors.items():
@@ -1130,6 +1104,23 @@ def test_eh_proj_column_split_keeps_whole_k_quant_blocks(tmp_path):
         assert np.array_equal(quants.dequantize(half.numpy(), GGMLQuantizationType.Q5_K).reshape(rows, -1), whole[:, start:stop])
     with pytest.raises(ValueError, match="multiple of 256"):
         matrix_columns(info, 0, 100)
+
+
+GGUF_TAPS = [("qwen4", None, True), ("qwen35", None, False), ("qwen4", False, False), ("qwen35", True, True)]
+
+
+@pytest.mark.parametrize("pre, env, tap", GGUF_TAPS, ids=["qwen4", "qwen3.8", "qwen4-env-0", "qwen3.8-env-1"])
+def test_dflash_tap_follows_the_model_the_gguf_vocabulary_names(tmp_path, monkeypatch, pre, env, tap):
+    """A qwen4exp GGUF with Qwen4's vocabulary (pre qwen4) taps DFlash features through the attention mix like a qwen4_moe config,
+    Qwen3.8-Flash-Next's (pre qwen35) through the mean; FREETOKEN_DFLASH_TAP_VIA_ATTN_MIX overrides both. The qwen4 case is red while every file reads as qwen4_exp."""
+    from freetoken.env import ENV
+    from freetoken.models.qwen4_exp.gguf import parse_gguf_config
+    from freetoken.utils import cached_load_hf_config
+
+    monkeypatch.setattr(ENV.DFLASH_TAP_VIA_ATTN_MIX, "value", env)
+    kv = {**_g_metadata(nextn=False), "tokenizer.ggml.pre": pre}
+    path = _g_write(tmp_path / "m.gguf", kv, _g_layout(_g_trunk(seed=17), merged=True, mix="bf16"))
+    assert parse_gguf_config(cached_load_hf_config(path)).qwen4_args.dflash_tap_via_attn_mix is tap
 
 
 # words that are one vocabulary token (where ignore_merges shows), CJK, decomposed accents, digit runs, whitespace runs

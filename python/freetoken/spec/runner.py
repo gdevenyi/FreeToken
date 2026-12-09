@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from freetoken.distributed import DistributedCommunicator
+from freetoken.distributed import get_parallel
 from freetoken.engine.spec_protocol import SpecForwardOutput
 
 from .proposer import DraftContext, Proposer, SpecProposal
@@ -43,7 +43,7 @@ class SpecRunner:
         self.device = engine.device
         self.k = config.speculative_num_steps
         self._tp_info = config.tp_info
-        self._comm = DistributedCommunicator() if self._tp_info.size > 1 else None
+        self._comm = get_parallel().tp if self._tp_info.size > 1 else None
         self.proposer = proposer_class(config)(config, engine.model)
         self.radix_lookahead = self.proposer.radix_lookahead
         self.engine = None

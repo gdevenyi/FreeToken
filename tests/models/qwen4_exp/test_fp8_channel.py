@@ -16,15 +16,25 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import freetoken.distributed.info as dist_info
+import freetoken.distributed.plan as dist_plan
 import pytest
 import torch
-from freetoken.distributed import DistributedInfo
+from freetoken.distributed import DistributedInfo, ParallelGroup, ParallelState
 from freetoken.models.qwen4_exp.weight import _fp8_dense, _quantize_per_tensor, _shard
 
 from .common import requires_cuda
 
 E4M3_MAX = 448.0
 FP8 = torch.float8_e4m3fn
+
+
+def _set_tp(monkeypatch, rank: int, size: int) -> None:
+    monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, size))
+    monkeypatch.setattr(
+        dist_plan,
+        "_PARALLEL_STATE",
+        ParallelState(tp=ParallelGroup(rank, size), uses_shard_specs=False),
+    )
 
 
 def _old_per_tensor(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -501,7 +511,7 @@ def test_fp8_lm_head_keep_rows_channel_tp1_and_tp2(monkeypatch):
     full8, full_s = _quantize_rows_cpu(full)
     ids = torch.tensor([3, 129, 130, 200, 259])
 
-    monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(0, 1))
+    _set_tp(monkeypatch, 0, 1)
     h1 = Fp8ParallelLMHead(vocab, hidden, channel=True)
     h1.weight, h1.weight_scale = full8, full_s
     h1.keep_rows(ids, None)
@@ -512,14 +522,14 @@ def test_fp8_lm_head_keep_rows_channel_tp1_and_tp2(monkeypatch):
 
     heads, partials = [], []
     for rank in range(2):
-        monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, 2))
+        _set_tp(monkeypatch, rank, 2)
         h = Fp8ParallelLMHead(vocab, hidden, channel=True)
         lo = rank * 130
         h.weight, h.weight_scale = (
             full8[lo : lo + 130].clone(),
             full_s[lo : lo + 130].clone(),
         )
-        h._comm = SimpleNamespace(
+        h._group = SimpleNamespace(
             all_reduce=lambda x, p=partials: (p.append(x.clone()), x)[1]
         )
         h.keep_rows(ids, None)
@@ -529,7 +539,7 @@ def test_fp8_lm_head_keep_rows_channel_tp1_and_tp2(monkeypatch):
     summed = [partials[i] + partials[n + i] for i in range(n)]
     for h in heads:
         it = iter(summed)
-        h._comm = SimpleNamespace(all_reduce=lambda _x, it=it: next(it).clone())
+        h._group = SimpleNamespace(all_reduce=lambda _x, it=it: next(it).clone())
         h.keep_rows(ids, None)
         kept, padded = h.kept_rows
         assert (
@@ -655,7 +665,7 @@ def test_mtp_draft_loads_channel_scales_across_tp(tmp_path, monkeypatch, tp_size
                 ), key
             return
         for rank in range(tp_size):
-            monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, tp_size))
+            _set_tp(monkeypatch, rank, tp_size)
             draft = Qwen4ExpMTPDraft.load(
                 mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16
             )

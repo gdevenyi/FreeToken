@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from freetoken.core import get_global_ctx
-from freetoken.distributed import DistributedCommunicator, get_tp_info
+from freetoken.distributed import get_parallel, get_tp_info
 from freetoken.kernel.triton.moe_shared_gate import (
     shared_gate_mul_add,
     shared_gate_sigmoid,
@@ -70,7 +70,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         self, config: ModelConfig, layer_id: int | None = None, *, prefix: str = ""
     ) -> None:
         super().__init__(config, layer_id=layer_id, prefix=prefix)
-        self._comm = DistributedCommunicator()
+        self._comm = get_parallel().tp
         self._tp_size = get_tp_info().size
         self._aux_events = (
             (torch.cuda.Event(), torch.cuda.Event())
@@ -90,7 +90,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
 
         Under TP>1 with offloaded experts and a row-parallel bf16 shared expert, both branches
         produce partial sums, so they are combined before a single all-reduce and returned as a
-        materialized tensor (which GatedResidual.combine_norm accepts directly).
+        materialized tensor (which GatedResidual.mix accepts directly).
         """
         num_tokens, hidden_dim = hidden_states.shape
         x = hidden_states.view(-1, hidden_dim)

@@ -340,6 +340,11 @@ def test_non_finite_argument_text_stays_a_string(
                 "<|start|>assistant<|channel|>commentary to=functions.get_weather "
                 "<|constrain|>json<|message|>" + json.dumps({"x": raw}) + "<|end|>"
             ),
+            "inkling2": (
+                "<|content_invoke_tool_json|>"
+                + json.dumps({"name": "get_weather", "args": {"x": raw}})
+                + "<|end_message|>"
+            ),
         }
     )
     blocks["gpt-oss"] = blocks["gpt_oss"]
@@ -457,6 +462,18 @@ def test_non_finite_json_stream_keeps_following_valid_call(
     )
     assert parser.finish_stream() == ""
     assert "function.arguments" in caplog.text
+
+
+def test_qwen4_opens_a_call_only_on_tool_call():
+    text = "<function=read>\n<parameter=filePath>\n/a\n</parameter>\n</function>\n"
+    result = FunctionCallParser(
+        OPENCODE_TOOLS, tool_call_parser="qwen4"
+    ).parse_non_stream(text)
+    assert result.calls == []
+    _, calls = _feed(
+        FunctionCallParser(OPENCODE_TOOLS, tool_call_parser="qwen4"), list(text)
+    )
+    assert calls == []
 
 
 # --------------------------------------------------------------------------- #
@@ -806,6 +823,12 @@ class TestRippleDetector(_DetectorContract):
     parser_name = "ricursive"
     block = '<tool_call>{"name": "read", "arguments": {"filePath": "/tmp/test_calc.py"}}</tool_call>'
     truncate_before = "</tool_call>"
+
+
+class TestInkling2Detector(_DetectorContract):
+    parser_name = "inkling2"
+    block = '<|content_invoke_tool_json|>{"name":"read","args":{"filePath":"/tmp/test_calc.py"}}<|end_message|>'
+    truncate_before = "<|end_message|>"
 
 
 def test_contract_classes_cover_every_concrete_detector():

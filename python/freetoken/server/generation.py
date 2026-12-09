@@ -618,10 +618,12 @@ async def send_new_request(state: Any, uid: int, msg: TokenizeMsg) -> None:
         await state.send_one(msg)
     # RecursionError: serialize_type on client JSON nested too deep (measured at 500 lists)
     except (OverflowError, ValueError, TypeError, RecursionError) as exc:
-        state.forget_unsent_user(uid)
+        if hasattr(state, "forget_unsent_user"):
+            state.forget_unsent_user(uid)
         raise GenerationError(f"request cannot be encoded: {exc}") from exc
     except BaseException:
-        state.forget_unsent_user(uid)
+        if hasattr(state, "forget_unsent_user"):
+            state.forget_unsent_user(uid)
         raise
 
 

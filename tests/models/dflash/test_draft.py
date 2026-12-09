@@ -692,10 +692,22 @@ class _Comm:
         return [(op, tuple(t.shape), t.dtype) for op, t in self.calls]
 
 
-def _use(monkeypatch, comm: _Comm) -> _Comm:
-    from freetoken.distributed import DistributedCommunicator
+class _ActiveComm:
+    """Mutable proxy bound into test ParallelGroups so later ``_use(...)`` calls redirect collectives."""
 
-    monkeypatch.setattr(DistributedCommunicator, "plugins", [comm])
+    current: _Comm | None = None
+
+    def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
+        assert self.current is not None
+        return self.current.all_reduce(x)
+
+    def all_gather(self, x: torch.Tensor) -> torch.Tensor:
+        assert self.current is not None
+        return self.current.all_gather(x)
+
+
+def _use(monkeypatch, comm: _Comm) -> _Comm:
+    monkeypatch.setattr(_ActiveComm, "current", comm)
     return comm
 
 
@@ -768,7 +780,8 @@ def _load_rank(
 ):
     """The draft as TP rank ``rank`` of ``size`` loads it, beside the target's embedding and head sharded by vocab rows."""
     import freetoken.distributed.info as dist_info
-    from freetoken.distributed import DistributedInfo
+    import freetoken.distributed.plan as dist_plan
+    from freetoken.distributed import DistributedInfo, ParallelGroup, ParallelState
     from freetoken.layers import ParallelLMHead, VocabParallelEmbedding
     from freetoken.layers.quantization import finalize_quant
     from freetoken.models.dflash import DFlash2DraftModel, parse_config
@@ -776,6 +789,14 @@ def _load_rank(
     from freetoken.utils import cached_load_hf_config, torch_dtype
 
     monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, size))
+    monkeypatch.setattr(
+        dist_plan,
+        "_PARALLEL_STATE",
+        ParallelState(
+            tp=ParallelGroup(rank, size, impl=_ActiveComm()),
+            uses_shard_specs=False,
+        ),
+    )
     with torch.device("meta"), torch_dtype(torch.bfloat16):
         embed, head = VocabParallelEmbedding(VOCAB, H), ParallelLMHead(VOCAB, H)
     for op, name, key in (
@@ -824,9 +845,19 @@ def _config(path: str, tp: int, rank: int = 0) -> SimpleNamespace:
 
 def _proposer(monkeypatch, path: str, draft, rank: int):
     """DFlashProposer as TP rank ``rank`` of 2 builds it around ``draft``: its constructor needs a GPU only for the draft load, which hands back ``draft``."""
+    import freetoken.distributed.plan as dist_plan
+    from freetoken.distributed import ParallelGroup, ParallelState
     from freetoken.models.dflash import DFlash2DraftModel
     from freetoken.spec.dflash.proposer import DFlashProposer
 
+    monkeypatch.setattr(
+        dist_plan,
+        "_PARALLEL_STATE",
+        ParallelState(
+            tp=ParallelGroup(rank, 2, impl=_ActiveComm()),
+            uses_shard_specs=False,
+        ),
+    )
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(DFlash2DraftModel, "load", lambda *args: draft)
     return DFlashProposer(_config(path, 2, rank), None)

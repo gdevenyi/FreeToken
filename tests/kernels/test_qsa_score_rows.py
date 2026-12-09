@@ -67,15 +67,16 @@ def _case(lengths, rows_per_req, seed, with_invalid=False):
 
 def _run_both(case, start, end, rows_per_tile):
     from freetoken.kernel.triton.qsa import (
-        qsa_block_topk,
         qsa_mqa_paged,
         qsa_mqa_paged_rows,
         qsa_score_tile_map,
+        qsa_select,
     )
 
     q, cache, table, t2r, pos, seq, qo, columns = case
     sl = slice(start, end)
     n = end - start
+    out_w = TOPK * RATIO + RATIO - 1
     out = []
     for rows_kernel in (False, True):
         logits = torch.full(
@@ -101,9 +102,20 @@ def _run_both(case, start, end, rows_per_tile):
             qsa_mqa_paged(
                 q[sl], cache, table, t2r[sl], pos[sl], seq, RATIO, logits, visible
             )
-        blocks = torch.empty((n, TOPK), dtype=torch.int32, device=q.device)
-        qsa_block_topk(logits.clone(), visible, blocks)
-        out.append((logits, visible, blocks))
+        selected = torch.empty((n, out_w), dtype=torch.int32, device=q.device)
+        qsa_select(
+            logits,
+            table,
+            t2r[sl],
+            pos[sl],
+            seq,
+            cache.shape[0],
+            CMP_PAGE,
+            RATIO,
+            TOPK * RATIO,
+            selected,
+        )
+        out.append((logits, visible, selected))
     return out
 
 

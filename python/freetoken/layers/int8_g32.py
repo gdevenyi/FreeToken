@@ -22,7 +22,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from freetoken.distributed import DistributedCommunicator, get_tp_info
+from freetoken.distributed import get_parallel, get_tp_info
 from freetoken.models.config import verify_invariant_enabled
 from freetoken.utils import div_even, init_logger
 
@@ -455,7 +455,7 @@ class Int8G32Linear(BaseOP):
         self._marlin_checked = False
         self._act_dtype = torch.get_default_dtype()
         self._comm = (
-            DistributedCommunicator() if all_reduce and get_tp_info().size > 1 else None
+            get_parallel().tp if all_reduce and get_tp_info().size > 1 else None
         )
 
     def input_format(self, _x: torch.Tensor) -> str | None:
@@ -647,8 +647,8 @@ class Int8G32ParallelLMHead(ParallelLMHead):
                 scales[in_shard] = self.weight_scale.index_select(0, local_ids).to(
                     torch.float32
                 )
-            codes = self._comm.all_reduce(codes)
-            scales = self._comm.all_reduce(scales)
+            codes = self._group.all_reduce(codes)
+            scales = self._group.all_reduce(scales)
             head.weight = codes.to(torch.int8)
             head.weight_scale = scales.to(torch.float16)
         self.kept_rows = head, ids

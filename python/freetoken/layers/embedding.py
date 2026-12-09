@@ -1,14 +1,20 @@
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, Iterator
 
 import torch
 
 from freetoken.core import get_global_ctx
-from freetoken.distributed import DistributedCommunicator, get_tp_info
+from freetoken.distributed import (
+    SINGLE_GROUP,
+    ParallelGroup,
+    ShardSpec,
+    get_parallel,
+)
 from freetoken.utils import div_ceil, init_logger, nvtx_annotate
 
 from .base import BaseOP
+from .linear import _register_split
 from .quantization import LayerKind, QuantConfig, quant_method_for
 
 logger = init_logger(__name__)
@@ -32,12 +38,16 @@ class VocabParallelEmbedding(BaseOP):
     ):
         super().__init__()
         if tp_size is None:
-            tp_info = get_tp_info()
-            tp_rank = tp_info.rank
-            self.tp_size = tp_info.size
+            group = get_parallel().tp
+            self._group = group
+            tp_rank = group.rank
+            self.tp_size = group.size
         else:
             self.tp_size = tp_size
             tp_rank = 0 if tp_rank is None else tp_rank
+            self._group = (
+                SINGLE_GROUP if tp_size == 1 else ParallelGroup(tp_rank, tp_size)
+            )
         self.num_embeddings = num_embeddings
         self.num_embeddings_tp = div_ceil(num_embeddings, self.tp_size)
         start_idx = self.num_embeddings_tp * tp_rank
@@ -50,19 +60,18 @@ class VocabParallelEmbedding(BaseOP):
         if self.quant_layer_kind is LayerKind.EMBEDDING:
             self.quant_method = quant_method_for(quant_config, self, prefix)
             self.quant_method.create_weights(self)
+            self.register_shard("weight", ShardSpec(0))
         # Gemma scales embeddings by sqrt(hidden_size). The scale is materialized in
         # the weight dtype (bf16) to match HF, which downcasts the scalar. The GPU
         # scalar is built lazily (model __init__ runs on the meta device) and cached
         # so it is not reallocated inside a captured CUDA graph.
         self._embed_scale = embed_scale
         self._embed_scale_t: torch.Tensor | None = None
-        self._comm = DistributedCommunicator()
 
     @nvtx_annotate("Embedding")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = self.quant_method.embed(self, x)
-        if self.tp_size > 1:
-            y = self._comm.all_reduce(y)
+        y = self._group.all_reduce(y)
         if self._embed_scale is not None:
             if self._embed_scale_t is None:
                 self._embed_scale_t = torch.tensor(
@@ -91,15 +100,22 @@ class ParallelLMHead(VocabParallelEmbedding):
         tp_size: int | None = None,
         tp_rank: int | None = None,
     ):
-        super().__init__(num_embeddings, embedding_dim, tp_size=tp_size, tp_rank=tp_rank)
+        super().__init__(
+            num_embeddings, embedding_dim, tp_size=tp_size, tp_rank=tp_rank
+        )
         self.has_bias = bias
         self.prefix = prefix
         self.tied_embedding = tied_embedding
         assert (tied_embedding is not None) == tie_word_embeddings
         if tied_embedding is not None and tied_embedding.quant_method.online:
             # the head multiplies by the whole table every step, which an online table would decode in full each time
-            logger.info("--online-quant leaves %s as stored: the LM head is tied to it", tied_embedding.prefix)
-            tied_embedding.quant_method = quant_method_for(None, tied_embedding, tied_embedding.prefix)
+            logger.info(
+                "--online-quant leaves %s as stored: the LM head is tied to it",
+                tied_embedding.prefix,
+            )
+            tied_embedding.quant_method = quant_method_for(
+                None, tied_embedding, tied_embedding.prefix
+            )
             tied_embedding.quant_method.create_weights(tied_embedding)
         self.in_features = embedding_dim
         self.out_features = self.num_embeddings_tp
@@ -108,6 +124,8 @@ class ParallelLMHead(VocabParallelEmbedding):
             self.quant_method = quant_method_for(quant_config, self, prefix)
             self.quant_method.create_weights(self)
         self.bias = torch.empty(self.num_embeddings_tp) if bias else None
+        if tied_embedding is None:
+            _register_split(self, 0, num_embeddings, self._group)
         # set by keep_rows: a head over a subset of the rows, and the token id of each of its rows
         self.kept_rows: tuple[ParallelLMHead, torch.Tensor] | None = None
 
@@ -147,7 +165,8 @@ class ParallelLMHead(VocabParallelEmbedding):
             elif (
                 want.shape[0] >= rows
                 and have.shape[1:] == want.shape[1:]
-                and have.shape[0] - want.shape[0] in (count - rows, self.num_embeddings_tp - rows)
+                and have.shape[0] - want.shape[0]
+                in (count - rows, self.num_embeddings_tp - rows)
             ):
                 if self.tp_size == 1:
                     kept = have.index_select(0, ids)
@@ -158,14 +177,18 @@ class ParallelLMHead(VocabParallelEmbedding):
                     if local_ids.numel():
                         kept[in_shard] = have.index_select(0, local_ids)
                     if kept.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-                        self._comm.all_reduce(kept.view(torch.uint8))
+                        self._group.all_reduce(kept.view(torch.uint8))
                     else:
-                        kept = self._comm.all_reduce(kept)
+                        kept = self._group.all_reduce(kept)
                 if want.shape[0] > rows:
                     # ggml's kernels read past the last row and need zeros there
-                    kept = torch.cat([kept, kept.new_zeros(want.shape[0] - rows, *kept.shape[1:])])
+                    kept = torch.cat(
+                        [kept, kept.new_zeros(want.shape[0] - rows, *kept.shape[1:])]
+                    )
             else:
-                raise NotImplementedError(f"{self.prefix}.{name} is not stored by row (shape {list(have.shape)}), so the head cannot keep a subset of its rows")
+                raise NotImplementedError(
+                    f"{self.prefix}.{name} is not stored by row (shape {list(have.shape)}), so the head cannot keep a subset of its rows"
+                )
             setattr(head, name, kept)
         self.kept_rows = head, ids
 
@@ -177,7 +200,9 @@ class ParallelLMHead(VocabParallelEmbedding):
         _internal: bool = False,
     ) -> None:
         if not self.tied_embedding:
-            return super().load_state_dict(state_dict, prefix=prefix, _internal=_internal)
+            return super().load_state_dict(
+                state_dict, prefix=prefix, _internal=_internal
+            )
         else:
             # pop the lm_head.weights and lm_head.bias if they exist
             possible_weight = f"{prefix}.weight"
@@ -187,15 +212,12 @@ class ParallelLMHead(VocabParallelEmbedding):
             if possible_bias in state_dict:
                 state_dict.pop(possible_bias)
 
-    def state_dict(
-        self,
-        *,
-        prefix: str = "",
-        result: Dict[str, torch.Tensor] | None = None,
-    ) -> Dict[str, torch.Tensor]:
+    def _iter_tensors(
+        self, prefix: str = ""
+    ) -> Iterator[tuple[str, BaseOP, str, torch.Tensor]]:
+        # a tied head lists no tensors: its weight is the embedding's, keyed there
         if not self.tied_embedding:
-            return super().state_dict(prefix=prefix, result=result)
-        return {} if result is None else result
+            yield from super()._iter_tensors(prefix)
 
     @nvtx_annotate("LMHead")
     def forward(self, x: torch.Tensor, *, export_hidden: bool = True) -> torch.Tensor:
@@ -206,7 +228,9 @@ class ParallelLMHead(VocabParallelEmbedding):
         if export_hidden and (features := batch.features) is not None:
             features.final_hidden(x)
         if batch.is_prefill:
-            if getattr(batch, "kld", None) is not None:  # --enable-kld-endpoint: score every row, then serve the last as usual
+            if (
+                getattr(batch, "kld", None) is not None
+            ):  # --enable-kld-endpoint: score every row, then serve the last as usual
                 batch.kld.consume(x, self.logits)
             indices = batch.attn_metadata.get_last_indices(bs)
             x = x[indices].contiguous()
@@ -216,7 +240,9 @@ class ParallelLMHead(VocabParallelEmbedding):
     def _local_logits(self, x: torch.Tensor) -> torch.Tensor:
         """The local vocab-shard GEMM; the seam a quantized head overrides."""
         if self.tied_embedding is not None:
-            return self.tied_embedding.quant_method.logits(self.tied_embedding, x, self.bias)
+            return self.tied_embedding.quant_method.logits(
+                self.tied_embedding, x, self.bias
+            )
         return self.quant_method.apply(self, x)
 
     def logits(self, x: torch.Tensor) -> torch.Tensor:
@@ -225,7 +251,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         if self.tp_size == 1:
             return logits
         input_shape = logits.shape
-        output_tensor = self._comm.all_gather(logits)
+        output_tensor = self._group.all_gather(logits)
 
         # keyed on rows, not batch size: a verify batch has several rows per request
         if input_shape[0] == 1:
@@ -233,5 +259,7 @@ class ParallelLMHead(VocabParallelEmbedding):
 
         output_tensor = output_tensor.view((self.tp_size,) + input_shape)
         output_tensor = output_tensor.permute(1, 0, 2).contiguous()
-        output_tensor = output_tensor.reshape(input_shape[:1] + (self.tp_size * input_shape[1],))
+        output_tensor = output_tensor.reshape(
+            input_shape[:1] + (self.tp_size * input_shape[1],)
+        )
         return output_tensor[:, : self.num_embeddings]

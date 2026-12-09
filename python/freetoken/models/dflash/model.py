@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import torch
 
-from freetoken.distributed import DistributedCommunicator, get_tp_info
+from freetoken.distributed import get_parallel, get_tp_info
 from freetoken.kernel.backend import is_flashinfer_installed
 from freetoken.kernel.triton.dflash import (
     grouped_conv,
@@ -287,7 +287,7 @@ class DFlash2DraftModel(BaseOP):
         # the target's own modules; underscore names keep them out of this module's state dict
         self._embed_tokens = target_model.model.embed_tokens
         self._lm_head = target_model.lm_head
-        self._comm = DistributedCommunicator()
+        self._comm = get_parallel().tp
         if is_flashinfer_installed():
             from flashinfer import top_k
 

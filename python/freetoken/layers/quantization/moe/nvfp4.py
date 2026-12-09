@@ -40,6 +40,7 @@ from .base import (
     global_rows,
     limit_or_inf,
 )
+from .shard import COLS, GATE_UP_ROWS, REPLICATE, IntermediateAxis
 
 logger = init_logger(__name__)
 
@@ -54,6 +55,7 @@ class TritonNvfp4MoEKernel(MoEKernel):
     name = "triton"
     cpu_format = "nvfp4"
     supports_inactive_slots = True
+    shards = True
 
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
         # tp_ok: nvfp4_banks._tp_shard slices the pieces per rank, the banks use cfg.local_intermediate and the
@@ -65,6 +67,16 @@ class TritonNvfp4MoEKernel(MoEKernel):
             return reason
         reason = gated_epilogue_reason(cfg)
         return f"triton nvfp4 MoE kernel: {reason}" if reason else None
+
+    def bank_axes(self, cfg: MoEConfig) -> dict[str, IntermediateAxis]:
+        return {
+            "gate_up": GATE_UP_ROWS,
+            "gate_up_scale": GATE_UP_ROWS,
+            "gate_up_global": GATE_UP_ROWS,
+            "down": COLS,
+            "down_scale": COLS,
+            "down_global": REPLICATE,
+        }
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
         i, h = cfg.local_intermediate, cfg.hidden
@@ -159,6 +171,13 @@ class W4a4Nvfp4MoEKernel(TritonNvfp4MoEKernel):
             and torch.cuda.is_available()
             and nvfp4_moe.w4a4_available(torch.cuda.current_device())
         )
+
+    def bank_axes(self, cfg: MoEConfig) -> dict[str, IntermediateAxis]:
+        return {
+            **super().bank_axes(cfg),
+            "gate_up_alpha": REPLICATE,
+            "down_alpha": REPLICATE,
+        }
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
         return {

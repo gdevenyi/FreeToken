@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from freetoken.attention.linear import gdn_slot
-from freetoken.distributed import DistributedCommunicator
+from freetoken.distributed import get_parallel
 from freetoken.engine.sample import (
     _DRAFT_SEED_DOMAIN,
     make_device_tensor,
@@ -264,7 +264,7 @@ class DFlashProposer(Proposer):
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.dtype = config.dtype
         self._tp_info = config.tp_info
-        self._comm = DistributedCommunicator() if self._tp_info.size > 1 else None
+        self._comm = get_parallel().tp if self._tp_info.size > 1 else None
         module, name = _draft_entry(config)
         path = config.speculative_draft_model_path
         self.draft_config = c = self._draft_config(config)

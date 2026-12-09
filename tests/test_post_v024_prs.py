@@ -796,20 +796,32 @@ def test_side_stream_qsa_select_attend_graph_parity(monkeypatch):
     class _FakeBackend:
         supports_fused_output_gate = True
 
-        def qsa_select(self, index, layer_id, batch):
-            seen_streams["select"] = torch.cuda.current_stream(dev).cuda_stream
-            return (index * 2.0).to(torch.int32)
+        def __init__(self) -> None:
+            self._last_index = None
 
-        def qsa_attend(self, q, k, v, indices, layer_id, batch, *, output_gate=None):
+        def qsa_plan(self, layer_id, batch):
+            seen_streams["plan"] = torch.cuda.current_stream(dev).cuda_stream
+
+        def qsa_prepare(self, attn_in, index, layer_id, batch):
+            seen_streams["prepare"] = torch.cuda.current_stream(dev).cuda_stream
+            self._last_index = index
+            qg = attn_in.qkv[:, : nq * hd * 2].view(-1, nq, hd * 2)
+            q = qg[..., :hd].contiguous()
+            gate = qg[..., hd:].reshape(-1, nq * hd).contiguous()
+            return q, gate
+
+        def qsa_select(self, layer_id, batch):
+            seen_streams["select"] = torch.cuda.current_stream(dev).cuda_stream
+            return (self._last_index * 2.0).to(torch.int32)
+
+        def qsa_attend(self, q, indices, layer_id, batch, *, output_gate=None):
             seen_streams["attend"] = torch.cuda.current_stream(dev).cuda_stream
             assert output_gate is not None
             return (q + indices.to(q.dtype).unsqueeze(-1)) * torch.sigmoid(output_gate)
 
-        def qsa_forward(self, q, k, v, index, layer_id, batch, *, output_gate=None):
-            idx = self.qsa_select(index, layer_id, batch)
-            return self.qsa_attend(
-                q, k, v, idx, layer_id, batch, output_gate=output_gate
-            )
+    def _indexer_forward(x):
+        seen_streams["indexer"] = torch.cuda.current_stream(dev).cuda_stream
+        return x[:, :nq]
 
     attn = object.__new__(Qwen4ExpAttention)
     attn.layer_id = 3
@@ -821,10 +833,9 @@ def test_side_stream_qsa_select_attend_graph_parity(monkeypatch):
     attn._qkv_split = [nq * hd * 2, nkv * hd, nkv * hd]
     attn.qkv_proj = SimpleNamespace(forward=lambda x: x @ w_qkv.t())
     attn.o_proj = SimpleNamespace(forward=lambda x: x @ w_o.t())
-    attn.q_norm = SimpleNamespace(forward_inplace=lambda x: x)
-    attn.k_norm = SimpleNamespace(forward_inplace=lambda x: x)
-    attn.rotary = SimpleNamespace(forward=lambda pos, q, k: (q, k))
-    attn.indexer = SimpleNamespace(forward=lambda x: x[:, :nq])
+    attn.q_norm = SimpleNamespace(weight=torch.zeros(hd, device=dev), eps=1e-6)
+    attn.k_norm = SimpleNamespace(weight=torch.zeros(hd, device=dev), eps=1e-6)
+    attn.indexer = SimpleNamespace(forward=_indexer_forward)
 
     batch = SimpleNamespace(get_attn_positions=lambda: torch.arange(t, device=dev))
     ctx = core.Context(page_size=64)
@@ -843,7 +854,7 @@ def test_side_stream_qsa_select_attend_graph_parity(monkeypatch):
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g, stream=cap_stream):
         buf_y = attn.forward(buf_x, batch)
-    assert seen_streams["select"] == side_stream(dev).cuda_stream
+    assert seen_streams["indexer"] == side_stream(dev).cuda_stream
     assert seen_streams["attend"] == cap_stream.cuda_stream
 
     buf_x.copy_(x)

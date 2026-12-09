@@ -421,7 +421,8 @@ def test_lm_head_hook_scores_full_vocab_rows_and_serves_the_last_row(
     """ParallelLMHead.forward on a prefill: the capture sees the all-gathered full-vocab logits of every
     scored row (equal to one unsharded head), and the served last-row logits do not change."""
     import freetoken.distributed.info as dist_info
-    from freetoken.distributed import DistributedInfo
+    import freetoken.distributed.plan as dist_plan
+    from freetoken.distributed import DistributedInfo, ParallelGroup, ParallelState
     from freetoken.layers import ParallelLMHead
     from freetoken.layers import embedding as emb
     from freetoken.models.loader import shard_tensor
@@ -434,6 +435,11 @@ def test_lm_head_hook_scores_full_vocab_rows_and_serves_the_last_row(
     heads = []
     for rank in range(tp):
         monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, tp))
+        monkeypatch.setattr(
+            dist_plan,
+            "_PARALLEL_STATE",
+            ParallelState(tp=ParallelGroup(rank, tp), uses_shard_specs=False),
+        )
         h = ParallelLMHead(vocab, hidden, prefix="lm_head")
         shard = (
             shard_tensor(
@@ -451,7 +457,7 @@ def test_lm_head_hook_scores_full_vocab_rows_and_serves_the_last_row(
         h._local_logits = lambda rows, h=h: (
             setattr(h, "last_x", rows) or h.shard_logits(rows)
         )
-        h._comm = _GatherComm(heads, rank)
+        h._group = _GatherComm(heads, rank)
     want = kld.row_stats(
         x[base.first : n_ctx - 1] @ w.T,
         torch.from_numpy(base.rows(0).view(np.int16)),

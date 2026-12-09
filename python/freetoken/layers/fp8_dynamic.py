@@ -24,7 +24,7 @@ import torch
 import triton
 import triton.language as tl
 
-from freetoken.distributed import DistributedCommunicator, get_tp_info
+from freetoken.distributed import get_parallel, get_tp_info
 from freetoken.kernel.triton.e4m3_compat import f32_to_e4m3
 from freetoken.utils import div_even
 
@@ -293,7 +293,7 @@ class Fp8DynamicLinear(BaseOP):
             (local_osize,) if channel else (), dtype=torch.float32
         )
         self._comm = (
-            DistributedCommunicator() if all_reduce and get_tp_info().size > 1 else None
+            get_parallel().tp if all_reduce and get_tp_info().size > 1 else None
         )
 
     def input_format(self, _x: torch.Tensor) -> str | None:
@@ -392,7 +392,7 @@ class Fp8ParallelLMHead(ParallelLMHead):
                     self.weight.index_select(0, local_ids).to(torch.float32)
                     * self.weight_scale
                 ).to(torch.bfloat16)
-            kept_bf16 = self._comm.all_reduce(kept_bf16)
+            kept_bf16 = self._group.all_reduce(kept_bf16)
             w_f32 = kept_bf16.to(torch.float32)
             scale = (w_f32.abs().amax() / E4M3_MAX).clamp_min(1e-12)
             head.weight = (w_f32 / scale).clamp_(-E4M3_MAX, E4M3_MAX).to(FP8)
@@ -418,8 +418,8 @@ class Fp8ParallelLMHead(ParallelLMHead):
         if local_ids.numel():
             codes[in_shard] = self.weight.index_select(0, local_ids).to(torch.bfloat16)
             scales[in_shard] = self.weight_scale.index_select(0, local_ids)
-        codes = self._comm.all_reduce(codes)
-        scales = self._comm.all_reduce(scales)
+        codes = self._group.all_reduce(codes)
+        scales = self._group.all_reduce(scales)
         head.weight = codes.to(FP8)
         head.weight_scale = scales
 

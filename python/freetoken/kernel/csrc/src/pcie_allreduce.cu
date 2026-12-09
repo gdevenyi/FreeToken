@@ -12,7 +12,7 @@
 // shared mapped Signal structures, with zero host synchronization or dynamic queries.
 
 #include <freetoken/tensor.h>
-#include <freetoken/utils.cuh>
+#include <freetoken/launch.h>
 #include <freetoken/utils.h>
 
 #include <cuda_bf16.h>

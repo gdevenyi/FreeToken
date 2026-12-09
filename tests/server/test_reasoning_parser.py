@@ -392,6 +392,13 @@ class TestQwen4ReasoningParser(_ReasoningContract):
     closer = "</think>"
 
 
+class TestInkling2ReasoningParser(_ReasoningContract):
+    name = "inkling2"
+    opener = "<|message_model|><|content_thinking|>"
+    closer = "<|end_message|>"
+    content_opener = "<|message_model|><|content_text|>"
+
+
 def test_contract_classes_cover_every_reasoning_detector():
     covered = {
         type(cls().parser().detector) for cls in _ReasoningContract.__subclasses__()

@@ -1,4 +1,4 @@
-"""NVFP4 W4A16 MoE prefill GEMM for sm_89 (Ada Lovelace / RTX 40xx / L4 / RTX 6000 Ada).
+"""NVFP4 W4A16 MoE prefill GEMM for sm_89 (Ada Lovelace / RTX 40xx / L4).
 
 Uses ampere.async_copy (cp.async) multi-stage SMEM rings for activations, packed weights and scales,
 in-register e2m1 -> bf16 dequantization (fma.rn.bf16x2 + 4-lane butterfly shuffle transpose) directly
@@ -8,7 +8,7 @@ into DotOperandLayout(0, mma_v2, 2) with no decoded-weight SMEM staging, and amp
 from __future__ import annotations
 
 import functools
-from typing import Any
+from typing import Any, Dict
 
 import torch
 import triton
@@ -72,9 +72,7 @@ def _unpack_bf16x2(w):
 def _mma_and_decode_layouts(bn: int, num_warps: int, mma_warps_n: int):
     """Build mma_v2 layout and zero-SMEM register layouts for one 32-K slice (4 uint32 words, 2 uint8 scales)."""
     wm = num_warps // mma_warps_n
-    mma = gl.NVMMADistributedLayout(
-        version=[2, 0], warps_per_cta=[mma_warps_n, wm], instr_shape=[16, 8]
-    )
+    mma = gl.NVMMADistributedLayout(version=[2, 0], warps_per_cta=[mma_warps_n, wm], instr_shape=[16, 8])
 
     def bits(n: int) -> int:
         return n.bit_length() - 1
@@ -82,9 +80,7 @@ def _mma_and_decode_layouts(bn: int, num_warps: int, mma_warps_n: int):
     # Warp bases matching NVMMADistributedLayout([mma_warps_n, wm]): low warp bits are wm (broadcast on N), high are wn
     warp_n = [[0, 0]] * bits(wm) + [[16 << i, 0] for i in range(bits(mma_warps_n))]
     row_cover = 16 * mma_warps_n
-    reg_n = [[8, 0]] + [
-        [row_cover << i, 0] for i in range(max(0, bits(bn) - bits(row_cover)))
-    ]
+    reg_n = [[8, 0]] + [[row_cover << i, 0] for i in range(max(0, bits(bn) - bits(row_cover)))]
 
     # Packed weight layout [BN, 2, 2] int32 for 32 K elements: dim 1 is scale (0..1), dim 2 is word in scale (0..1)
     # lid 0..3 -> (scale, word_in_scale) = word 0..3; gid 0..7 -> row 0..7
@@ -95,9 +91,7 @@ def _mma_and_decode_layouts(bn: int, num_warps: int, mma_warps_n: int):
     lw2 = gl.DistributedLinearLayout(
         reg_n,
         [[0, 1], [0, 2], [1, 0], [2, 0], [4, 0]],
-        warp_n,
-        [],
-        [bn, 4],
+        warp_n, [], [bn, 4],
     )
     # SliceLayout(2, lw3) lets expand_dims(s2, 2) broadcast cleanly to lw3 with zero overhead
     ls = gl.SliceLayout(2, lw3)
@@ -105,33 +99,15 @@ def _mma_and_decode_layouts(bn: int, num_warps: int, mma_warps_n: int):
     return mma, lw2, lw3, ls
 
 
-SCALE_SMEM_LAYOUT = gl.constexpr(
-    gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=8, rank=2)
-)
+SCALE_SMEM_LAYOUT = gl.constexpr(gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=8, rank=2))
 
 
 @gluon.jit
 def _prefill_nvfp4_moe_sm89_kernel(
-    a_ptr,
-    w_ptr,
-    scale_ptr,
-    global_ptr,
-    c_ptr,
-    topk_weights_ptr,
-    sorted_token_ids_ptr,
-    expert_ids_ptr,
-    num_tokens_post_padded_ptr,
-    N,
-    K,
-    EM,
-    num_valid_tokens,
-    n_rows,
-    kb16,
-    ks4,
-    stride_am,
-    stride_ge,
-    stride_cm,
-    stride_tw,
+    a_ptr, w_ptr, scale_ptr, global_ptr, c_ptr, topk_weights_ptr,
+    sorted_token_ids_ptr, expert_ids_ptr, num_tokens_post_padded_ptr,
+    N, K, EM, num_valid_tokens, n_rows, kb16, ks4,
+    stride_am, stride_ge, stride_cm, stride_tw,
     BLOCK_SIZE_M: gl.constexpr,
     BLOCK_SIZE_N: gl.constexpr,
     BLOCK_SIZE_K: gl.constexpr,
@@ -167,9 +143,7 @@ def _prefill_nvfp4_moe_sm89_kernel(
     x_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BM, BK], gl.bfloat16)
     w_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BN, KB], gl.uint8)
     w32_layout: gl.constexpr = gl.NVMMASharedLayout(
-        swizzle_byte_width=w_layout.swizzle_byte_width,
-        element_bitwidth=32,
-        rank=2,
+        swizzle_byte_width=w_layout.swizzle_byte_width, element_bitwidth=32, rank=2,
     )
     x_bufs = gl.allocate_shared_memory(gl.bfloat16, [STAGES, BM, BK], x_layout)
     w_bufs = gl.allocate_shared_memory(gl.uint8, [STAGES, BN, KB], w_layout)
@@ -178,18 +152,12 @@ def _prefill_nvfp4_moe_sm89_kernel(
 
     # cp.async layouts: 16-byte loads for x (8 bf16) and w (16 uint8); KS-byte (2/4/8) loads for scales
     x_k_threads: gl.constexpr = BK // 8
-    xl: gl.constexpr = gl.BlockedLayout(
-        [1, 8], [32 // x_k_threads, x_k_threads], [NW, 1], [1, 0]
-    )
+    xl: gl.constexpr = gl.BlockedLayout([1, 8], [32 // x_k_threads, x_k_threads], [NW, 1], [1, 0])
     w_k_threads: gl.constexpr = KB // 16
-    wl: gl.constexpr = gl.BlockedLayout(
-        [1, 16], [32 // w_k_threads, w_k_threads], [NW, 1], [1, 0]
-    )
+    wl: gl.constexpr = gl.BlockedLayout([1, 16], [32 // w_k_threads, w_k_threads], [NW, 1], [1, 0])
     s_vec: gl.constexpr = 4 if KS <= 4 else 8
     s_k_threads: gl.constexpr = max(1, KS // s_vec)
-    sl: gl.constexpr = gl.BlockedLayout(
-        [1, s_vec], [32 // s_k_threads, s_k_threads], [NW, 1], [1, 0]
-    )
+    sl: gl.constexpr = gl.BlockedLayout([1, s_vec], [32 // s_k_threads, s_k_threads], [NW, 1], [1, 0])
 
     # Activation pointers
     offs_xm = pid_m * BM + gl.arange(0, BM, layout=gl.SliceLayout(1, xl))
@@ -214,15 +182,9 @@ def _prefill_nvfp4_moe_sm89_kernel(
     # Prologue: fill STAGES - 1 slots
     for st in gl.static_range(STAGES - 1):
         valid_k = st < nk
-        async_copy.async_load(
-            x_bufs.index(st), x_ptrs + st * BK, mask=x_tok_mask & valid_k
-        )
-        async_copy.async_load(
-            w_bufs.index(st), w_ptrs + st * KB, mask=w_row_ok & valid_k
-        )
-        async_copy.async_load(
-            s_bufs.index(st), s_ptrs + st * KS, mask=s_row_ok & valid_k
-        )
+        async_copy.async_load(x_bufs.index(st), x_ptrs + st * BK, mask=x_tok_mask & valid_k)
+        async_copy.async_load(w_bufs.index(st), w_ptrs + st * KB, mask=w_row_ok & valid_k)
+        async_copy.async_load(s_bufs.index(st), s_ptrs + st * KS, mask=s_row_ok & valid_k)
         async_copy.commit_group()
 
     al: gl.constexpr = gl.DotOperandLayout(0, MMA_LAYOUT, 2)
@@ -243,22 +205,15 @@ def _prefill_nvfp4_moe_sm89_kernel(
         cs = kk % STAGES
         # Decode and issue mma_v2 one 32-K slice at a time to halve live decode registers and prevent spills
         for k32 in gl.static_range(K32):
-            q = gl.reshape(
-                w32_bufs.index(cs).slice(k32 * 4, 4, dim=1).load(W_LOAD_LAYOUT),
-                [BN, 2, 2],
-            ).to(gl.uint32, bitcast=True)
+            q = gl.reshape(w32_bufs.index(cs).slice(k32 * 4, 4, dim=1).load(W_LOAD_LAYOUT), [BN, 2, 2]).to(gl.uint32, bitcast=True)
             q = gl.convert_layout(q, W3_LAYOUT, assert_trivial=True)
             s = s_bufs.index(cs).slice(k32 * 2, 2, dim=1).load(S_LOAD_LAYOUT)
             s2 = gl.expand_dims(scale_bf16x2(s), 2)
 
             w0, w1, w2, w3 = e2m1x8_bf16x2(q, s2, NATIVE_BF16_MUL=False)
             r0, r1, r2, r3 = gl.inline_asm_elementwise(
-                _TRANSPOSE_4X4,
-                "=r,=r,=r,=r,r,r,r,r",
-                [w0, w1, w2, w3],
-                dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
-                is_pure=True,
-                pack=1,
+                _TRANSPOSE_4X4, "=r,=r,=r,=r,r,r,r,r", [w0, w1, w2, w3],
+                dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32), is_pure=True, pack=1,
             )
             # Assemble [BN, 4_lid, 4_r, 2_bf16] -> permute to [BN, 4_r, 4_lid, 2_bf16] -> [BN, 32]
             p = gl.reshape(gl.join(gl.join(r0, r2), gl.join(r1, r3)), [BN, 4, 4])
@@ -270,64 +225,26 @@ def _prefill_nvfp4_moe_sm89_kernel(
     async_copy.wait_group(0)
 
     # Coalesced epilogue store
-    out_l: gl.constexpr = gl.BlockedLayout(
-        [8, 1], [BN // 8, 32 * 8 // BN], [1, NW], [0, 1]
-    )
+    out_l: gl.constexpr = gl.BlockedLayout([8, 1], [BN // 8, 32 * 8 // BN], [1, NW], [0, 1])
     acc_out = gl.convert_layout(acc, out_l)
     offs_n = pid_n * BN + gl.arange(0, BN, layout=gl.SliceLayout(1, out_l))
     offs_t = pid_m * BM + gl.arange(0, BM, layout=gl.SliceLayout(0, out_l))
     route = gl.load(sorted_token_ids_ptr + offs_t)
     route_mask = route < num_valid_tokens
     n_mask = offs_n < N
-    g = gl.load(
-        global_ptr + slot.to(gl.int64) * stride_ge + offs_n, mask=n_mask, other=0.0
-    ).to(gl.float32)
+    g = gl.load(global_ptr + slot.to(gl.int64) * stride_ge + offs_n, mask=n_mask, other=0.0).to(gl.float32)
     # 256 undoes the 2^-8 that e2m1x8_bf16x2 + scale_bf16x2 leaves in every weight
     acc_out = acc_out * (g * 256.0)[:, None]
     if MUL_ROUTED_WEIGHT:
         wt = gl.load(topk_weights_ptr + route * stride_tw, mask=route_mask, other=0.0)
         acc_out = acc_out * wt[None, :]
     c_ptrs = c_ptr + route.to(gl.int64)[None, :] * stride_cm + offs_n[:, None]
-    gl.store(
-        c_ptrs,
-        acc_out.to(c_ptr.dtype.element_ty),
-        mask=route_mask[None, :] & n_mask[:, None],
-    )
+    gl.store(c_ptrs, acc_out.to(c_ptr.dtype.element_ty), mask=route_mask[None, :] & n_mask[:, None])
 
 
-def prefill_config(
-    N: int, K: int, block_m: int, mul_routed_weight: bool
-) -> dict[str, Any]:
-    """Tile and pipeline constexprs for :func:`prefill_gemm` on sm_89 (tuned on L4)."""
-    if block_m >= 128:
-        return {
-            "BLOCK_SIZE_M": block_m,
-            "BLOCK_SIZE_N": 128,
-            "BLOCK_SIZE_K": 64,
-            "GROUP_SIZE_M": 8,
-            "STAGES": 2,
-            "MMA_WARPS_N": 8,
-            "num_warps": 8,
-        }
-    # BM=64 with BK=128 (when K % 128 == 0) halves mainloop barriers and uses 8-byte scale cp.async
-    return {
-        "BLOCK_SIZE_M": block_m,
-        "BLOCK_SIZE_N": 128,
-        "BLOCK_SIZE_K": 128 if K % 128 == 0 else 64,
-        "GROUP_SIZE_M": 8,
-        "STAGES": 2,
-        "MMA_WARPS_N": 4,
-        "num_warps": 4,
-    }
-
-
-def supports(
-    a: torch.Tensor, packed: torch.Tensor, scale: torch.Tensor, c: torch.Tensor
-) -> bool:
+def supports(a: torch.Tensor, packed: torch.Tensor, scale: torch.Tensor, c: torch.Tensor) -> bool:
     """Whether :func:`prefill_gemm` can run this GEMM on an sm_89 GPU."""
     K = packed.shape[2] * 2
-    # BM=64 with K % 128 == 0 issues 8-byte scale cp.async (s_vec=8), which needs 8-byte pointer alignment.
-    scale_align = 8 if K % 128 == 0 else 4
     return (
         a.dtype == torch.bfloat16
         and K % 64 == 0
@@ -335,7 +252,7 @@ def supports(
         and scale.is_contiguous()
         and c.is_contiguous()
         and packed.data_ptr() % 16 == 0
-        and scale.data_ptr() % scale_align == 0
+        and scale.data_ptr() % 4 == 0
         and a.stride(1) == 1
         and a.stride(0) % 8 == 0
         and a.data_ptr() % 16 == 0
@@ -355,7 +272,7 @@ def prefill_gemm(
     num_valid_tokens: int,
     top_k: int,
     mul_routed_weight: bool,
-    cfg: dict[str, Any],
+    cfg: Dict[str, Any],
 ) -> None:
     """Launch the sm_89 Gluon prefill GEMM with tile/pipeline constexprs in ``cfg``."""
     S, N, KB = packed.shape
@@ -366,26 +283,10 @@ def prefill_gemm(
     mma, lw2, lw3, ls = _mma_and_decode_layouts(BN, num_warps, mma_warps_n)
     max_tiles = triton.cdiv(sorted_ids.shape[0], BM) * triton.cdiv(N, BN)
     _prefill_nvfp4_moe_sm89_kernel[(max_tiles,)](
-        a,
-        packed.view(S * N, KB),
-        scale.view(torch.uint8).view(S * N, K // 16),
-        glob,
-        c,
-        topk_weights_flat,
-        sorted_ids,
-        expert_ids,
-        num_tokens_post_padded,
-        N,
-        K,
-        sorted_ids.shape[0],
-        num_valid_tokens,
-        S * N,
-        K // 32,
-        K // 64,
-        a.stride(0),
-        glob.stride(0),
-        c.stride(1),
-        topk_weights_flat.stride(0),
+        a, packed.view(S * N, KB), scale.view(torch.uint8).view(S * N, K // 16), glob, c, topk_weights_flat,
+        sorted_ids, expert_ids, num_tokens_post_padded,
+        N, K, sorted_ids.shape[0], num_valid_tokens, S * N, K // 32, K // 64,
+        a.stride(0), glob.stride(0), c.stride(1), topk_weights_flat.stride(0),
         BLOCK_SIZE_M=BM,
         BLOCK_SIZE_N=BN,
         BLOCK_SIZE_K=BK,

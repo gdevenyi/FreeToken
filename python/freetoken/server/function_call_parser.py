@@ -991,6 +991,13 @@ class InvokeParamStreamMixin:
         default; muse_glimmer collapses template-doubled ``name.name`` recipients)."""
         return name
 
+    def _ps_find_param_close(self, buf: str) -> tuple[int, int]:
+        """Hook: (index, length) of the tag that ends the current value, or (-1, n) when the last n chars may start one."""
+        end = buf.find(self._ps_param_close)
+        if end != -1:
+            return end, len(self._ps_param_close)
+        return -1, self._ends_with_partial_token(buf, self._ps_param_close)
+
     def _ps_trim_leading(self, text: str) -> str:
         if self._ps_trim_single:
             return text[1:] if text[:1] and text[:1] in self._ps_trim else text
@@ -1318,9 +1325,9 @@ class InvokeParamStreamMixin:
                         continue
                     if buf:
                         self._ps_lead_trimmed = True
-                end = buf.find(self._ps_param_close)
+                end, n = self._ps_find_param_close(buf)
                 if end == -1:
-                    hold = self._ends_with_partial_token(buf, self._ps_param_close)
+                    hold = n
                     safe = buf[: len(buf) - hold] if hold else buf
                     keep = len(safe) - len(safe.rstrip(self._ps_trim))
                     emit_now = safe[: len(safe) - keep]
@@ -1332,12 +1339,12 @@ class InvokeParamStreamMixin:
                 tail = self._ps_trim_trailing(buf[:end])
                 _emit(self._json_escape_chunk(tail) + '"')
                 _update_prev()
-                self._buffer = buf[end + len(self._ps_param_close) :]
+                self._buffer = buf[end + n :]
                 self._ps_mode = "invoke"
                 continue
 
             if mode in ("pbuf", "pskip"):
-                end = buf.find(self._ps_param_close)
+                end, n = self._ps_find_param_close(buf)
                 if end == -1:
                     break  # hold the whole value until the parameter closes
                 if mode == "pbuf":
@@ -1350,7 +1357,7 @@ class InvokeParamStreamMixin:
                         + json.dumps(converted, ensure_ascii=False, allow_nan=False)
                     )
                     _update_prev()
-                self._buffer = buf[end + len(self._ps_param_close) :]
+                self._buffer = buf[end + n :]
                 self._ps_mode = "invoke" if mode == "pbuf" else "invoke_skip"
                 continue
 
@@ -2699,71 +2706,209 @@ class Qwen3CoderDetector(InvokeParamStreamMixin, BaseFormatDetector):
         return StreamingParseResult(normal_text="".join(normal), calls=calls)
 
 
-class Qwen4Detector(Qwen3CoderDetector):
-    """Detector for Qwen4's ``<tool_call>`` XML tool-call format.
+# Value decoding of the Qwen4 checkpoint's qwen4_detector.py.
+def _qwen4_schema_type(schema: Any) -> str | None:
+    if not isinstance(schema, dict):
+        return None
+    direct = schema.get("type")
+    if isinstance(direct, str):
+        return direct.lower()
+    if isinstance(direct, list):
+        return next((str(item).lower() for item in direct if item != "null"), "null")
+    for union_key in ("anyOf", "oneOf"):
+        choices = schema.get(union_key)
+        if isinstance(choices, list):
+            types = [_qwen4_schema_type(choice) for choice in choices]
+            return next((item for item in types if item and item != "null"), None)
+    if "properties" in schema:
+        return "object"
+    if "items" in schema:
+        return "array"
+    if isinstance(schema.get("enum"), list):
+        values = [item for item in schema["enum"] if item is not None]
+        if not values:
+            return "null"
+        if all(isinstance(item, str) for item in values):
+            return "string"
+        if all(isinstance(item, bool) for item in values):
+            return "boolean"
+        if all(isinstance(item, int) and not isinstance(item, bool) for item in values):
+            return "integer"
+        if all(
+            isinstance(item, (int, float)) and not isinstance(item, bool)
+            for item in values
+        ):
+            return "number"
+    return None
 
-    Shares Qwen3-Coder's streaming value-level XML grammar while enforcing Qwen4's
-    protocol rules (matching ``Qwen/Qwen4-35B-A3B`` ``qwen4_detector.py`` and vLLM ``Qwen4Parser``):
-    - Tool calls open ONLY on ``<tool_call>`` (never bare ``<function=`` in prose).
-    - Schema-driven JSON value decoding rejects non-finite numbers and type mismatches
-      (e.g. ``"maybe"`` for boolean or ``"NaN"`` for number stays the raw string).
-    - Undeclared parameters stay raw strings so codes like ``"75001"`` are not coerced.
+
+def _qwen4_is_nullable_string(schema: Any) -> bool:
+    if not isinstance(schema, dict):
+        return False
+    direct = schema.get("type")
+    if isinstance(direct, list) and "null" in direct:
+        return [t for t in direct if t != "null"] == ["string"]
+    if direct == "string" and schema.get("nullable"):
+        return True
+    for union_key in ("anyOf", "oneOf"):
+        choices = schema.get(union_key)
+        if isinstance(choices, list):
+            types = [_qwen4_schema_type(choice) for choice in choices]
+            if "null" in types and [t for t in types if t != "null"] == ["string"]:
+                return True
+    return False
+
+
+def _qwen4_finite(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(text)
+    return value
+
+
+def _qwen4_decode_value(raw: str, schema: Any = None) -> Any:
+    if schema is None:
+        return raw
+    if _qwen4_is_nullable_string(schema):
+        enum = schema.get("enum")
+        if raw == "null" and not (isinstance(enum, list) and "null" in enum):
+            return None
+        return raw
+    kind = _qwen4_schema_type(schema)
+    if kind == "string":
+        return raw
+    if isinstance(schema, dict) and schema.get("nullable") and raw.strip() == "null":
+        return None
+    try:
+        # NaN / Infinity would make the arguments invalid JSON, so they stay text
+        value = json.loads(raw, parse_constant=_qwen4_finite, parse_float=_qwen4_finite)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return raw
+    if kind == "integer":
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return raw
+    if kind == "number":
+        return (
+            value
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+            else raw
+        )
+    if kind == "boolean":
+        return value if isinstance(value, bool) else raw
+    if kind == "object":
+        return value if isinstance(value, dict) else raw
+    if kind == "array":
+        return value if isinstance(value, list) else raw
+    if kind == "null":
+        return None if value is None else raw
+    return value
+
+
+class Qwen4Detector(InvokeParamStreamMixin, BaseFormatDetector):
+    """Qwen4 tool calls, parsed like the checkpoint's qwen4_detector.py.
+
+    Only a ``<tool_call>`` block opens a call.
+    The newline after ``<parameter=...>`` and before ``</parameter>`` belongs to the tags.
+    A value decodes by its schema type; undeclared parameters stay raw strings.
     """
 
-    _ps_bare_invoke = False
+    toolcall_opener = "<tool_call>"
+    _ps_trim = ""
+
+    def __init__(self):
+        super().__init__()
+        self.bot_token = "<tool_call>"
+        self.eot_token = "</tool_call>"
+        self._ps_outer_open = "<tool_call>"
+        self._ps_outer_close = "</tool_call>"
+        self._ps_invoke_open_prefix = "<function="
+        # an opening tag takes the newline after it; without one it still matches in place, once the next char has arrived
+        self._ps_invoke_open_re = re.compile(r"<function=([^>]*)>(?:\r?\n|(?!\r?\Z))")
+        self._ps_invoke_close = "</function>"
+        self._ps_param_open_prefix = "<parameter="
+        self._ps_param_open_re = re.compile(r"<parameter=([^>]*)>(?:\r?\n|(?!\r?\Z))")
+        self._ps_param_close = "\n</parameter>"
+        self._ps_reset()
 
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text
 
-    def _convert_param_value(
-        self, value: str, param_name: str, param_config: dict, func_name: str
-    ) -> Any:
-        prop = param_config.get(param_name)
-        if isinstance(prop, dict) and self._is_nullable_string(prop):
-            enum = prop.get("enum")
-            return (
-                None
-                if value == "null" and not (isinstance(enum, list) and "null" in enum)
-                else value
+    def detect_and_parse(self, text: str, tools: list[Tool]) -> StreamingParseResult:
+        # one pass of the streaming grammar, so a one-shot parse never disagrees with a stream
+        if self.bot_token not in text:
+            return StreamingParseResult(normal_text=text, calls=[])
+        det, chunk, normal, after_call = type(self)(), text, [], False
+        while True:
+            result = det.parse_streaming_increment(chunk, tools)
+            # the stream drops whitespace-only text after a call (generation.py suppress_ws)
+            if result.normal_text and not (
+                after_call and not result.normal_text.strip()
+            ):
+                normal.append(result.normal_text)
+            after_call = after_call or bool(result.calls)
+            if not chunk and not result.normal_text and not result.calls:
+                break
+            chunk = ""
+        normal.append(det.finish_streaming())
+        calls = [
+            ToolCallItem(
+                tool_index=i,
+                name=c["name"],
+                parameters=json.dumps(
+                    c["arguments"], ensure_ascii=False, allow_nan=False
+                ),
             )
-        if param_name not in param_config:
-            return value
-        param_type = (
-            str(prop.get("type", "string")).strip().lower()
-            if isinstance(prop, dict)
-            else "string"
+            for i, c in enumerate(c for c in det.prev_tool_call_arr if c)
+        ]
+        return StreamingParseResult(normal_text="".join(normal), calls=calls)
+
+    def _schema_param_type(
+        self, param_name: str, param_config: dict, missing: str = "string"
+    ) -> str | None:
+        schema = param_config.get(param_name)
+        if schema is None:
+            return "string"
+        if _qwen4_is_nullable_string(schema):
+            return None  # buffer to distinguish literal "null" -> None
+        # string values stream char by char; non-string values buffer for typed JSON decoding
+        return _qwen4_schema_type(schema)
+
+    def _ps_convert_value(self, key: str, raw: str) -> Any:
+        return _qwen4_decode_value(
+            raw.replace("\r\n", "\n"), self._ps_param_config.get(key)
         )
-        if param_type in ("string", "str", "enum"):
-            return value
-        if isinstance(prop, dict) and prop.get("nullable") and value.strip() == "null":
-            return None
-        if param_type == "null":
-            return None if value.strip() == "null" else value
-        if param_type == "loose":
-            return _parse_loose_json_value(value)
-        try:
-            parsed = _loads_finite_json(value)
-        except (json.JSONDecodeError, TypeError, ValueError):
-            return value
-        if param_type.startswith("int") or param_type == "integer":
-            if isinstance(parsed, int) and not isinstance(parsed, bool):
-                return parsed
-            if isinstance(parsed, float) and parsed.is_integer():
-                return int(parsed)
-            return value
-        if param_type in ("number", "float", "double"):
-            return (
-                parsed
-                if isinstance(parsed, (int, float)) and not isinstance(parsed, bool)
-                else value
-            )
-        if param_type in ("boolean", "bool"):
-            return parsed if isinstance(parsed, bool) else value
-        if param_type == "object":
-            return parsed if isinstance(parsed, dict) else value
-        if param_type == "array":
-            return parsed if isinstance(parsed, list) else value
-        return value
+
+    @staticmethod
+    def _json_escape_chunk(text: str) -> str:
+        # values keep \n line ends, as the checkpoint's detector does; a chunk never ends in \r, since that may start an end tag
+        return json.dumps(text.replace("\r\n", "\n"), ensure_ascii=False)[1:-1]
+
+    # a value ends at "\n</parameter>"; without that newline, at a "</parameter>" that the next tag follows
+    _qwen4_value_end = re.compile(
+        r"\r?\n</parameter>|</parameter>(?=\s*(?:<parameter=|</function>))"
+    )
+
+    def _ps_find_param_close(self, buf: str) -> tuple[int, int]:
+        m = self._qwen4_value_end.search(buf)
+        if m:
+            return m.start(), len(m.group())
+        last = buf.rfind("</parameter>")
+        if last != -1:
+            rest = buf[last + len("</parameter>") :].lstrip()
+            if "<parameter=".startswith(rest) or "</function>".startswith(rest):
+                return -1, len(buf) - last
+        for n in range(
+            min(len(buf), len("\r\n</parameter>") - 1), 0, -1
+        ):  # longest tail that may still grow into an end tag
+            if any(
+                tag.startswith(buf[-n:])
+                for tag in ("\r\n</parameter>", "\n</parameter>", "</parameter>")
+            ):
+                return -1, n
+        return -1, 0
 
 
 class Gemma4Detector(BaseFormatDetector):
@@ -4465,6 +4610,7 @@ class Inkling2Detector(BaseFormatDetector):
             self._open = {"args_at": m.end(), "streamed": "", "drop": drop}
             if drop:
                 return
+            self.current_tool_name_sent = True
             self.prev_tool_call_arr.append({"name": name, "arguments": {}})
             self.streamed_args_for_tool.append("")
             calls.append(
@@ -4495,6 +4641,7 @@ class Inkling2Detector(BaseFormatDetector):
         self, body: str, tools: list[Tool], calls: list[ToolCallItem]
     ) -> None:
         opened, self._open = self._open, None
+        self.current_tool_name_sent = False
         if opened is None:
             call = self._call(body, tools)
             if call is None:
@@ -4679,7 +4826,13 @@ class FunctionCallParser:
         detector buffer on success; returns [] when nothing recoverable."""
         det = self.detector
         buf = det._buffer
-        if not buf or not det.eot_token or not det.has_tool_call(buf):
+        if (
+            not buf
+            or not det.eot_token
+            or det.current_tool_name_sent
+            or getattr(det, "_open", None) is not None
+            or not det.has_tool_call(buf)
+        ):
             return []
         try:
             parsed = det.detect_and_parse(buf + det.eot_token, self.tools)

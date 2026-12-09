@@ -20,7 +20,6 @@ from .pinned import copy_to_pinned_tensor, create_pinned_tensor_like
 from .pynccl import PyNCCLCommunicator, init_pynccl
 from .radix import fast_compare_key
 from .store import store_cache
-from .tensor import test_tensor
 
 __all__ = [
     "PcieSysmemCommunicator",
@@ -43,6 +42,5 @@ __all__ = [
     "mxfp4_splitk_gemv_triton",
     "pcie_allreduce_enabled",
     "store_cache",
-    "test_tensor",
     "update_copy_flag_jit",
 ]

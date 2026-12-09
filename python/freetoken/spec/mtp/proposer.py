@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from freetoken.core import Batch, get_global_ctx
-from freetoken.distributed import DistributedCommunicator, get_tp_info
+from freetoken.distributed import get_parallel, get_tp_info
 from freetoken.engine.sample import make_device_tensor
 from freetoken.kvcache.format import NONE
 from freetoken.models.blocks import embed_input_ids
@@ -247,7 +247,7 @@ class MTPProposer(Proposer):
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.dtype = config.dtype
         self._tp_info = get_tp_info()
-        self._comm = DistributedCommunicator() if self._tp_info.size > 1 else None
+        self._comm = get_parallel().tp if self._tp_info.size > 1 else None
         path = config.speculative_draft_model_path or config.model_path
         from freetoken.layers.moe import OffloadMoELayer, iter_moe_layers
 

@@ -9,10 +9,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import freetoken.distributed.info as dist_info
+import freetoken.distributed.plan as dist_plan
 import pytest
 import torch
 from freetoken.core import Batch
-from freetoken.distributed import DistributedInfo
+from freetoken.distributed import DistributedInfo, ParallelGroup, ParallelState
 from freetoken.kvcache.format import NONE
 from freetoken.layers import ParallelLMHead, rotary, set_rope_device
 from freetoken.layers.fp8_dynamic import E4M3_MAX, FP8, Fp8ParallelLMHead
@@ -28,6 +29,15 @@ from freetoken.utils import cached_load_hf_config, torch_dtype
 from safetensors.torch import save_file
 
 from .common import NVIDIA_NVFP4, QWEN_FP8, hf_config
+
+
+def _set_tp(monkeypatch, rank: int, size: int) -> None:
+    monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, size))
+    monkeypatch.setattr(
+        dist_plan,
+        "_PARALLEL_STATE",
+        ParallelState(tp=ParallelGroup(rank, size), uses_shard_specs=False),
+    )
 
 
 def _hf_dict(quant_cfg: dict | None = None, **overrides) -> dict:
@@ -283,7 +293,7 @@ def test_nvidia_nvfp4_mtp_loads_across_tp_and_fp8_dense(
 
     if tp_size == 1 and not torch.cuda.is_available():
         # At TP=1, FP8_PB_WO experts select TritonFp8BlockMoEKernel; verify TP=2 CPU load and TP=1 iter_mtp_weights
-        monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(0, 1))
+        _set_tp(monkeypatch, 0, 1)
         from freetoken.models.qwen4_exp.weight import iter_mtp_weights
 
         with torch.device("meta"), torch_dtype(torch.bfloat16):
@@ -293,7 +303,7 @@ def test_nvidia_nvfp4_mtp_loads_across_tp_and_fp8_dense(
         return
 
     for rank in range(tp_size):
-        monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, tp_size))
+        _set_tp(monkeypatch, rank, tp_size)
         draft = Qwen4ExpMTPDraft.load(
             mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16
         )
@@ -330,7 +340,7 @@ def test_qwen_fp8_mtp_dequantizes_and_shards_at_tp2(tmp_path, monkeypatch, cpu_r
 
     shards = []
     for rank in range(2):
-        monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, 2))
+        _set_tp(monkeypatch, rank, 2)
         draft = Qwen4ExpMTPDraft.load(
             mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16
         )
@@ -363,14 +373,14 @@ def test_tp2_mtp_mlp_and_head_input_numerical_equivalence(
     set_quant_config(None)
     mc = with_resident_moe(parse_config(hf_obj))
 
-    monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(0, 1))
+    _set_tp(monkeypatch, 0, 1)
     draft_tp1 = Qwen4ExpMTPDraft.load(
         mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16
     )
 
     ranks = []
     for rank in range(2):
-        monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, 2))
+        _set_tp(monkeypatch, rank, 2)
         ranks.append(
             Qwen4ExpMTPDraft.load(
                 mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16
@@ -440,7 +450,7 @@ def test_parallel_lm_head_keep_rows_tp2_even_and_odd_vocab(monkeypatch):
 
     heads = []
     for rank in range(2):
-        monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, 2))
+        _set_tp(monkeypatch, rank, 2)
         h = ParallelLMHead(vocab, hidden, prefix="lm_head")
         shard = shard_tensor(
             "lm_head.weight", full_weight, rank=rank, world_size=2, num_kv_heads=None
@@ -464,11 +474,11 @@ def test_parallel_lm_head_keep_rows_tp2_even_and_odd_vocab(monkeypatch):
 
     # Run pass 1 to collect per-rank local buffers, then pass 2 returning their sum
     for idx, h in enumerate(heads):
-        h._comm = _SyncComm(idx)
+        h._group = _SyncComm(idx)
         h.keep_rows(ids, None)
     summed = recorded[0] + recorded[1]
     for h in heads:
-        h._comm = SimpleNamespace(
+        h._group = SimpleNamespace(
             all_reduce=lambda _x, s=summed: s.clone(),
             all_gather=lambda _x: (_ for _ in ()).throw(
                 AssertionError("unexpected all_gather")
@@ -502,7 +512,7 @@ def test_fp8_parallel_lm_head_keep_rows_tp1_and_tp2(monkeypatch):
         return (wf / s).clamp(-E4M3_MAX, E4M3_MAX).to(FP8), s.reshape(())
 
     # TP=1 check
-    monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(0, 1))
+    _set_tp(monkeypatch, 0, 1)
     h1 = Fp8ParallelLMHead(vocab, hidden)
     h1.weight, h1.weight_scale = quant_per_tensor_cpu(full_w)
     h1.keep_rows(ids, None)
@@ -515,10 +525,10 @@ def test_fp8_parallel_lm_head_keep_rows_tp1_and_tp2(monkeypatch):
     heads = []
     partials = []
     for rank, shard_bf16 in enumerate((full_w[:130], full_w[130:])):
-        monkeypatch.setattr(dist_info, "_TP_INFO", DistributedInfo(rank, 2))
+        _set_tp(monkeypatch, rank, 2)
         h = Fp8ParallelLMHead(vocab, hidden)
         h.weight, h.weight_scale = quant_per_tensor_cpu(shard_bf16)
-        h._comm = SimpleNamespace(
+        h._group = SimpleNamespace(
             all_reduce=lambda x, p=partials: (p.append(x.clone()), x)[1]
         )
         h.keep_rows(ids, None)
@@ -527,7 +537,7 @@ def test_fp8_parallel_lm_head_keep_rows_tp1_and_tp2(monkeypatch):
     assert not torch.allclose(heads[0].weight_scale, heads[1].weight_scale)
     summed_bf16 = partials[0] + partials[1]
     for h in heads:
-        h._comm = SimpleNamespace(all_reduce=lambda _x, s=summed_bf16: s.clone())
+        h._group = SimpleNamespace(all_reduce=lambda _x, s=summed_bf16: s.clone())
         h.keep_rows(ids, None)
 
     for h in heads:
