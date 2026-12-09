@@ -194,7 +194,8 @@ class EnvClassSingleton:
     GDN_HIGH_SM_SPLIT = EnvBool(True)
 
     # PLE n-gram & last-chunk prefill optimizations (P0 #10, #11b)
-    PLE_FUSED = EnvBool(True)
+    # Opt-in fused PLE Triton kernel (off by default: regresses sm_89 C=1 decode speed and KLD vs unfused path)
+    PLE_FUSED = EnvBool(False)
     PLE_THP = EnvBool(True)
     PLE_ODIRECT = EnvBool(True)
     LAST_CHUNK_CROP = EnvBool(True)

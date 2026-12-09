@@ -106,7 +106,7 @@ def test_env_toggles_and_defaults(monkeypatch):
         "GDN_DEFERRED_COMMIT": True,
         "FLA_AUTOTUNE_SM89": False,
         "GDN_HIGH_SM_SPLIT": True,
-        "PLE_FUSED": True,
+        "PLE_FUSED": False,
         "PLE_THP": True,
         "PLE_ODIRECT": True,
         "LAST_CHUNK_CROP": True,
@@ -123,7 +123,7 @@ def test_env_toggles_and_defaults(monkeypatch):
     assert gdn_deferred_commit_enabled() is True
     assert fla_autotune_sm89_enabled() is False
     assert gdn_high_sm_split_enabled() is True
-    assert ple_fused_enabled() is True
+    assert ple_fused_enabled() is False
     assert ple_thp_enabled() is True
     assert ple_odirect_enabled() is True
     assert last_chunk_crop_enabled() is True
@@ -134,7 +134,7 @@ def test_env_toggles_and_defaults(monkeypatch):
     monkeypatch.setenv("FREETOKEN_GDN_DEFERRED_COMMIT", "0")
     monkeypatch.setenv("FREETOKEN_FLA_AUTOTUNE_SM89", "1")
     monkeypatch.setenv("FREETOKEN_GDN_HIGH_SM_SPLIT", "0")
-    monkeypatch.setenv("FREETOKEN_PLE_FUSED", "0")
+    monkeypatch.setenv("FREETOKEN_PLE_FUSED", "1")
     monkeypatch.setenv("FREETOKEN_PLE_THP", "0")
     monkeypatch.setenv("FREETOKEN_PLE_ODIRECT", "0")
     monkeypatch.setenv("FREETOKEN_LAST_CHUNK_CROP", "0")
@@ -144,7 +144,7 @@ def test_env_toggles_and_defaults(monkeypatch):
     assert gdn_deferred_commit_enabled() is False
     assert fla_autotune_sm89_enabled() is True
     assert gdn_high_sm_split_enabled() is False
-    assert ple_fused_enabled() is False
+    assert ple_fused_enabled() is True
     assert ple_thp_enabled() is False
     assert ple_odirect_enabled() is False
     assert last_chunk_crop_enabled() is False

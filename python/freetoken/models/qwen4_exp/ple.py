@@ -59,8 +59,8 @@ def _ple_env_flag(name: str, default: bool) -> bool:
 
 
 def ple_fused_enabled() -> bool:
-    """Enable fused PLELayer decode/verify Triton kernel (FREETOKEN_PLE_FUSED, default 1)."""
-    return _ple_env_flag("FREETOKEN_PLE_FUSED", True)
+    """Enable fused PLELayer decode/verify Triton kernel (FREETOKEN_PLE_FUSED, default 0)."""
+    return _ple_env_flag("FREETOKEN_PLE_FUSED", False)
 
 
 def ple_thp_enabled() -> bool:
