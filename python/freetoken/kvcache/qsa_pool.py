@@ -30,8 +30,13 @@ from collections.abc import Sequence
 
 import torch
 
+from freetoken.env import ENV
+from freetoken.utils import init_logger
+
 from .format import NONE, QSA_KV_FORMATS, KVFormat
 from .mha_pool import MHAKVCache
+
+logger = init_logger(__name__)
 
 # The pending ring is always 2-byte (compute dtype); the compressed slab is 2-byte or e4m3 (qsa_index_bytes).
 _INDEX_DTYPE_BYTES = 2
@@ -487,7 +492,12 @@ class QSAKVCache(MHAKVCache):
             self._scale_buffer = None
             raise
         if getattr(self, "_host_arena", None) is not None:
-            self._host_arena.refresh_device_banks(self._bank_views())
+            if hasattr(self._host_arena, "refresh_device_tensors"):
+                self._host_arena.refresh_device_tensors(
+                    self._kv_buffer, self._scale_buffer, self._aux_bank_views()
+                )
+            else:
+                self._host_arena.refresh_device_banks(self._bank_views())
 
     @classmethod
     def kv_cost(cls, config) -> tuple[int, int, int, int]:
@@ -582,6 +592,17 @@ class QSAKVCache(MHAKVCache):
     # reuse of freed device pages), and H2D gathers all 61 banks in a single fast_index_copy_multi_jit
     # launch on the engine stream.
 
+    def _aux_bank_views(self) -> list[torch.Tensor]:
+        """Contiguous ``[num_pages, feat_elems]`` views of lossless auxiliary per-page banks (index slab + mrope)."""
+        pages = int(self._kv_buffer.shape[2])
+        banks: list[torch.Tensor] = [
+            self._cmp_k_buffer[slot, : self._cmp_scratch_base].view(pages, -1)
+            for slot in range(self._num_index_layers)
+        ]
+        if self._rope_positions is not None:
+            banks.append(self._rope_positions.view(pages, -1))
+        return banks
+
     def _bank_views(self) -> list[torch.Tensor]:
         """Contiguous ``[num_pages, feat_elems]`` views of every per-page device bank."""
         kv_kinds, layers, pages, _ps, _heads, _elem = self._kv_buffer.shape
@@ -594,12 +615,7 @@ class QSAKVCache(MHAKVCache):
             for kv_idx in range(kv_kinds):
                 for layer_idx in range(layers):
                     banks.append(self._scale_buffer[kv_idx, layer_idx].view(pages, -1))
-        for slot in range(self._num_index_layers):
-            banks.append(
-                self._cmp_k_buffer[slot, : self._cmp_scratch_base].view(pages, -1)
-            )
-        if self._rope_positions is not None:
-            banks.append(self._rope_positions.view(pages, -1))
+        banks.extend(self._aux_bank_views())
         return banks
 
     def close(self) -> None:
@@ -617,18 +633,90 @@ class QSAKVCache(MHAKVCache):
         *,
         pin_memory: bool = True,
         engine_stream: torch.cuda.Stream | None = None,
+        turboquant: bool | None = None,
+        turboquant_bits: float | None = None,
+        scale_capacity: bool = True,
     ) -> None:
         old_arena = getattr(self, "_host_arena", None)
         if old_arena is not None:
             old_arena.close_pins()
         n = max(0, int(num_host_pages))
-        self._num_host_pages = n
-        self._free_host_pages: list[int] = list(range(n))
         self._host_pages: dict[str, torch.Tensor] = {}
         self.host_copies = None
         if not n:
+            self._num_host_pages = 0
+            self._free_host_pages: list[int] = []
             self._host_arena = None
             return
+
+        use_tq = (
+            bool(ENV.KV_HOST_TURBOQUANT.value)
+            if turboquant is None
+            else bool(turboquant)
+        )
+        tq_bits = (
+            float(ENV.KV_HOST_TURBOQUANT_BITS.value)
+            if turboquant_bits is None
+            else float(turboquant_bits)
+        )
+        if use_tq:
+            from .turboquant_host import (
+                TurboQuantLayout,
+                _TurboQuantHostArena,
+                turboquant_supported,
+            )
+
+            kv_kinds, num_layers, _p, page_size, num_kv_heads, head_dim = (
+                self._kv_buffer.shape
+            )
+            if turboquant_supported(self.kv_format, head_dim, page_size, tq_bits):
+                aux_banks = self._aux_bank_views()
+                layout = TurboQuantLayout(
+                    head_dim=head_dim,
+                    page_size=page_size,
+                    num_kv_heads=num_kv_heads,
+                    bits=tq_bits,
+                )
+                tq_bytes = kv_kinds * num_layers * layout.plane_bytes + sum(
+                    int(b.shape[1]) * b.dtype.itemsize for b in aux_banks
+                )
+                raw_bytes = sum(
+                    int(b.shape[1]) * b.dtype.itemsize for b in self._bank_views()
+                )
+                orig_n = n
+                if scale_capacity and tq_bytes > 0 and tq_bytes < raw_bytes:
+                    n = max(n, (n * raw_bytes) // tq_bytes)
+                self._num_host_pages = n
+                self._free_host_pages = list(range(n))
+                self._host_arena = _TurboQuantHostArena(
+                    n,
+                    self._kv_buffer,
+                    self._scale_buffer,
+                    aux_banks,
+                    kv_format=self.kv_format,
+                    bits=tq_bits,
+                    device=self._device,
+                    pin_memory=pin_memory,
+                    engine_stream=engine_stream,
+                )
+                logger.info(
+                    f"QSA KV host tier TurboQuant ({tq_bits:g}-bit): {orig_n} -> {n} pages "
+                    f"({raw_bytes} -> {tq_bytes} B/page, {raw_bytes / tq_bytes:.2f}x capacity; "
+                    "index slab & mrope lossless)"
+                )
+                if self._rope_positions is not None:
+                    self._host_pages["rope"] = self._host_arena.host_banks[-1].view(
+                        n, self._page_size, 3
+                    )
+                return
+            logger.warning(
+                f"FREETOKEN_KV_HOST_TURBOQUANT=1 requested ({tq_bits:g}-bit), but unsupported "
+                f"for kv_format={self.kv_format.name}, head_dim={head_dim}, page_size={page_size}; "
+                "falling back to lossless host KV arena"
+            )
+
+        self._num_host_pages = n
+        self._free_host_pages = list(range(n))
         self._host_arena = _QSAHostArena(
             n,
             self._bank_views(),
