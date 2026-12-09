@@ -15,8 +15,14 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-
+from freetoken.env import env_bool
 from freetoken.utils.arch import is_rocm, is_sm90_supported
+
+
+def sm89_wave_tune_enabled() -> bool:
+    """Whether 142-SM / 96 MiB L2 Ada micro-tuning is enabled (FREETOKEN_SM89_WAVE_TUNE, default 1)."""
+    return env_bool("FREETOKEN_SM89_WAVE_TUNE", True)
+
 
 # row limits from cold-L2 timings against cuBLAS on sm_86, sm_89 and sm_120 at M = 1..128, on real model shapes
 LINEAR_MAX_M = 128
@@ -103,9 +109,11 @@ def bf16_linear_kernel(
     SPLIT: tl.constexpr,
     MP: tl.constexpr,
     USE_PDL: tl.constexpr,
+    STREAM_W: tl.constexpr = False,
 ):
     """Program `(n, bm, s)` computes column tile `n` of row block `bm % M_BLOCKS` of batch `bm // M_BLOCKS` over K range `s`.
     With `SPLIT > 1` it writes fp32 partials to `P` `[SPLIT, B * M_BLOCKS, MP, N]`; the last of the tile's programs to finish (counted in `C`, reset to 0 after) sums them in split order, so results are deterministic."""
+    W_EVICT: tl.constexpr = "evict_first" if STREAM_W else ""
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
     pid_n = tl.program_id(0)
@@ -121,7 +129,12 @@ def bf16_linear_kernel(
     acc = tl.zeros((MP, BN), tl.float32)
     for _ in range(0, tl.minimum(K - s * K_PER_SPLIT, K_PER_SPLIT), BK):
         # Issuing W's copies before X's measured faster.
-        w = tl.load(w_ptrs, (cols[None, :] < N) & (ks[:, None] < K), other=0)
+        w = tl.load(
+            w_ptrs,
+            (cols[None, :] < N) & (ks[:, None] < K),
+            other=0,
+            eviction_policy=W_EVICT,
+        )
         x = tl.load(x_ptrs, (rows[:, None] < M) & (ks[None, :] < K), other=0)
         acc += tl.dot(x, w)
         x_ptrs += BK
@@ -173,18 +186,30 @@ def max_split_k(block_m: int) -> int:
 
 
 @functools.cache
-def split_k_config(nb: int, n: int, k: int, sms: int, max_split: int) -> SplitKConfig:
-    """Split K into about one wave of programs when that gives at least 3
-    splits, preferring 16-column tiles; otherwise one 32-column tile over all
-    of K."""
+def split_k_config(
+    nb: int, n: int, k: int, sms: int, max_split: int, *, wave_tune: bool = False
+) -> SplitKConfig:
+    """Split K into about one wave of programs (floored to ``sms``) when that gives
+    at least 3 splits, preferring 16-column tiles; with ``wave_tune=True``, also allow
+    2-way split when ``base < sms`` and ``k_tiles >= 4`` (e.g. 64 -> 128 blocks on
+    142-SM RTX 6000 Ada instead of leaving 55% of SMs idle)."""
     bk = min(128, max(16, triton.next_power_of_2(k)))
     k_tiles = triton.cdiv(k, bk)
     for bn in (16, 32):
-        split = min(max_split, k_tiles, sms // (nb * triton.cdiv(n, bn)))
+        base = nb * triton.cdiv(n, bn)
+        split = min(max_split, k_tiles, sms // base)
         if split >= 3:
             tiles_per_split = triton.cdiv(k_tiles, split)
             split = triton.cdiv(k_tiles, tiles_per_split)
             return SplitKConfig(bn, bk, split, tiles_per_split * bk, 4, 4)
+    if wave_tune and k_tiles >= 4:
+        for bn in (32, 16):
+            base = nb * triton.cdiv(n, bn)
+            split = min(max_split, k_tiles, sms // base)
+            if split >= 2:
+                tiles_per_split = triton.cdiv(k_tiles, split)
+                split = triton.cdiv(k_tiles, tiles_per_split)
+                return SplitKConfig(bn, bk, split, tiles_per_split * bk, 4, 4)
     bk = min(256, max(16, triton.next_power_of_2(k)))
     return SplitKConfig(32, bk, 1, triton.cdiv(k, bk) * bk, 4, 3)
 
@@ -200,7 +225,9 @@ def split_k_counter(device: torch.device) -> torch.Tensor:
     counter = split_k_counters.get(key)
     capturing = torch.cuda.is_current_stream_capturing()
     if counter is None:
-        counter = split_k_counters[key] = torch.zeros(MAX_SPLIT_TILES, dtype=torch.int32, device=device)
+        counter = split_k_counters[key] = torch.zeros(
+            MAX_SPLIT_TILES, dtype=torch.int32, device=device
+        )
         if capturing:
             counters_zeroed_by_replay.add(key)
     elif key in counters_zeroed_by_replay:
@@ -210,7 +237,9 @@ def split_k_counter(device: torch.device) -> torch.Tensor:
     return counter
 
 
-def split_k_block_m(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None, out_stride0: int) -> int:
+def split_k_block_m(
+    x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None, out_stride0: int
+) -> int:
     """Rows per program for ``x`` ``[B, M, K]``, ``w`` ``[B, N, K]`` and an output of batch stride ``out_stride0``, or 0 when the kernel does not take them or cuBLAS is faster."""
     nb, m, k = x.shape
     if not (
@@ -229,32 +258,84 @@ def split_k_block_m(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None,
     block_m = 16 if m <= 16 else 32
     sms = num_sms(x.device.index)
     num_bm = nb * triton.cdiv(m, block_m)
-    cfg = split_k_config(num_bm, w.shape[1], k, sms, max_split_k(block_m))
-    return block_m if rule(m, k, cfg, triton.cdiv(w.shape[1], cfg.bn) * num_bm * cfg.split, sms) else 0
+    cfg = split_k_config(
+        num_bm,
+        w.shape[1],
+        k,
+        sms,
+        max_split_k(block_m),
+        wave_tune=sm89_wave_tune_enabled(),
+    )
+    return (
+        block_m
+        if rule(m, k, cfg, triton.cdiv(w.shape[1], cfg.bn) * num_bm * cfg.split, sms)
+        else 0
+    )
 
 
-def launch_split_k_linear(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None, out: torch.Tensor, block_m: int) -> None:
+def launch_split_k_linear(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor | None,
+    out: torch.Tensor,
+    block_m: int,
+) -> None:
     nb, m, k = x.shape
     n = w.shape[1]
     num_bm = nb * triton.cdiv(m, block_m)
-    cfg = split_k_config(num_bm, n, k, num_sms(x.device.index), max_split_k(block_m))
+    wave_tune = sm89_wave_tune_enabled()
+    cfg = split_k_config(
+        num_bm,
+        n,
+        k,
+        num_sms(x.device.index),
+        max_split_k(block_m),
+        wave_tune=wave_tune,
+    )
     n_tiles = triton.cdiv(n, cfg.bn)
     partials = counter = None
     if cfg.split > 1:
         assert num_bm * n_tiles <= MAX_SPLIT_TILES
-        partials = torch.empty((cfg.split, num_bm, block_m, n), dtype=torch.float32, device=x.device)
+        partials = torch.empty(
+            (cfg.split, num_bm, block_m, n), dtype=torch.float32, device=x.device
+        )
         counter = split_k_counter(x.device)
     pdl = pdl_enabled()
     bf16_linear_kernel[(n_tiles, num_bm, cfg.split)](
-        x, w, bias, out, partials, counter, m, n, k,
-        x.stride(0), x.stride(1), w.stride(0), w.stride(1), out.stride(0), out.stride(1), num_bm // nb,
-        BN=cfg.bn, BK=cfg.bk, K_PER_SPLIT=cfg.k_per_split, SPLIT=cfg.split, MP=block_m, USE_PDL=pdl,
-        num_warps=cfg.num_warps, num_stages=cfg.num_stages, **({"launch_pdl": True} if pdl else {}),
+        x,
+        w,
+        bias,
+        out,
+        partials,
+        counter,
+        m,
+        n,
+        k,
+        x.stride(0),
+        x.stride(1),
+        w.stride(0),
+        w.stride(1),
+        out.stride(0),
+        out.stride(1),
+        num_bm // nb,
+        BN=cfg.bn,
+        BK=cfg.bk,
+        K_PER_SPLIT=cfg.k_per_split,
+        SPLIT=cfg.split,
+        MP=block_m,
+        USE_PDL=pdl,
+        STREAM_W=wave_tune,
+        num_warps=cfg.num_warps,
+        num_stages=cfg.num_stages,
+        **({"launch_pdl": True} if pdl else {}),
     )
 
 
 def bf16_linear(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None, out_dtype: torch.dtype | None = None
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """``x @ weight.T (+ bias [N])`` with fp32 accumulation, in ``out_dtype`` (``x``'s by default).
     ``weight`` ``[N, K]`` takes ``x`` ``[..., K]``; ``weight`` ``[B, N, K]`` takes ``x`` ``[B, M, K]``."""
@@ -304,7 +385,9 @@ def bf16_qkv_linear_kernel(
     BK: tl.constexpr,
     MP: tl.constexpr,
     USE_PDL: tl.constexpr,
+    STREAM_W: tl.constexpr = False,
 ):
+    W_EVICT: tl.constexpr = "evict_first" if STREAM_W else ""
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
@@ -324,6 +407,7 @@ def bf16_qkv_linear_kernel(
             W + cols[None, :] * SW + ks[:, None],
             (cols[None, :] < N) & (ks[:, None] < K),
             other=0,
+            eviction_policy=W_EVICT,
         )
         x = tl.load(
             X + rows_i64 * SX + ks[None, :],
@@ -338,12 +422,20 @@ def bf16_qkv_linear_kernel(
     )
 
 
-def qkv_kernel_applies(xs: tuple[torch.Tensor, ...], weight: torch.Tensor, bounds: tuple[int, ...]) -> bool:
+def qkv_kernel_applies(
+    xs: tuple[torch.Tensor, ...], weight: torch.Tensor, bounds: tuple[int, ...]
+) -> bool:
     xq = xs[0]
     return (
         xq.ndim == 2
         and 0 < xq.shape[0] <= QKV_MAX_M
-        and all(x.shape == xq.shape and x.dtype == torch.bfloat16 and x.stride(1) == 1 and x.device == xq.device for x in xs)
+        and all(
+            x.shape == xq.shape
+            and x.dtype == torch.bfloat16
+            and x.stride(1) == 1
+            and x.device == xq.device
+            for x in xs
+        )
         and weight.dtype == torch.bfloat16
         and weight.stride(1) == 1
         and weight.device == xq.device
@@ -358,17 +450,46 @@ def launch_qkv_linear(xq, xk, xv, weight, out, bounds, block_m: int) -> None:
     n = weight.shape[0]
     pdl = pdl_enabled()
     bf16_qkv_linear_kernel[(triton.cdiv(n, QKV_BLOCK_N), triton.cdiv(m, block_m))](
-        xq, xk, xv, weight, out, m, n, k,
-        xq.stride(0), xk.stride(0), xv.stride(0), weight.stride(0), out.stride(0), *bounds,
-        BN=QKV_BLOCK_N, BK=256, MP=block_m, USE_PDL=pdl, num_warps=4, **({"launch_pdl": True} if pdl else {}),
+        xq,
+        xk,
+        xv,
+        weight,
+        out,
+        m,
+        n,
+        k,
+        xq.stride(0),
+        xk.stride(0),
+        xv.stride(0),
+        weight.stride(0),
+        out.stride(0),
+        *bounds,
+        BN=QKV_BLOCK_N,
+        BK=256,
+        MP=block_m,
+        USE_PDL=pdl,
+        STREAM_W=sm89_wave_tune_enabled(),
+        num_warps=4,
+        **({"launch_pdl": True} if pdl else {}),
     )
 
 
 def bf16_qkv_linear(
-    xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor, weight: torch.Tensor, k_start: int, v_start: int, v_end: int
+    xq: torch.Tensor,
+    xk: torch.Tensor,
+    xv: torch.Tensor,
+    weight: torch.Tensor,
+    k_start: int,
+    v_start: int,
+    v_end: int,
 ) -> torch.Tensor:
     """``[M, N]`` ``x @ weight.T`` with fp32 accumulation, where columns ``[k_start, v_start)`` read ``xk``, ``[v_start, v_end)`` read ``xv`` and all other columns ``xq``."""
-    if all(x.data_ptr() == xq.data_ptr() and x.shape == xq.shape and x.stride() == xq.stride() for x in (xk, xv)):
+    if all(
+        x.data_ptr() == xq.data_ptr()
+        and x.shape == xq.shape
+        and x.stride() == xq.stride()
+        for x in (xk, xv)
+    ):
         return bf16_linear(xq, weight)
     m = xq.shape[0]
     n = weight.shape[0]
@@ -376,9 +497,22 @@ def bf16_qkv_linear(
     out = xq.new_empty((m, n))
     if qkv_kernel_applies((xq, xk, xv), weight, (k_start, v_start, v_end)):
         # NOTE: 16 rows in a 16-row block spill on sm_120; a 32-row block is as fast there
-        launch_qkv_linear(xq, xk, xv, weight, out, (k_start, v_start, v_end), 16 if m < 16 else 32 if m <= 32 else 64)
+        launch_qkv_linear(
+            xq,
+            xk,
+            xv,
+            weight,
+            out,
+            (k_start, v_start, v_end),
+            16 if m < 16 else 32 if m <= 32 else 64,
+        )
         return out
-    for x, lo, hi in ((xq, 0, k_start), (xk, k_start, v_start), (xv, v_start, v_end), (xq, v_end, n)):
+    for x, lo, hi in (
+        (xq, 0, k_start),
+        (xk, k_start, v_start),
+        (xv, v_start, v_end),
+        (xq, v_end, n),
+    ):
         if hi > lo:
             torch.mm(x, weight[lo:hi].t(), out=out[:, lo:hi])
     return out

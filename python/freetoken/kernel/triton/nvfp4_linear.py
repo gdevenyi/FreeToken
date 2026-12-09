@@ -38,6 +38,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from freetoken.env import env_bool
 from freetoken.kernel.triton.e4m3_compat import (
     e4m3_kernel_view,
     e4m3_native_cx,
@@ -76,6 +77,55 @@ _GEMM_SPLITK_TARGET = 1024  # target total programs for the split-K grid (M > 16
 _GEMM_BLOCK_REGS = 118 * 128
 _GEMM_BLOCK_SMEM = 36 << 10
 _GEMM_WAVE: dict = {}
+
+
+def sm89_wave_tune_enabled() -> bool:
+    """Whether 142-SM / 96 MiB L2 Ada micro-tuning is enabled (FREETOKEN_SM89_WAVE_TUNE, default 1)."""
+    return env_bool("FREETOKEN_SM89_WAVE_TUNE", True)
+
+
+def pick_split_k_wave_floor(
+    num_mn: int,
+    num_tiles: int,
+    wave: int,
+    *,
+    max_split: int = 32,
+    min_tiles_per_split: int = 2,
+) -> int:
+    """Floor Split-K to a wave multiple of ``wave`` (SM count * occupancy) to avoid partial-wave tails.
+
+    Modeled on tessera #2694: on non-power-of-2 SM counts such as 142-SM RTX 6000 Ada, rounding
+    Split-K to a power of two often lands just past a wave boundary and pays a near-empty second
+    wave. Flooring ``wave // num_mn`` fills at most one full wave, and re-tightening against
+    ``cdiv(num_tiles, split_k)`` avoids idle K-slices.
+    """
+    if num_mn <= 0 or num_tiles <= 1 or wave <= 0:
+        return 1
+    max_sk = min(max_split, max(1, num_tiles // max(1, min_tiles_per_split)))
+    if num_tiles <= 16:
+        max_sk = min(max_split, num_tiles)
+    if num_mn >= wave or max_sk <= 1:
+        return 1
+    split_k = min(max_sk, max(1, wave // num_mn))
+    if split_k <= 1:
+        return 1
+    # Remove any idle K-slices: cdiv(num_tiles, tiles_per) <= split_k.
+    tiles_per = triton.cdiv(num_tiles, split_k)
+    split_k = triton.cdiv(num_tiles, tiles_per)
+    # If an exact divisor of num_tiles sits within 15% of split_k, take it to unlock mask-free EVEN_K.
+    if num_tiles % split_k != 0 and split_k >= 3:
+        lo = max(2, int(split_k * 0.85))
+        for cand in range(split_k - 1, lo - 1, -1):
+            if num_tiles % cand == 0:
+                return cand
+    return max(1, split_k)
+
+
+def _gemv_wave(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(idx)
+    # 4-warp GEMV uses zero SMEM and low regs -> fits 4 resident blocks/SM on Ada/Hopper/Blackwell.
+    return props.multi_processor_count * 4
 
 
 def _gemm_wave(device: torch.device) -> int:
@@ -183,7 +233,9 @@ def _nvfp4_gemv_kernel(
     BLOCK_KW: tl.constexpr,
     OUT: tl.constexpr,
     EVEN_K: tl.constexpr,
+    STREAM_W: tl.constexpr = False,
 ):
+    W_EVICT: tl.constexpr = "evict_first" if STREAM_W else ""
     pid_n = tl.program_id(0)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     n_mask = offs_n < N
@@ -198,18 +250,33 @@ def _nvfp4_gemv_kernel(
         offs_a = kw_start * BLOCK_KW * 8 + tl.arange(0, BLOCK_KW * 8)
         if EVEN_K:
             word = tl.load(
-                p_base + widx[:, None] * stride_pkw, mask=n_mask[None, :], other=0
+                p_base + widx[:, None] * stride_pkw,
+                mask=n_mask[None, :],
+                other=0,
+                eviction_policy=W_EVICT,
             )
             # 8 codes/word fall in the same or adjacent 16-wide block -> one scale per word.
             s_ptrs = s_base + (widx[:, None] // 2) * stride_sblk
             if e4m3_native_cx():
                 scale = (
-                    tl.load(s_ptrs, mask=n_mask[None, :], other=0.0).to(tl.float32)
+                    tl.load(
+                        s_ptrs,
+                        mask=n_mask[None, :],
+                        other=0.0,
+                        eviction_policy=W_EVICT,
+                    ).to(tl.float32)
                     * 16384.0
                 )
             else:
                 scale = (
-                    e4m3_u8_to_f32(tl.load(s_ptrs, mask=n_mask[None, :], other=0))
+                    e4m3_u8_to_f32(
+                        tl.load(
+                            s_ptrs,
+                            mask=n_mask[None, :],
+                            other=0,
+                            eviction_policy=W_EVICT,
+                        )
+                    )
                     * 16384.0
                 )
             a_vec = tl.load(a_ptr + offs_a).to(tl.float32)
@@ -219,13 +286,32 @@ def _nvfp4_gemv_kernel(
                 p_base + widx[:, None] * stride_pkw,
                 mask=w_mask[:, None] & n_mask[None, :],
                 other=0,
+                eviction_policy=W_EVICT,
             )
             s_ptrs = s_base + (widx[:, None] // 2) * stride_sblk
             s_mask = w_mask[:, None] & n_mask[None, :]
             if e4m3_native_cx():
-                scale = tl.load(s_ptrs, mask=s_mask, other=0.0).to(tl.float32) * 16384.0
+                scale = (
+                    tl.load(
+                        s_ptrs,
+                        mask=s_mask,
+                        other=0.0,
+                        eviction_policy=W_EVICT,
+                    ).to(tl.float32)
+                    * 16384.0
+                )
             else:
-                scale = e4m3_u8_to_f32(tl.load(s_ptrs, mask=s_mask, other=0)) * 16384.0
+                scale = (
+                    e4m3_u8_to_f32(
+                        tl.load(
+                            s_ptrs,
+                            mask=s_mask,
+                            other=0,
+                            eviction_policy=W_EVICT,
+                        )
+                    )
+                    * 16384.0
+                )
             a_vec = tl.load(a_ptr + offs_a, mask=offs_a < K, other=0.0).to(tl.float32)
 
         a0, a1, a2, a3, a4, a5, a6, a7 = _split8(a_vec, BLOCK_KW)
@@ -273,12 +359,14 @@ def _nvfp4_gemv_splitk_kernel(
     SPLIT_K: tl.constexpr,
     OUT: tl.constexpr,
     EVEN_K: tl.constexpr,
+    STREAM_W: tl.constexpr = False,
 ):
     """Split-K decode GEMV for small N: each ``(pid_n, pid_k)`` reduces ``tiles_per`` word-
     tiles of K into a partial sum; many more programs than the single-pass kernel -> fills
     the SMs when ``N`` is small (shared expert). The last program to land a partial for an
     N-tile reduces all SPLIT_K partials and writes the global-scaled output in-kernel (the
     acq_rel arrival atomic orders the partial stores), so no separate reduce launch."""
+    W_EVICT: tl.constexpr = "evict_first" if STREAM_W else ""
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -294,17 +382,32 @@ def _nvfp4_gemv_splitk_kernel(
         offs_a = (tile_start + t) * BLOCK_KW * 8 + tl.arange(0, BLOCK_KW * 8)
         if EVEN_K:
             word = tl.load(
-                p_base + widx[:, None] * stride_pkw, mask=n_mask[None, :], other=0
+                p_base + widx[:, None] * stride_pkw,
+                mask=n_mask[None, :],
+                other=0,
+                eviction_policy=W_EVICT,
             )
             s_ptrs = s_base + (widx[:, None] // 2) * stride_sblk
             if e4m3_native_cx():
                 scale = (
-                    tl.load(s_ptrs, mask=n_mask[None, :], other=0.0).to(tl.float32)
+                    tl.load(
+                        s_ptrs,
+                        mask=n_mask[None, :],
+                        other=0.0,
+                        eviction_policy=W_EVICT,
+                    ).to(tl.float32)
                     * 16384.0
                 )
             else:
                 scale = (
-                    e4m3_u8_to_f32(tl.load(s_ptrs, mask=n_mask[None, :], other=0))
+                    e4m3_u8_to_f32(
+                        tl.load(
+                            s_ptrs,
+                            mask=n_mask[None, :],
+                            other=0,
+                            eviction_policy=W_EVICT,
+                        )
+                    )
                     * 16384.0
                 )
             a_vec = tl.load(a_ptr + offs_a).to(tl.float32)
@@ -314,13 +417,32 @@ def _nvfp4_gemv_splitk_kernel(
                 p_base + widx[:, None] * stride_pkw,
                 mask=w_mask[:, None] & n_mask[None, :],
                 other=0,
+                eviction_policy=W_EVICT,
             )
             s_ptrs = s_base + (widx[:, None] // 2) * stride_sblk
             s_mask = w_mask[:, None] & n_mask[None, :]
             if e4m3_native_cx():
-                scale = tl.load(s_ptrs, mask=s_mask, other=0.0).to(tl.float32) * 16384.0
+                scale = (
+                    tl.load(
+                        s_ptrs,
+                        mask=s_mask,
+                        other=0.0,
+                        eviction_policy=W_EVICT,
+                    ).to(tl.float32)
+                    * 16384.0
+                )
             else:
-                scale = e4m3_u8_to_f32(tl.load(s_ptrs, mask=s_mask, other=0)) * 16384.0
+                scale = (
+                    e4m3_u8_to_f32(
+                        tl.load(
+                            s_ptrs,
+                            mask=s_mask,
+                            other=0,
+                            eviction_policy=W_EVICT,
+                        )
+                    )
+                    * 16384.0
+                )
             a_vec = tl.load(a_ptr + offs_a, mask=offs_a < K, other=0.0).to(tl.float32)
 
         a0, a1, a2, a3, a4, a5, a6, a7 = _split8(a_vec, BLOCK_KW)
@@ -380,9 +502,19 @@ def _gemv(
     K_WORDS = K // 8
     n_blocks_n = triton.cdiv(N, sk_block_n)
     num_tiles = triton.cdiv(K_WORDS, _GEMV_SPLITK_BLOCK_KW)
-    # Target ~a thousand blocks total; pow2 split_k -> stable reduction order.
-    split_k = max(1, min(_GEMV_SPLITK_TARGET // max(n_blocks_n, 1), num_tiles))
-    split_k = 1 << (split_k.bit_length() - 1)
+    wave_tune = sm89_wave_tune_enabled()
+    if wave_tune:
+        split_k = pick_split_k_wave_floor(
+            n_blocks_n,
+            num_tiles,
+            _gemv_wave(a.device),
+            max_split=32,
+            min_tiles_per_split=1,
+        )
+    else:
+        # Target ~a thousand blocks total; pow2 split_k -> stable reduction order.
+        split_k = max(1, min(_GEMV_SPLITK_TARGET // max(n_blocks_n, 1), num_tiles))
+        split_k = 1 << (split_k.bit_length() - 1)
 
     if (
         split_k == 1
@@ -404,6 +536,7 @@ def _gemv(
             BLOCK_KW=block_kw,
             OUT=out_tl,
             EVEN_K=even,
+            STREAM_W=wave_tune,
             num_warps=_GEMV_WARPS,
         )
         return out
@@ -436,6 +569,7 @@ def _gemv(
         SPLIT_K=split_k,
         OUT=out_tl,
         EVEN_K=even,
+        STREAM_W=wave_tune,
         num_warps=_GEMV_WARPS,
     )
     return out
@@ -501,7 +635,9 @@ def _nvfp4_gemm_kernel(
     SPLIT_K: tl.constexpr,
     OUT: tl.constexpr,
     EVEN_K: tl.constexpr,
+    STREAM_W: tl.constexpr = False,
 ):
+    W_EVICT: tl.constexpr = "evict_first" if STREAM_W else ""
     pid_mn = tl.program_id(0)
     pid_k = tl.program_id(1)
     num_pid_n = tl.cdiv(N, BLOCK_N)
@@ -535,25 +671,57 @@ def _nvfp4_gemm_kernel(
     acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
     for t in range(tiles_per):
         if EVEN_K:
-            word = tl.load(b_ptrs, mask=n_mask[:, None], other=0)
+            word = tl.load(
+                b_ptrs, mask=n_mask[:, None], other=0, eviction_policy=W_EVICT
+            )
             if e4m3_native_cx():
                 s128 = (
-                    tl.load(s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float16)
+                    tl.load(
+                        s_ptrs,
+                        mask=n_mask[:, None],
+                        other=0.0,
+                        eviction_policy=W_EVICT,
+                    ).to(tl.float16)
                     * 128.0
                 )
             else:
                 s128 = e4m3_u8_to_f16_x128(
-                    tl.load(s_ptrs, mask=n_mask[:, None], other=0)
+                    tl.load(
+                        s_ptrs,
+                        mask=n_mask[:, None],
+                        other=0,
+                        eviction_policy=W_EVICT,
+                    )
                 )
             a_tile = tl.load(a_ptrs, mask=m_mask[:, None], other=0.0)
         else:
             kw_ok = (tile0 + t) * BLOCK_KW + offs_kw < K_WORDS
-            word = tl.load(b_ptrs, mask=n_mask[:, None] & kw_ok[None, :], other=0)
+            word = tl.load(
+                b_ptrs,
+                mask=n_mask[:, None] & kw_ok[None, :],
+                other=0,
+                eviction_policy=W_EVICT,
+            )
             s_mask = n_mask[:, None] & kw_ok[None, :]
             if e4m3_native_cx():
-                s128 = tl.load(s_ptrs, mask=s_mask, other=0.0).to(tl.float16) * 128.0
+                s128 = (
+                    tl.load(
+                        s_ptrs,
+                        mask=s_mask,
+                        other=0.0,
+                        eviction_policy=W_EVICT,
+                    ).to(tl.float16)
+                    * 128.0
+                )
             else:
-                s128 = e4m3_u8_to_f16_x128(tl.load(s_ptrs, mask=s_mask, other=0))
+                s128 = e4m3_u8_to_f16_x128(
+                    tl.load(
+                        s_ptrs,
+                        mask=s_mask,
+                        other=0,
+                        eviction_policy=W_EVICT,
+                    )
+                )
             ak_ok = (tile0 + t) * BLOCK_KW * 8 + offs_ak < K
             a_tile = tl.load(a_ptrs, mask=m_mask[:, None] & ak_ok[None, :], other=0.0)
 
@@ -653,13 +821,19 @@ def _nvfp4_gemm_splitk_reduce_kernel(
     )
 
 
-def _pick_split_k_bm16(num_mn: int, num_tiles: int, wave: int) -> int:
+def _pick_split_k_bm16(
+    num_mn: int, num_tiles: int, wave: int, *, wave_tune: bool = False
+) -> int:
     """Split-K for the M <= 16 (decode-batch) grid. At these M the op is pure weight
     streaming, so the grid must reach ~one wave of blocks (``wave`` = SM count x resident
     blocks/SM, see :func:`_gemm_wave`) before bandwidth saturates -- but each program
     still needs >= ~3 K-tiles or the load pipeline never leaves its ramp. Thresholds
     fitted on H100 against Marlin (qkv/o_proj/gate_up/down + shared-expert shapes); the
     wave scaling is what carries them to other SM counts/occupancies."""
+    if wave_tune:
+        return pick_split_k_wave_floor(
+            num_mn, num_tiles, wave, max_split=16, min_tiles_per_split=3
+        )
     max_sk = max(num_tiles // 3, 1)
     if (
         num_tiles <= 16
@@ -704,8 +878,15 @@ def _gemm_inkernel(
     K_WORDS = K // 8
     num_mn = triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N)
     num_tiles = triton.cdiv(K_WORDS, _GEMM_BLOCK_KW)
+    wave_tune = sm89_wave_tune_enabled()
     if BLOCK_M == 16:
-        split_k = _pick_split_k_bm16(num_mn, num_tiles, _gemm_wave(a.device))
+        split_k = _pick_split_k_bm16(
+            num_mn, num_tiles, _gemm_wave(a.device), wave_tune=wave_tune
+        )
+    elif wave_tune:
+        split_k = pick_split_k_wave_floor(
+            num_mn, num_tiles, _gemm_wave(a.device), max_split=16, min_tiles_per_split=2
+        )
     else:
         split_k = max(1, min(_GEMM_SPLITK_TARGET // max(num_mn, 1), num_tiles))
         split_k = 1 << (split_k.bit_length() - 1)
@@ -753,6 +934,7 @@ def _gemm_inkernel(
         SPLIT_K=split_k,
         OUT=_TL_DTYPE[compute],
         EVEN_K=even,
+        STREAM_W=wave_tune,
         num_warps=num_warps,
         num_stages=num_stages,
     )

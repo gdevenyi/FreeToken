@@ -182,6 +182,8 @@ class EnvClassSingleton:
     NVFP4_FUSED_SWIGLU = EnvBool(True)
     # L2-hot down-proj epilogue + discard.global.L2 on dead NVFP4 MoE prefill scratch lines on sm_80+ (0 = off)
     NVFP4_L2_DISCARD = EnvBool(True)
+    # 142-SM / 96 MiB L2 Ada (sm_89) micro-tuning: wave-floored Split-K, L2 swizzle=16, Marlin wave-2 persistent launch, streaming L2 eviction hints (0 = off)
+    SM89_WAVE_TUNE = EnvBool(True)
 
     def __new__(cls):
         # single instance

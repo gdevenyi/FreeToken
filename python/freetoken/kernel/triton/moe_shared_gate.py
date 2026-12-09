@@ -14,8 +14,12 @@ import functools
 import torch
 import triton
 import triton.language as tl
-
+from freetoken.env import env_bool
 from freetoken.utils.arch import is_sm90_supported
+
+
+def _sm89_wave_tune() -> bool:
+    return env_bool("FREETOKEN_SM89_WAVE_TUNE", True)
 
 
 @functools.cache
@@ -37,7 +41,9 @@ def _gate_sigmoid_kernel(
     HIDDEN: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     launch_pdl: tl.constexpr,
+    STREAM_IN: tl.constexpr = False,
 ) -> None:
+    IN_EVICT: tl.constexpr = "evict_first" if STREAM_IN else ""
     # row * stride can overflow int32 for large token counts.
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_SIZE)
@@ -48,7 +54,12 @@ def _gate_sigmoid_kernel(
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
 
-    h = tl.load(hidden_ptr + row * stride_h + offs, mask=mask, other=0.0).to(tl.float32)
+    h = tl.load(
+        hidden_ptr + row * stride_h + offs,
+        mask=mask,
+        other=0.0,
+        eviction_policy=IN_EVICT,
+    ).to(tl.float32)
 
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
@@ -56,7 +67,9 @@ def _gate_sigmoid_kernel(
     tl.store(gate_ptr + row, tl.sigmoid(tl.sum(h * w, axis=0)))
 
 
-def shared_gate_sigmoid(hidden_states: torch.Tensor, gate_weight: torch.Tensor) -> torch.Tensor:
+def shared_gate_sigmoid(
+    hidden_states: torch.Tensor, gate_weight: torch.Tensor
+) -> torch.Tensor:
     """Per-token ``sigmoid(hidden_states @ gate_weight)`` as fp32 [num_tokens]."""
     num_tokens, hidden_dim = hidden_states.shape
     assert hidden_states.stride(1) == 1, "shared gate requires unit inner stride"
@@ -71,6 +84,7 @@ def shared_gate_sigmoid(hidden_states: torch.Tensor, gate_weight: torch.Tensor) 
         HIDDEN=hidden_dim,
         BLOCK_SIZE=triton.next_power_of_2(hidden_dim),
         launch_pdl=_pdl_supported(),
+        STREAM_IN=_sm89_wave_tune(),
         num_warps=_reduction_warps(hidden_dim, num_tokens),
     )
     return gate
@@ -88,7 +102,9 @@ def _gate_mul_add_kernel(
     HIDDEN: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     launch_pdl: tl.constexpr,
+    STREAM_IN: tl.constexpr = False,
 ) -> None:
+    IN_EVICT: tl.constexpr = "evict_first" if STREAM_IN else ""
     row = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1)
     offs = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -98,8 +114,18 @@ def _gate_mul_add_kernel(
         tl.extra.cuda.gdc_wait()
 
     gate = tl.load(gate_ptr + row)
-    routed = tl.load(routed_ptr + row * stride_r + offs, mask=mask, other=0.0).to(tl.float32)
-    shared = tl.load(shared_ptr + row * stride_s + offs, mask=mask, other=0.0).to(tl.float32)
+    routed = tl.load(
+        routed_ptr + row * stride_r + offs,
+        mask=mask,
+        other=0.0,
+        eviction_policy=IN_EVICT,
+    ).to(tl.float32)
+    shared = tl.load(
+        shared_ptr + row * stride_s + offs,
+        mask=mask,
+        other=0.0,
+        eviction_policy=IN_EVICT,
+    ).to(tl.float32)
 
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
@@ -129,6 +155,7 @@ def shared_gate_mul_add(
         HIDDEN=hidden_dim,
         BLOCK_SIZE=block_size,
         launch_pdl=_pdl_supported(),
+        STREAM_IN=_sm89_wave_tune(),
         num_warps=4,
     )
     return out

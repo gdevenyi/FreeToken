@@ -444,8 +444,13 @@ def fused_experts_fp8_tensor(
     inter = two_i // 2
     dev, dt = hidden_states.device, hidden_states.dtype
 
+    from freetoken.kernel.nvfp4_moe import (
+        l2_group_size_m_for_bytes,
+        sm89_wave_tune_enabled,
+    )
+
     l2_bytes = torch.cuda.get_device_properties(dev).L2_cache_size
-    group_m = 16 if l2_bytes >= (48 << 20) else 8
+    group_m = l2_group_size_m_for_bytes(l2_bytes, wave_tune=sm89_wave_tune_enabled())
     cfg = {
         "BLOCK_SIZE_M": 64 if M > 64 else 16,
         "BLOCK_SIZE_N": 128,

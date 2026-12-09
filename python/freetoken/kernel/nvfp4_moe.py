@@ -96,6 +96,37 @@ def nvfp4_l2_discard_enabled() -> bool:
     return env_bool("FREETOKEN_NVFP4_L2_DISCARD", True)
 
 
+def sm89_wave_tune_enabled() -> bool:
+    """Whether 142-SM / 96 MiB L2 Ada micro-tuning is enabled (FREETOKEN_SM89_WAVE_TUNE, default 1)."""
+    return env_bool("FREETOKEN_SM89_WAVE_TUNE", True)
+
+
+def l2_group_size_m_for_bytes(l2_bytes: int, *, wave_tune: bool = True) -> int:
+    """L2-aware CTA swizzle group height (project-maya e073135b).
+
+    GPUs with >= 48 MiB L2 (RTX 6000 Ada 96 MiB, L40S/L4 48 MiB, RTX 4090 72 MiB) retain wider
+    M-swizzle groups (GROUP_SIZE_M=16) without thrashing L2.
+    """
+    if not wave_tune:
+        return 8
+    if l2_bytes >= (48 << 20):
+        return 16
+    if l2_bytes >= (16 << 20):
+        return 8
+    return 4
+
+
+@functools.lru_cache(maxsize=None)
+def _device_l2_bytes(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).L2_cache_size)
+
+
+def _l2_group_size_m(device_index: int) -> int:
+    return l2_group_size_m_for_bytes(
+        _device_l2_bytes(device_index), wave_tune=sm89_wave_tune_enabled()
+    )
+
+
 @triton.jit
 def _moe_sum_reduce_l2_discard_kernel(
     in_ptr,
@@ -474,6 +505,7 @@ def _gluon_prefill_config_sm89(
     block_m: int,
     rho_class: str,
     *,
+    group_size_m: int = 8,
     f16_acc: bool = False,
     l2_evict_w: bool = False,
     l2_keep_out: bool = False,
@@ -487,7 +519,7 @@ def _gluon_prefill_config_sm89(
             BLOCK_SIZE_M=block_m,
             BLOCK_SIZE_N=128,
             BLOCK_SIZE_K=64,
-            GROUP_SIZE_M=8,
+            GROUP_SIZE_M=group_size_m,
             STAGES=2,
             MMA_WARPS_N=8,
             num_warps=8,
@@ -499,7 +531,7 @@ def _gluon_prefill_config_sm89(
             BLOCK_SIZE_M=block_m,
             BLOCK_SIZE_N=128,
             BLOCK_SIZE_K=block_k,
-            GROUP_SIZE_M=8,
+            GROUP_SIZE_M=group_size_m,
             STAGES=2,
             MMA_WARPS_N=4,
             num_warps=4,
@@ -663,7 +695,7 @@ def prefill_config(
         BLOCK_SIZE_M=block_m,
         BLOCK_SIZE_N=block_n,
         BLOCK_SIZE_KB=block_kb,
-        GROUP_SIZE_M=8,
+        GROUP_SIZE_M=_l2_group_size_m(device_index),
         num_warps=4,
         num_stages=stages,
         FAST_DECODE=_prefill_fast_decode(block_m, per_expert, device_index),
@@ -713,6 +745,7 @@ def prefill_gemm(
                 packed.shape[2] * 2,
                 cfg["BLOCK_SIZE_M"],
                 _device_rho_class(a.device.index),
+                group_size_m=_l2_group_size_m(a.device.index),
                 f16_acc=sm89_f16acc_enabled(),
                 l2_evict_w=l2_discard,
                 l2_keep_out=l2_keep_out,

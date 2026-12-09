@@ -22,6 +22,7 @@ import math
 
 import torch
 
+from freetoken.env import env_bool
 from freetoken.kernel import backend
 from freetoken.utils import init_logger
 
@@ -386,6 +387,60 @@ def _marlin_ep_identity_map(
     return m
 
 
+def sm89_marlin_persistent_blocks(
+    mn_tiles: int,
+    k_tiles: int,
+    sms: int,
+    tile_smem: int,
+    max_shared_mem: int,
+    *,
+    wave_tune: bool = True,
+) -> int:
+    """Wave-2 persistent launch heuristic for Marlin on sm_89 (warp34 24d75b5).
+
+    Returns target ``blocks_per_sm`` (2 when work >= 2 full SM waves and SMEM fits 2 CTAs/SM,
+    else 1) so Marlin hides HBM latency across 142 SMs on RTX 6000 Ada without thrashing SMEM.
+    """
+    if not wave_tune or sms <= 0 or mn_tiles <= 0 or k_tiles <= 0:
+        return 1
+    max_occ = max(1, min(max_shared_mem // max(tile_smem, 1), 2))
+    if max_occ >= 2 and mn_tiles * k_tiles >= sms * 2:
+        return 2
+    return 1
+
+
+def _sm89_marlin_launch_hints(
+    hidden_states: torch.Tensor,
+    gate_up_q: torch.Tensor,
+    top_k: int,
+    accepted: frozenset[str],
+) -> dict[str, int]:
+    """Optional wave-2 persistent launch kwargs when exposed by the installed vLLM Marlin op."""
+    if (
+        not env_bool("FREETOKEN_SM89_WAVE_TUNE", True)
+        or not hidden_states.is_cuda
+        or "blocks_per_sm" not in accepted
+    ):
+        return {}
+    dev = hidden_states.device
+    if torch.cuda.get_device_capability(dev) != (8, 9):
+        return {}
+    props = torch.cuda.get_device_properties(dev)
+    mn_tiles = max(1, (hidden_states.shape[0] * top_k + 15) // 16) * max(
+        1, (gate_up_q.shape[2] + 63) // 64
+    )
+    k_tiles = max(1, gate_up_q.shape[1] // 4)
+    bps = sm89_marlin_persistent_blocks(
+        mn_tiles,
+        k_tiles,
+        props.multi_processor_count,
+        tile_smem=48 << 10,
+        max_shared_mem=props.shared_memory_per_multiprocessor,
+        wave_tune=True,
+    )
+    return {"blocks_per_sm": bps}
+
+
 def marlin_fused_experts(
     hidden_states: torch.Tensor,
     gate_up_q: torch.Tensor,
@@ -453,6 +508,9 @@ def marlin_fused_experts(
         kwargs["expert_map"] = expert_map
     if "gating_output" in accepted:
         kwargs["gating_output"] = None
+    kwargs.update(
+        _sm89_marlin_launch_hints(hidden_states, gate_up_q, topk_ids.shape[1], accepted)
+    )
     return fused_marlin_moe(
         hidden_states,
         gate_up_q,

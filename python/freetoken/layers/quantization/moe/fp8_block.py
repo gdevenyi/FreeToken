@@ -28,6 +28,7 @@ from .nvfp4 import (
     _import_fused_marlin_moe,
     _marlin_ep_identity_map,
     _marlin_fused_params,
+    _sm89_marlin_launch_hints,
 )
 
 logger = init_logger(__name__)
@@ -54,12 +55,11 @@ def _fp8_marlin_symbols_ok() -> bool:
     if vLLM is absent or incompatible.
     """
     try:
+        from vllm import _custom_ops as ops
         from vllm.model_executor.layers.quantization.utils.marlin_utils import (  # noqa: F401
             marlin_permute_scales,
         )
         from vllm.scalar_type import scalar_types
-
-        from vllm import _custom_ops as ops
 
         _ = ops.gptq_marlin_repack
         _ = scalar_types.float8_e4m3fn.id
@@ -113,11 +113,10 @@ def _marlin_pack_fp8_proj(
     scales in-loop before BF16 MMA and avoids post-K-loop underflow on ``group_blocks=-1``.
     Returns ``(qweight [size_k // 16, size_n * 4] int32, marlin_scales [size_k // 128, size_n] scale_dtype)``.
     """
+    from vllm import _custom_ops as ops
     from vllm.model_executor.layers.quantization.utils.marlin_utils import (
         marlin_permute_scales,
     )
-
-    from vllm import _custom_ops as ops
 
     assert weight.dtype == FP8, f"expected float8_e4m3fn weight, got {weight.dtype}"
     assert weight.shape == (size_n, size_k), (tuple(weight.shape), (size_n, size_k))
@@ -230,6 +229,9 @@ def marlin_fused_experts_fp8(
         kwargs["expert_map"] = expert_map
     if "gating_output" in accepted:
         kwargs["gating_output"] = None
+    kwargs.update(
+        _sm89_marlin_launch_hints(hidden_states, gate_up_q, topk_ids.shape[1], accepted)
+    )
     return fused_marlin_moe(
         hidden_states.contiguous(),
         gate_up_q,

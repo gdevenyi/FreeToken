@@ -18,11 +18,11 @@ import functools
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice
-from triton.language.extra.cuda import gdc_wait, gdc_launch_dependents
-from triton.language import target_info
-
+from freetoken.env import env_bool
 from freetoken.utils.arch import is_rocm, is_sm90_supported
+from triton.language import target_info
+from triton.language.extra import libdevice
+from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
 SILU = 0
 GELU = 1
@@ -58,8 +58,12 @@ def _fast_tanh(x):
         return libdevice.tanh(x)
     # PTX tanh.approx.f32 — single HW op, matches flashinfer math::tanh.
     return tl.inline_asm_elementwise(
-        "tanh.approx.f32 $0, $1;", "=f,f", [x],
-        dtype=tl.float32, is_pure=True, pack=1,
+        "tanh.approx.f32 $0, $1;",
+        "=f,f",
+        [x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
     )
 
 
@@ -69,8 +73,12 @@ def _fast_ex2(x):
         return libdevice.exp2(x)
     # PTX ex2.approx.f32 — matches __expf fast path used by flashinfer silu.
     return tl.inline_asm_elementwise(
-        "ex2.approx.f32 $0, $1;", "=f,f", [x],
-        dtype=tl.float32, is_pure=True, pack=1,
+        "ex2.approx.f32 $0, $1;",
+        "=f,f",
+        [x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
     )
 
 
@@ -84,7 +92,9 @@ def _act_and_mul_kernel(
     ACT: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    STREAM_IN: tl.constexpr = False,
 ):
+    IN_EVICT: tl.constexpr = "evict_first" if STREAM_IN else ""
     # One program handles a contiguous BLOCK_D chunk of one output row.
     row = tl.program_id(0).to(tl.int64)
     col_blk = tl.program_id(1)
@@ -98,8 +108,12 @@ def _act_and_mul_kernel(
     # once all reads are issued.
     if ENABLE_PDL:
         gdc_wait()
-    gate = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
-    up = tl.load(x_row + d + cols, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(x_row + cols, mask=mask, other=0.0, eviction_policy=IN_EVICT).to(
+        tl.float32
+    )
+    up = tl.load(x_row + d + cols, mask=mask, other=0.0, eviction_policy=IN_EVICT).to(
+        tl.float32
+    )
     if ENABLE_PDL:
         gdc_launch_dependents()
 
@@ -120,7 +134,9 @@ def _act_and_mul_kernel(
         up = tl.minimum(tl.maximum(up, -limit), limit)
         act = gate / (1.0 + _fast_ex2(-gate * alpha * _LOG2E))
         y = act * up
-    elif ACT == 5:  # SOFTCAP_SWIGLU (Inkling 2): alpha / limit are the gate / up softcaps
+    elif (
+        ACT == 5
+    ):  # SOFTCAP_SWIGLU (Inkling 2): alpha / limit are the gate / up softcaps
         act = alpha * libdevice.tanh(gate / alpha) / (1.0 + libdevice.exp(-gate))
         y = act * (limit * libdevice.tanh(up / limit))
     else:  # GELU (erf)
@@ -152,8 +168,17 @@ def _act_and_mul(
     block_d = min(triton.next_power_of_2(d), 1024 if M >= 4096 else 512)
     num_stages = 2 if block_d == 1024 else 3
     _act_and_mul_kernel[grid](
-        o2, x2, d, alpha, limit, ACT=kind, ENABLE_PDL=pdl,
-        BLOCK_D=block_d, num_warps=4, num_stages=num_stages,
+        o2,
+        x2,
+        d,
+        alpha,
+        limit,
+        ACT=kind,
+        ENABLE_PDL=pdl,
+        BLOCK_D=block_d,
+        STREAM_IN=env_bool("FREETOKEN_SM89_WAVE_TUNE", True),
+        num_warps=4,
+        num_stages=num_stages,
         **({} if is_rocm() else {"launch_pdl": pdl}),
     )
     return out
