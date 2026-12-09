@@ -152,6 +152,7 @@ class QSASparseMetadata(BaseAttnMetadata):
     k_rope_cache:     torch.Tensor | None = None  # [T, rotary_dim] float32
     # Prefill scoring: row-tile maps per (start, end) row chunk, built by the first QSA layer.
     score_tiles:      dict | None = None
+    union_groups:     tuple | None = None
     is_prefill:       bool = False
     use_dense_bypass: bool = False
     q_index:          torch.Tensor | None = None  # [T, index_heads, index_head_dim], the current layer's normed+roped index queries
@@ -498,6 +499,10 @@ class QSASparseAttnBackend(BaseAttnBackend):
         from freetoken.kernel.triton.qsa import (
             qsa_dense_paged_attention,
             qsa_sparse_paged_attention,
+            qsa_union_eligible,
+            qsa_union_group_map,
+            qsa_union_paged_attention,
+            union_group_shape,
         )
 
         md = batch.attn_metadata
@@ -514,6 +519,45 @@ class QSASparseAttnBackend(BaseAttnBackend):
                 md.seq_lens,
                 md.positions,
                 md.max_extend_len,
+                out=torch.empty_like(q),
+                kv_format=self.kvcache.kv_format,
+                k_scale=self.kvcache.k_scale(layer_id),
+                v_scale=self.kvcache.v_scale(layer_id),
+                output_gate=output_gate,
+            )
+        if md.is_prefill and qsa_union_eligible(
+            q.shape[0],
+            q.shape[1],
+            k_cache.shape[2],
+            self.head_dim,
+            self.ratio,
+            self.page_size,
+        ):
+            if md.union_groups is None:
+                g_rows, _, _, _ = union_group_shape(q.shape[1] // k_cache.shape[2])
+                md.union_groups = qsa_union_group_map(
+                    md.qo_indptr_cpu,
+                    md.kv_len_cpu,
+                    g_rows,
+                    self.ratio,
+                    self.device,
+                )
+            triton_indices = (
+                indices[:, : self.select_width]
+                if indices.shape[1] != self.select_width
+                else indices
+            )
+            return qsa_union_paged_attention(
+                q,
+                k_cache,
+                v_cache,
+                triton_indices,
+                md.block_table,
+                md.seq_lens,
+                md.positions,
+                md.union_groups,
+                self.ratio,
+                self.block_topk,
                 out=torch.empty_like(q),
                 kv_format=self.kvcache.kv_format,
                 k_scale=self.kvcache.k_scale(layer_id),
