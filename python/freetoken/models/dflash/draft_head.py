@@ -35,9 +35,11 @@ from freetoken.utils import init_logger
 logger = init_logger(__name__)
 
 W4_GROUP_SIZE = 32
-DEFAULT_CTX_ROWS = 1024
+DEFAULT_CTX_ROWS = 2048
 DEFAULT_SPECIAL_TAIL = 256
 VALID_DRAFT_HEAD_MODES = ("off", "q4", "vocab_q4")
+_TP_REBALANCE_CHUNK_ROWS = 4096
+_TP_REBALANCE_MIN_IMBALANCE = 64
 
 try:
     import triton
@@ -304,8 +306,12 @@ def w4a16_g32_triton_linear(
             num_warps=4,
         )
         return y
-    block_m = 16 if m <= 16 else 64
-    block_n, block_k, warps = 64, 64, 4
+    if m <= 16:
+        block_m, block_n, block_k, warps, stages = 16, 64, 64, 4, 3
+    elif m <= 32:
+        block_m, block_n, block_k, warps, stages = 32, 128, 64, 4, 3
+    else:
+        block_m, block_n, block_k, warps, stages = 64, 128, 64, 8, 3
     grid = (triton.cdiv(m, block_m), triton.cdiv(n, block_n))
     _w4a16_g32_gemm_kernel[grid](
         x2,
@@ -328,6 +334,7 @@ def w4a16_g32_triton_linear(
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         num_warps=warps,
+        num_stages=stages,
     )
     return y
 
@@ -523,6 +530,166 @@ def load_static_vocab_ids(
     return sorted(ids_set)
 
 
+def plan_balanced_tp_vocab(
+    global_ids: Sequence[int],
+    tp_size: int,
+    shard_size: int,
+) -> tuple[
+    list[list[int]],
+    list[list[int]],
+    list[list[tuple[int, int, int]]],
+    list[list[int]],
+]:
+    """Plan an exact load-balanced partition of ``global_ids`` across ``tp_size`` ranks.
+
+    Static BPE-prefix vocabularies (e.g. ``[0..106239] + [248064..248319]``) cluster nearly
+    all rows on TP rank 0 under contiguous ``ParallelLMHead`` sharding (106,240 vs 256 on
+    Qwen3.8 TP=2). This planner keeps up to ``ceil(len(global_ids) / tp_size)`` locally owned
+    rows on each rank and assigns surplus rows from overloaded ranks to underloaded ranks so
+    every rank executes the same draft-head GEMM and top-k workload.
+
+    Returns ``(keep, surplus, recv, assigned)`` per rank, where each entry of ``recv[r]`` is
+    ``(src_rank, index_in_src_surplus, global_token_id)`` and ``assigned[r]`` is the exact
+    ordered global token IDs rank ``r`` will hold.
+    """
+    assert tp_size >= 1 and shard_size >= 1
+    owned_by: list[list[int]] = [[] for _ in range(tp_size)]
+    for raw_t in global_ids:
+        tid = int(raw_t)
+        owner = min(max(0, tid // shard_size), tp_size - 1)
+        owned_by[owner].append(tid)
+
+    base_q, rem = divmod(len(global_ids), tp_size)
+    target_counts = [base_q + (1 if r < rem else 0) for r in range(tp_size)]
+
+    keep = [owned_by[r][: target_counts[r]] for r in range(tp_size)]
+    surplus = [owned_by[r][target_counts[r] :] for r in range(tp_size)]
+    pool: list[tuple[int, int, int]] = [
+        (src_r, idx, tid)
+        for src_r in range(tp_size)
+        for idx, tid in enumerate(surplus[src_r])
+    ]
+
+    recv: list[list[tuple[int, int, int]]] = [[] for _ in range(tp_size)]
+    cursor = 0
+    for r in range(tp_size):
+        deficit = target_counts[r] - len(keep[r])
+        if deficit > 0:
+            recv[r] = pool[cursor : cursor + deficit]
+            cursor += deficit
+
+    assigned = [keep[r] + [tid for _, _, tid in recv[r]] for r in range(tp_size)]
+    return keep, surplus, recv, assigned
+
+
+def _quantize_and_rebalance_vocab_tp(
+    *,
+    local_w: torch.Tensor,
+    start: int,
+    tp_rank: int,
+    tp_size: int,
+    shard_size: int,
+    global_list: list[int],
+    comm,
+    group_size: int = W4_GROUP_SIZE,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Quantize local static rows and rebalance surplus quantized rows across TP ranks.
+
+    Returns ``(packed_u8, scales_f16, base_global_ids)`` if rebalancing ran, or ``None``
+    when the static vocab is already balanced across TP ranks.
+    """
+    if tp_size <= 1 or comm is None or len(global_list) < tp_size:
+        return None
+    keep, surplus, recv, assigned = plan_balanced_tp_vocab(
+        global_list, tp_size, shard_size
+    )
+    max_surplus = max((len(s) for s in surplus), default=0)
+    per_rank = max(1, len(global_list) // tp_size)
+    if max_surplus == 0 or (
+        max_surplus <= _TP_REBALANCE_MIN_IMBALANCE and max_surplus * 4 <= per_rank
+    ):
+        return None
+
+    dev = local_w.device
+    k = int(local_w.shape[1])
+    half_k = k // 2
+    num_groups = k // group_size
+    scale_bytes = num_groups * 2
+    row_bytes = half_k + scale_bytes
+
+    my_keep = keep[tp_rank]
+    if my_keep:
+        keep_idx = torch.tensor(
+            [t - start for t in my_keep], dtype=torch.int64, device=dev
+        )
+        keep_qw, keep_sc = quantize_w4_g32(
+            local_w.index_select(0, keep_idx), group_size=group_size
+        )
+    else:
+        keep_qw = torch.empty((0, half_k), dtype=torch.uint8, device=dev)
+        keep_sc = torch.empty((0, num_groups), dtype=torch.float16, device=dev)
+
+    my_surplus = surplus[tp_rank]
+    if my_surplus:
+        sur_idx = torch.tensor(
+            [t - start for t in my_surplus], dtype=torch.int64, device=dev
+        )
+        sur_qw, sur_sc = quantize_w4_g32(
+            local_w.index_select(0, sur_idx), group_size=group_size
+        )
+        surplus_blob = torch.cat([sur_qw, sur_sc.view(torch.uint8)], dim=1).contiguous()
+        del sur_qw, sur_sc
+    else:
+        surplus_blob = torch.empty((0, row_bytes), dtype=torch.uint8, device=dev)
+
+    my_recv = recv[tp_rank]
+    recv_blob = torch.empty((len(my_recv), row_bytes), dtype=torch.uint8, device=dev)
+    # Pre-group receive indices by chunk index for O(1) lookup inside the chunk loop.
+    recv_by_chunk: dict[int, list[tuple[int, int, int]]] = {}
+    for dst_pos, (src_r, s_idx, _tid) in enumerate(my_recv):
+        chunk_id = s_idx // _TP_REBALANCE_CHUNK_ROWS
+        recv_by_chunk.setdefault(chunk_id, []).append(
+            (dst_pos, src_r, s_idx - chunk_id * _TP_REBALANCE_CHUNK_ROWS)
+        )
+
+    for chunk_id, off in enumerate(range(0, max_surplus, _TP_REBALANCE_CHUNK_ROWS)):
+        c_len = min(_TP_REBALANCE_CHUNK_ROWS, max_surplus - off)
+        send_buf = torch.zeros((c_len, row_bytes), dtype=torch.uint8, device=dev)
+        avail = max(0, min(surplus_blob.shape[0] - off, c_len))
+        if avail > 0:
+            send_buf[:avail].copy_(surplus_blob[off : off + avail])
+        gathered = comm.all_gather(send_buf).view(tp_size * c_len, row_bytes)
+        want = recv_by_chunk.get(chunk_id)
+        if want:
+            dst_idx = torch.tensor([w[0] for w in want], dtype=torch.int64, device=dev)
+            src_idx = torch.tensor(
+                [w[1] * c_len + w[2] for w in want], dtype=torch.int64, device=dev
+            )
+            recv_blob.index_copy_(0, dst_idx, gathered.index_select(0, src_idx))
+
+    del surplus_blob
+    if len(my_recv) > 0:
+        recv_qw = recv_blob[:, :half_k].contiguous()
+        recv_sc = recv_blob[:, half_k:].contiguous().view(torch.float16)
+        packed_u8 = (
+            torch.cat([keep_qw, recv_qw], dim=0).contiguous()
+            if keep_qw.shape[0] > 0
+            else recv_qw
+        )
+        scales_f16 = (
+            torch.cat([keep_sc, recv_sc], dim=0).contiguous()
+            if keep_sc.shape[0] > 0
+            else recv_sc
+        )
+    else:
+        packed_u8 = keep_qw
+        scales_f16 = keep_sc
+    del recv_blob, keep_qw, keep_sc
+
+    base_global_ids = torch.tensor(assigned[tp_rank], dtype=torch.int64, device=dev)
+    return packed_u8, scales_f16, base_global_ids
+
+
 class DynamicDraftVocabMap:
     """Host-side ring tracker for unlisted prompt/context tokens within one TP vocab shard.
 
@@ -713,7 +880,20 @@ class DFlashCompressedDraftHead:
         self.n_base = int(base_global_ids.numel())
         self.base_global_ids = base_global_ids  # [n_base] int64 on device
         self._marlin_pack = marlin_pack
+        self._marlin_fns = None
         if marlin_pack is not None:
+            from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+                apply_gptq_marlin_linear,
+            )
+            from vllm.scalar_type import scalar_types
+
+            from freetoken.layers.int8_g32 import _call_gptq_marlin_linear
+
+            self._marlin_fns = (
+                apply_gptq_marlin_linear,
+                scalar_types.uint4b8,
+                _call_gptq_marlin_linear,
+            )
             self.packed_u8 = torch.empty(0, dtype=torch.uint8, device=self.device)
             self.scales_f16 = torch.empty(0, dtype=torch.float16, device=self.device)
         else:
@@ -721,6 +901,10 @@ class DFlashCompressedDraftHead:
             self.scales_f16 = scales_f16
         self.vocab_map = vocab_map
         self.ctx_capacity = ctx_capacity if vocab_map is not None else 0
+        self._note_cap = 0
+        self._note_host: list[torch.Tensor] | None = None
+        self._note_dev: torch.Tensor | None = None
+        self._note_parity = 0
         if self.ctx_capacity > 0:
             self.ctx_weights = torch.zeros(
                 (self.ctx_capacity, self.hidden_size),
@@ -771,6 +955,7 @@ class DFlashCompressedDraftHead:
         vocab_size_target: int | None = None,
         ctx_rows: int = DEFAULT_CTX_ROWS,
         dtype: torch.dtype = torch.bfloat16,
+        comm=None,
     ) -> DFlashCompressedDraftHead | None:
         """Build an online-quantized draft head from ``target_lm_head`` without modifying it."""
         mode = draft_head_mode() if mode is None else mode
@@ -802,12 +987,14 @@ class DFlashCompressedDraftHead:
         start, count = target_lm_head.vocab_range
         vocab_map: DynamicDraftVocabMap | None = None
         ctx_cap = 0
+        packed_u8: torch.Tensor
+        scales_f16: torch.Tensor
 
         if mode == "q4":
             base_global_ids = torch.arange(
                 start, start + count, dtype=torch.int64, device=dev
             )
-            w_sub = local_w
+            packed_u8, scales_f16 = quantize_w4_g32(local_w, group_size=W4_GROUP_SIZE)
         else:
             assert mode == "vocab_q4"
             vpath = draft_vocab_path() if vocab_path is None else vocab_path
@@ -817,28 +1004,44 @@ class DFlashCompressedDraftHead:
             global_list = load_static_vocab_ids(
                 target_lm_head.num_embeddings, path=vpath, target_size=vsize
             )
-            shard_ids = [t for t in global_list if start <= t < start + count]
-            if not shard_ids:
-                # Guarantee every TP shard holds at least one row so collectives stay well-formed.
-                shard_ids = [start]
-            base_global_ids = torch.tensor(shard_ids, dtype=torch.int64, device=dev)
-            local_idx = base_global_ids - start
-            w_sub = local_w.index_select(0, local_idx)
-            per_rank_ctx = max(
-                1, (ctx_rows + target_lm_head.tp_size - 1) // target_lm_head.tp_size
+            tp_size = int(getattr(target_lm_head, "tp_size", 1))
+            shard_size = int(getattr(target_lm_head, "num_embeddings_tp", count))
+            tp_rank = start // shard_size if shard_size > 0 else 0
+            rebalanced = _quantize_and_rebalance_vocab_tp(
+                local_w=local_w,
+                start=start,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                shard_size=shard_size,
+                global_list=global_list,
+                comm=comm,
+                group_size=W4_GROUP_SIZE,
             )
-            unlisted = max(0, count - len(shard_ids))
+            local_static_ids = [t for t in global_list if start <= t < start + count]
+            if rebalanced is not None:
+                packed_u8, scales_f16, base_global_ids = rebalanced
+                map_base_ids: Sequence[int] = global_list
+            else:
+                shard_ids = local_static_ids if local_static_ids else [start]
+                base_global_ids = torch.tensor(shard_ids, dtype=torch.int64, device=dev)
+                local_idx = base_global_ids - start
+                w_sub = local_w.index_select(0, local_idx)
+                packed_u8, scales_f16 = quantize_w4_g32(w_sub, group_size=W4_GROUP_SIZE)
+                del w_sub
+                map_base_ids = shard_ids
+
+            per_rank_ctx = max(1, (ctx_rows + tp_size - 1) // tp_size)
+            unlisted = max(0, count - len(local_static_ids))
             ctx_cap = min(per_rank_ctx, unlisted) if unlisted > 0 else 0
             if ctx_cap > 0:
                 vocab_map = DynamicDraftVocabMap(
                     vocab_start=start,
                     vocab_count=count,
-                    base_global_ids=shard_ids,
+                    base_global_ids=map_base_ids,
                     ctx_capacity=ctx_cap,
                 )
 
-        packed_u8, scales_f16 = quantize_w4_g32(w_sub, group_size=W4_GROUP_SIZE)
-        del w_sub, local_w
+        del local_w
         marlin_pack = _try_pack_marlin_u4b8(
             packed_u8, scales_f16, dtype, group_size=W4_GROUP_SIZE
         )
@@ -863,10 +1066,22 @@ class DFlashCompressedDraftHead:
         )
         return head
 
+    def _ensure_note_bufs(self, n: int) -> None:
+        if n <= self._note_cap and self._note_host is not None:
+            return
+        cap = max(n, self._note_cap * 2, 64)
+        pin = self.device.type == "cuda"
+        self._note_cap = cap
+        self._note_host = [
+            torch.empty((3, cap), dtype=torch.int64, pin_memory=pin) for _ in range(2)
+        ]
+        self._note_dev = torch.empty((3, cap), dtype=torch.int64, device=self.device)
+
     def note_tokens(self, token_ids: Iterable[int]) -> int:
         """Stage newly seen unlisted prompt/context tokens into the static GPU context buffer.
 
         Must be called outside CUDA graph replay (e.g. ``on_prefill`` and ``propose`` pre-replay).
+        Uses double-buffered pinned host staging (non-blocking H2D) to avoid synchronous stalls.
         Returns the number of newly staged rows on this rank.
         """
         if self.vocab_map is None or self.ctx_weights is None:
@@ -874,15 +1089,22 @@ class DFlashCompressedDraftHead:
         updates = self.vocab_map.note_tokens(token_ids)
         if not updates:
             return 0
-        slots = torch.tensor(
-            [u[0] for u in updates], dtype=torch.int64, device=self.device
-        )
-        local_rows = torch.tensor(
-            [u[1] for u in updates], dtype=torch.int64, device=self.device
-        )
-        global_ids = torch.tensor(
-            [u[2] for u in updates], dtype=torch.int64, device=self.device
-        )
+        m = len(updates)
+        self._ensure_note_bufs(m)
+        assert self._note_host is not None and self._note_dev is not None
+        p = self._note_parity
+        self._note_parity ^= 1
+        h_buf = self._note_host[p][:, :m]
+        h_np = h_buf.numpy()
+        for i, (slot, local_row, global_id) in enumerate(updates):
+            h_np[0, i] = slot
+            h_np[1, i] = local_row
+            h_np[2, i] = global_id
+        d_buf = self._note_dev[:, :m]
+        d_buf.copy_(h_buf, non_blocking=self.device.type == "cuda")
+        slots = d_buf[0]
+        local_rows = d_buf[1]
+        global_ids = d_buf[2]
         rows_w = _extract_target_rows_bf16(
             self._target_lm_head, local_rows, dtype=self.act_dtype
         )
@@ -891,31 +1113,26 @@ class DFlashCompressedDraftHead:
         self.ctx_weights.index_copy_(0, slots, rows_w)
         self.ctx_global_ids.index_copy_(0, slots, global_ids)
         self.ctx_valid.index_fill_(0, slots, True)
-        return len(updates)
+        return m
 
     def _base_logits(self, x: torch.Tensor) -> torch.Tensor:
         if self._marlin_pack is not None:
-            from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-                apply_gptq_marlin_linear,
-            )
-            from vllm.scalar_type import scalar_types
-
-            from freetoken.layers.int8_g32 import _call_gptq_marlin_linear
-
+            assert self._marlin_fns is not None
+            apply_fn, w_type, call_fn = self._marlin_fns
             mqw, msc, ws, empty_i32, padded_n = self._marlin_pack
             x2 = x.reshape(-1, self.hidden_size).contiguous()
-            y = _call_gptq_marlin_linear(
-                apply_gptq_marlin_linear,
+            y = call_fn(
+                apply_fn,
                 input_t=x2,
                 weight=mqw,
                 weight_scale=msc,
                 empty_i32=empty_i32,
                 workspace=ws,
-                w_type=scalar_types.uint4b8,
+                w_type=w_type,
                 output_size_per_partition=padded_n,
                 input_size_per_partition=self.hidden_size,
             )
-            return y[:, : self.n_base]
+            return y if padded_n == self.n_base else y[:, : self.n_base].contiguous()
         return w4a16_g32_linear(
             x,
             self.packed_u8,
@@ -932,8 +1149,10 @@ class DFlashCompressedDraftHead:
             top_k_fn = lambda t, kk: torch.topk(t, kk, dim=-1)
         n = x.shape[0]
         base_logits = self._base_logits(x)
+        if not base_logits.is_contiguous():
+            base_logits = base_logits.contiguous()
         k_base = min(k, self.n_base)
-        vals, idx = top_k_fn(base_logits.contiguous(), k_base)
+        vals, idx = top_k_fn(base_logits, k_base)
         vals = vals.float()
         ids = self.base_global_ids[idx.long()]
         if k_base < k:
@@ -942,13 +1161,9 @@ class DFlashCompressedDraftHead:
             ids = F.pad(ids, (0, pad_n), value=0)
 
         if self.ctx_weights is not None and self.ctx_capacity > 0:
-            ctx_logits = F.linear(
-                x.to(self.ctx_weights.dtype), self.ctx_weights
-            ).float()
-            ctx_logits = torch.where(
-                self.ctx_valid.unsqueeze(0),
-                ctx_logits,
-                torch.full_like(ctx_logits, float("-inf")),
+            ctx_logits = F.linear(x.to(self.ctx_weights.dtype), self.ctx_weights)
+            ctx_logits = ctx_logits.masked_fill(
+                ~self.ctx_valid.unsqueeze(0), float("-inf")
             )
             k_ctx = min(k, self.ctx_capacity)
             c_vals, c_idx = torch.topk(ctx_logits, k_ctx, dim=-1)

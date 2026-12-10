@@ -439,7 +439,9 @@ class DFlash2DraftModel(BaseOP):
             torch.tensor([config.mask_token_id], device=device)
         )[0]
         draft._draft_head = DFlashCompressedDraftHead.build_from_lm_head(
-            draft._lm_head, dtype=dtype
+            draft._lm_head,
+            dtype=dtype,
+            comm=draft._comm if draft._lm_head.tp_size > 1 else None,
         )
         return draft
 
