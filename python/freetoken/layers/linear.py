@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import ClassVar, List
+from typing import ClassVar
 
 import torch
 
@@ -54,7 +54,7 @@ class _LinearTPImpl(BaseOP):
         local_osize: int,
         has_bias: bool,
         *,
-        output_sizes: List[int] | None = None,
+        output_sizes: list[int] | None = None,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
         group: ParallelGroup | None = None,
@@ -97,7 +97,7 @@ class LinearReplicated(_LinearTPImpl):
         output_size: int,
         has_bias: bool,
         *,
-        output_sizes: List[int] | None = None,
+        output_sizes: list[int] | None = None,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
     ):
@@ -119,13 +119,14 @@ class LinearColParallelMerged(_LinearTPImpl):
     def __init__(
         self,
         input_size: int,
-        output_sizes: List[int],
+        output_sizes: list[int],
         has_bias: bool,
-        local_output_sizes: List[int] | None = None,
+        local_output_sizes: list[int] | None = None,
         *,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
         group: ParallelGroup | None = None,
+        shard_segments: Segments | None = None,
     ):
         group = group or get_parallel().tp
         if local_output_sizes is None:
@@ -137,6 +138,8 @@ class LinearColParallelMerged(_LinearTPImpl):
                 (size, local != size)
                 for size, local in zip(output_sizes, tp_output_sizes)
             )
+        if shard_segments is not None:
+            segments = shard_segments
         output_size = sum(output_sizes)
         tp_output_size = sum(tp_output_sizes)
         super().__init__(

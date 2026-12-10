@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from freetoken.core import get_global_ctx
-from freetoken.distributed import get_tp_info
+from freetoken.distributed import ShardSpec, get_tp_info, try_get_parallel
 from freetoken.kernel.causal_conv1d import (
     causal_conv1d_decode,
     causal_conv1d_varlen,
@@ -93,10 +93,12 @@ class GatedDeltaNet(BaseOP):
         self._local_key_dim = self._local_num_k_heads * head_k_dim
         self._local_value_dim = self._local_num_v_heads * head_v_dim
         self._local_conv_dim = 2 * self._local_key_dim + self._local_value_dim
-        # quantized checkpoints quantize qkv|z but not b|a, so the fusion splits into a qkvz GEMM and a ba GEMM with their own schemes (matches sglang / vLLM)
-        self._split_in_proj = (
-            quant_config is not None
-            and quant_config.scheme_for(f"{prefix}.in_proj_qkvz") is not None
+        # quantized checkpoints quantize qkv|z (and sometimes b|a, e.g. MXFP8) as separate
+        # projections, so the fusion splits into a qkvz GEMM and a ba GEMM with their own schemes
+        # (matches sglang / vLLM)
+        self._split_in_proj = quant_config is not None and (
+            quant_config.scheme_for(f"{prefix}.in_proj_qkvz") is not None
+            or quant_config.scheme_for(f"{prefix}.in_proj_ba") is not None
         )
 
         self._in_proj_split = [
@@ -105,10 +107,6 @@ class GatedDeltaNet(BaseOP):
             self._local_num_v_heads,
             self._local_num_v_heads,
         ]
-        # the two linears of a checkpoint-declared scheme are not sharded per rank
-        assert not (tp.size > 1 and self._split_in_proj), (
-            "GDN TP shards bf16 or load-time fp8 projections only"
-        )
         if self._int8_dense:
             from freetoken.layers.int8_g32 import Int8G32ColMerged
 
@@ -137,10 +135,20 @@ class GatedDeltaNet(BaseOP):
                 local_output_sizes=[self._local_num_v_heads, self._local_num_v_heads],
             )
         elif self._split_in_proj:
+            # Keep checkpoint-part output_sizes [conv_dim, value_dim] for quant methods
+            # (block-FP8 divisibility & GGUF 2-part types), while ShardSpec splits each
+            # q|k|v|z head segment across TP ranks rather than cutting qkv in half.
             self.in_proj_qkvz = LinearColParallelMerged(
                 hidden_size,
                 [self.conv_dim, self.value_dim],
                 has_bias=False,
+                local_output_sizes=[self._local_conv_dim, self._local_value_dim],
+                shard_segments=(
+                    (self.key_dim, self._local_key_dim != self.key_dim),
+                    (self.key_dim, self._local_key_dim != self.key_dim),
+                    (self.value_dim, self._local_value_dim != self.value_dim),
+                    (self.value_dim, self._local_value_dim != self.value_dim),
+                ),
                 quant_config=quant_config,
                 prefix=f"{prefix}.in_proj_qkvz",
             )
@@ -148,6 +156,7 @@ class GatedDeltaNet(BaseOP):
                 hidden_size,
                 [num_v_heads, num_v_heads],
                 has_bias=False,
+                local_output_sizes=[self._local_num_v_heads, self._local_num_v_heads],
                 quant_config=quant_config,
                 prefix=f"{prefix}.in_proj_ba",
             )
@@ -157,7 +166,20 @@ class GatedDeltaNet(BaseOP):
                 hidden_size,
                 [self.conv_dim, self.value_dim, num_v_heads, num_v_heads],
                 has_bias=False,
-                local_output_sizes=self._in_proj_split,
+                local_output_sizes=[
+                    self._local_conv_dim,
+                    self._local_value_dim,
+                    self._local_num_v_heads,
+                    self._local_num_v_heads,
+                ],
+                shard_segments=(
+                    (self.key_dim, self._local_key_dim != self.key_dim),
+                    (self.key_dim, self._local_key_dim != self.key_dim),
+                    (self.value_dim, self._local_value_dim != self.value_dim),
+                    (self.value_dim, self._local_value_dim != self.value_dim),
+                    (num_v_heads, self._local_num_v_heads != num_v_heads),
+                    (num_v_heads, self._local_num_v_heads != num_v_heads),
+                ),
                 quant_config=quant_config,
                 prefix=f"{prefix}.in_proj",
             )
@@ -172,6 +194,22 @@ class GatedDeltaNet(BaseOP):
         # *.A_log / *.dt_bias from the model-dtype downcast.
         self.dt_bias = torch.empty(self._local_num_v_heads, dtype=torch.float32)
         self.A_log = torch.empty(self._local_num_v_heads, dtype=torch.float32)
+        ps = try_get_parallel()
+        if tp.size > 1 and (ps is None or ps.uses_shard_specs):
+            self.conv1d.register_shard(
+                "weight",
+                ShardSpec(
+                    0,
+                    (
+                        (self.key_dim, self._local_key_dim != self.key_dim),
+                        (self.key_dim, self._local_key_dim != self.key_dim),
+                        (self.value_dim, self._local_value_dim != self.value_dim),
+                    ),
+                ),
+            )
+            if self._local_num_v_heads != num_v_heads:
+                self.register_shard("dt_bias", ShardSpec(0))
+                self.register_shard("A_log", ShardSpec(0))
         self.norm = GatedRMSNorm(head_v_dim, eps=rms_norm_eps, activation=output_gate)
         # row-parallel: it takes this rank's v heads and all-reduces; at TP=1 it is exactly LinearReplicated
         if self._int8_dense:

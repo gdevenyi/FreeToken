@@ -107,6 +107,9 @@ _LINEAR_LEAVES = frozenset(
         "lm_head",
         "fc_embedding",
         "fc_hidden",
+        "qkv",
+        "linear_fc1",
+        "linear_fc2",
     }
 )
 # activation scales of modules whose scheme carries no input_scale role
@@ -208,7 +211,10 @@ class _DenseReader:
             return module, 0, 1
         if len(candidates) > 1:
             # GDN: quantized checkpoints split qkv|z from b|a; same test as layers/linear_attn/gdn.py
-            split = self.scheme(f"{parent}.in_proj_qkvz") is not None
+            split = (
+                self.scheme(f"{parent}.in_proj_qkvz") is not None
+                or self.scheme(f"{parent}.in_proj_ba") is not None
+            )
             keep = {"in_proj_qkvz", "in_proj_ba"} if split else {"in_proj"}
             candidates = [c for c in candidates if c[0] in keep]
         fused, idx = candidates[0]
@@ -223,7 +229,10 @@ class _DenseReader:
     ) -> list[tuple[str, torch.Tensor]] | None:
         """Take one tensor; the emitted ``[(name, tensor)]`` once its target module is complete, ``[]`` before, None if ``name`` is not a Linear's tensor."""
         module, _, suffix = name.rpartition(".")
-        if module.rpartition(".")[2] not in _LINEAR_LEAVES:
+        leaf = module.rpartition(".")[2]
+        if leaf not in _LINEAR_LEAVES and not module.endswith(".attn.proj"):
+            return None
+        if suffix == "bias":
             return None
         scheme = self.scheme(module)
         roles = (
@@ -395,64 +404,193 @@ def _shard_rows(
     return torch.cat(out, dim=0)
 
 
+def _shard_col_tensor(
+    name: str,
+    t: torch.Tensor,
+    parts: list[tuple[int, int]],
+    rank: int,
+    world: int,
+) -> torch.Tensor:
+    """TP column-parallel shard of a projection weight or companion quant tensor along dim 0.
+
+    Handles element-row tensors (``weight``, ``bias``, MXFP8 ``weight_scale_inv``, FP8/NVFP4/INT8
+    ``weight_scale``, NVFP4 ``weight_global``), 2D block-row scales (128x128 or 32x32 FP8
+    ``weight_scale_inv``), and replicated scalar ``input_scale``."""
+    if name.endswith(".input_scale"):
+        return t
+    full_rows = sum(heads * rows for heads, rows in parts)
+    if t.ndim == 0 or t.shape[0] == 0 or full_rows % t.shape[0] != 0:
+        raise ValueError(
+            f"{name}: tensor shape {tuple(t.shape)} does not match column parts {parts} (full_rows={full_rows})"
+        )
+    block = full_rows // t.shape[0]
+    if block == 1:
+        return _shard_rows(t, parts, rank, world)
+    if not name.endswith(".weight_scale_inv"):
+        raise ValueError(
+            f"{name}: unexpected block-scaled dim 0 ({t.shape[0]} vs {full_rows} rows) for non-block scale"
+        )
+    out, off = [], 0
+    for heads, rows in parts:
+        part_rows = heads * rows
+        local = div_even(heads, world, allow_replicate=True)
+        first = rank * heads // world
+        lo = first * rows
+        hi = (first + local) * rows
+        if part_rows % block or lo % block or hi % block:
+            raise ValueError(
+                f"{name}: TP={world} shard [{lo}:{hi}] of part ({heads}x{rows}) does not align to {block}-row scale blocks"
+            )
+        out.append(t[off + lo // block : off + hi // block])
+        off += part_rows // block
+    assert off == t.shape[0], (
+        f"{name}: block-scaled fusion parts {parts} (block={block}) cover {off} rows, tensor has {t.shape[0]}"
+    )
+    return torch.cat(out, dim=0)
+
+
+def _shard_row_tensor(
+    name: str, t: torch.Tensor, rank: int, world: int
+) -> torch.Tensor:
+    """TP row-parallel shard of a projection weight or companion quant tensor along dim 1.
+
+    Splits ``weight``, ``weight_scale_inv`` (block-FP8 / MXFP8), and 2D ``weight_scale``
+    (NVFP4 / INT8-group) along input axis 1; keeps per-output-row 1D ``weight_scale`` /
+    ``weight_global`` and scalar ``input_scale`` replicated across ranks."""
+    if name.endswith((".input_scale", ".weight_global")):
+        return t
+    if name.endswith(".bias"):
+        return t if rank == 0 else torch.zeros_like(t)
+    if name.endswith(".weight_scale") and t.ndim <= 1:
+        return t
+    if name.endswith((".weight", ".weight_scale_inv", ".weight_scale")):
+        if t.ndim < 2 or t.shape[1] % world != 0:
+            raise ValueError(
+                f"{name}: cannot TP-shard shape {tuple(t.shape)} across {world} ranks on dim 1"
+            )
+        return t.chunk(world, dim=1)[rank].clone()
+    return t
+
+
 def _shard(name: str, t: torch.Tensor, config, rank: int, world: int) -> torch.Tensor:
-    """TP shard of one state-dict tensor (fused projections included); identity at TP=1.
+    """TP shard of one state-dict tensor (fused & checkpoint-quantized projections included); identity at TP=1.
 
     Column-parallel (dim 0, by head): attention ``qkv_proj`` [q|gate per head | k | v], GDN
-    ``in_proj`` [q | k | v | z | b | a] and the matching ``conv1d`` channels, ``A_log`` /
-    ``dt_bias``, shared-expert ``gate_up_proj``. Row-parallel (dim 1): ``o_proj``,
-    ``out_proj``, shared-expert ``down_proj``. Vocab rows: ``embed_tokens`` / ``lm_head``.
+    ``in_proj`` [q | k | v | z | b | a] or split ``in_proj_qkvz`` [q | k | v | z] + ``in_proj_ba``
+    [b | a] and the matching ``conv1d`` channels, ``A_log`` / ``dt_bias``, shared-expert
+    ``gate_up_proj``. Row-parallel (dim 1): ``o_proj``, ``out_proj``, shared-expert ``down_proj``.
+    Vocab rows: ``embed_tokens`` / ``lm_head``. Quant companion scales follow each linear's layout
+    (MXFP8, 128x128/32x32 block-FP8, per-channel/per-tensor FP8, NVFP4, INT8-group).
     The vision tower follows qwen3_vl/vision.py (see ``_shard_vision``).
     Everything else (router, indexer, norms, HC, PLE, shared-expert gate) is replicated.
     """
     if world == 1:
         return t
     if name.startswith(VISION_KEY_PREFIXES):
-        return _shard_vision(name, t, config.vision_config, rank, world)
-    if name.endswith(".self_attn.qkv_proj.weight"):
+        return _shard_vision(
+            name,
+            t,
+            config.vision_config,
+            rank,
+            world,
+            quant=getattr(config, "quant", None),
+        )
+    if ".self_attn.qkv_proj." in name:
         q = (config.num_qo_heads, 2 * config.head_dim)
         kv = (config.num_kv_heads, config.head_dim)
-        return _shard_rows(t, [q, kv, kv], rank, world)
+        return _shard_col_tensor(name, t, [q, kv, kv], rank, world)
+    if ".self_attn.o_proj." in name:
+        return _shard_row_tensor(name, t, rank, world)
     if ".linear_attn." in name:
         g = config.linear_attention_group()
         k = (g.num_key_heads, g.key_head_dim)
         v = (g.num_value_heads, g.value_head_dim)
-        if name.endswith(".in_proj.weight"):
-            return _shard_rows(t, [k, k, v, v, (v[0], 1), (v[0], 1)], rank, world)
+        if ".in_proj." in name:
+            return _shard_col_tensor(
+                name, t, [k, k, v, v, (v[0], 1), (v[0], 1)], rank, world
+            )
+        if ".in_proj_qkvz." in name:
+            return _shard_col_tensor(name, t, [k, k, v, v], rank, world)
+        if ".in_proj_ba." in name:
+            return _shard_col_tensor(name, t, [(v[0], 1), (v[0], 1)], rank, world)
         if name.endswith(".conv1d.weight"):
             return _shard_rows(t, [k, k, v], rank, world)
         if name.endswith((".A_log", ".dt_bias")):
             return _shard_rows(t, [(v[0], 1)], rank, world)
-        if name.endswith(".out_proj.weight"):
-            return t.chunk(world, dim=1)[rank].clone()
+        if ".out_proj." in name:
+            return _shard_row_tensor(name, t, rank, world)
         return t
-    if name.endswith(".shared_expert.gate_up_proj.weight"):
+    if ".shared_expert.gate_up_proj." in name:
+        if name.endswith(".input_scale"):
+            return t
+        if t.ndim < 1 or t.shape[0] % 2 != 0:
+            raise ValueError(
+                f"{name}: gate_up_proj tensor has odd/scalar dim 0: {tuple(t.shape)}"
+            )
         half = t.shape[0] // 2
+        if half % world != 0:
+            raise ValueError(
+                f"{name}: gate_up_proj half-dim {half} (shape {tuple(t.shape)}) is not divisible by TP={world}"
+            )
         return _shard_rows(t, [(half, 1), (half, 1)], rank, world)
-    # o_proj / down_proj: dim 1; embed_tokens / lm_head: vocab rows; others unchanged.
+    if ".shared_expert.down_proj." in name:
+        return _shard_row_tensor(name, t, rank, world)
+    if name.endswith(".input_scale"):
+        return t
+    # embed_tokens / lm_head: vocab rows; others unchanged.
     return shard_tensor(name, t, rank=rank, world_size=world, num_kv_heads=None)
 
 
 def _shard_vision(
-    name: str, t: torch.Tensor, vc, rank: int, world: int
+    name: str,
+    t: torch.Tensor,
+    vc,
+    rank: int,
+    world: int,
+    *,
+    quant: QuantConfig | None = None,
 ) -> torch.Tensor:
     """TP shard of a vision-tower tensor, in the layout of the TP-aware ops in qwen3_vl/vision.py.
 
     ``attn.qkv`` (LinearQKVMerged, [q | k | v] of ``num_heads`` heads each): by head within each part.
-    ``attn.proj`` and every ``linear_fc2`` (LinearOProj / LinearRowParallel): the weight by input column; the bias on rank 0 only, zeros elsewhere, because those layers add their bias inside the GEMM on every rank and then all-reduce.
-    Every ``linear_fc1`` (column-parallel, block MLP and patch merger): weight and bias by output row. Patch / position embeddings and norms are replicated.
+    ``attn.proj`` and every sharded ``linear_fc2`` (LinearOProj / LinearRowParallel): the weight and
+    2D quant scales by input column; the bias on rank 0 only, zeros elsewhere, because those layers
+    add their bias inside the GEMM on every rank and then all-reduce.
+    Every sharded ``linear_fc1`` (column-parallel, block MLP and patch merger): weight, bias, and
+    companion quant tensors by output row. When a quantized vision MLP's local intermediate size is
+    not divisible by its quant group (e.g. W4A16_NVFP4 with 4304 / 2 = 2152), ``VisionMLP`` builds
+    replicated linears and ``_shard_vision`` keeps those tensors replicated.
+    Patch / position embeddings and norms are replicated.
     """
-    if name.endswith((".attn.qkv.weight", ".attn.qkv.bias")):
+    if ".attn.qkv." in name:
         head = (vc.num_heads, vc.hidden_size // vc.num_heads)
-        return _shard_rows(t, [head, head, head], rank, world)
-    if name.endswith((".attn.proj.weight", ".linear_fc2.weight")):
-        assert t.shape[1] % world == 0, (name, tuple(t.shape), world)
-        return t.chunk(world, dim=1)[rank].clone()
-    if name.endswith((".attn.proj.bias", ".linear_fc2.bias")):
-        return t if rank == 0 else torch.zeros_like(t)
-    if name.endswith((".linear_fc1.weight", ".linear_fc1.bias")):
-        assert t.shape[0] % world == 0, (name, tuple(t.shape), world)
-        return t.chunk(world, dim=0)[rank].clone()
+        return _shard_col_tensor(name, t, [head, head, head], rank, world)
+    if ".attn.proj." in name:
+        return _shard_row_tensor(name, t, rank, world)
+    if ".linear_fc1." in name or ".linear_fc2." in name:
+        from freetoken.layers.quantization import without_online
+        from freetoken.models.qwen3_vl.vision import vision_mlp_can_shard
+
+        module = name.rpartition(".")[0]
+        parent = module.rpartition(".")[0]
+        if ".mlp." in name:
+            inter = getattr(vc, "intermediate_size", None)
+        else:
+            merge = getattr(vc, "spatial_merge_size", None)
+            inter = vc.hidden_size * merge**2 if merge is not None else None
+        vis_quant = without_online(quant) if quant is not None else None
+        if inter is not None and not vision_mlp_can_shard(
+            inter,
+            vis_quant,
+            f"{parent}.linear_fc1",
+            f"{parent}.linear_fc2",
+            world,
+        ):
+            return t
+        if ".linear_fc1." in name:
+            full_rows = inter if inter is not None else t.shape[0]
+            return _shard_col_tensor(name, t, [(full_rows, 1)], rank, world)
+        return _shard_row_tensor(name, t, rank, world)
     return t
 
 
@@ -750,9 +888,12 @@ def _dequant_emitted(
     base = weight_key[: -len(".weight")]
     w = by_name[weight_key]
     if f"{base}.weight_scale_inv" in by_name:
-        return [
-            (weight_key, _dequant_fp8_block(w, by_name[f"{base}.weight_scale_inv"]))
-        ]
+        scale_inv = by_name[f"{base}.weight_scale_inv"]
+        if scale_inv.dtype == torch.uint8:
+            from freetoken.kernel.triton.mxfp8_linear import mxfp8_dequant
+
+            return [(weight_key, mxfp8_dequant(w, scale_inv, dtype=torch.bfloat16))]
+        return [(weight_key, _dequant_fp8_block(w, scale_inv))]
     if f"{base}.weight_scale" in by_name:
         if f"{base}.weight_global" in by_name:
             raise ValueError(
@@ -887,21 +1028,42 @@ def iter_vision_weights(
     model_path: str, device: torch.device
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """The vision tower alone, named as iter_weights names it (and TP-sharded when TP > 1)."""
+    from freetoken.layers.quantization import without_online
+
     tp = get_tp_info()
-    vc = (
-        parse_config(cached_load_hf_config(model_path)).vision_config
-        if tp.size > 1
-        else None
-    )
+    hf_config = cached_load_hf_config(model_path)
+    vc = parse_config(hf_config).vision_config if tp.size > 1 else None
+    spec = get_model_spec(hf_config.architectures[0])
+    quant = get_quant_config()
+    vis_quant = without_online(quant) if quant is not None else None
+    reader = _DenseReader(vis_quant, spec.packed_modules_mapping)
     for file in iter_weight_files(model_path):
         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
             for raw_name in f.keys():
                 name = _rename(raw_name)
                 if name is not None and name.startswith(VISION_KEY_PREFIXES):
                     tensor = f.get_tensor(raw_name)
-                    if tp.size > 1:
-                        tensor = _shard_vision(name, tensor, vc, tp.rank, tp.size)
-                    yield name, tensor
+                    emitted = reader.add(name, tensor)
+                    items = [(name, tensor)] if emitted is None else emitted
+                    for out_name, out_tensor in items:
+                        if tp.size > 1:
+                            out_tensor = _shard_vision(
+                                out_name,
+                                out_tensor,
+                                vc,
+                                tp.rank,
+                                tp.size,
+                                quant=vis_quant,
+                            )
+                        yield out_name, out_tensor
+    if reader.pending:
+        lines = reader.missing()
+        shown = "\n  ".join(lines[:8]) + (
+            f"\n  ... {len(lines) - 8} more" if len(lines) > 8 else ""
+        )
+        raise ValueError(
+            f"checkpoint is missing vision tensors the quant config declares for {len(lines)} modules:\n  {shown}"
+        )
 
 
 # ======================================================================================

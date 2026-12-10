@@ -6,7 +6,7 @@ The dense pass reads every Linear module under the scheme the checkpoint's Quant
 from __future__ import annotations
 
 import re
-from typing import Iterator
+from collections.abc import Iterator
 
 import safetensors
 import torch
@@ -174,8 +174,11 @@ class _DenseReader:
         if not candidates:
             return module, 0, 1
         if len(candidates) > 1:
-            # GDN: quantized checkpoints split qkv|z from the bf16 b|a; same test as layers/linear_attn/gdn.py
-            split = self.scheme(f"{parent}.in_proj_qkvz") is not None
+            # GDN: quantized checkpoints split qkv|z from b|a; same test as layers/linear_attn/gdn.py
+            split = (
+                self.scheme(f"{parent}.in_proj_qkvz") is not None
+                or self.scheme(f"{parent}.in_proj_ba") is not None
+            )
             keep = {"in_proj_qkvz", "in_proj_ba"} if split else {"in_proj"}
             candidates = [c for c in candidates if c[0] in keep]
         fused, idx = candidates[0]
@@ -661,10 +664,10 @@ def nvfp4_expert_spec(model_path: str, config) -> Nvfp4ExpertSourceSpec:
 
 
 __all__ = [
+    "iter_expert_pieces",
     "iter_mtp_expert_pieces",
     "iter_mtp_weights",
     "iter_weights",
     "iter_weights_parallel",
-    "iter_expert_pieces",
     "nvfp4_expert_spec",
 ]

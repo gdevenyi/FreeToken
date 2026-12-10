@@ -5,10 +5,11 @@ import json
 import os
 import re
 import struct
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from typing import Iterable, Iterator
 
 import torch
+
 from freetoken.utils import div_ceil, download_hf_weight
 
 SPLIT_DIM_0 = (".q_proj", ".k_proj", ".v_proj", ".gate_proj", ".up_proj")
@@ -40,11 +41,13 @@ def shard_tensor(
     if any(key.count(sub) for sub in SPLIT_DIM_1):
         return value.chunk(world_size, dim=1)[rank].clone()
     if key.count("lm_head") or key.count("embed_tokens"):
+        if value.ndim == 0:
+            return value
         num_embeddings = value.shape[0]
         num_embeddings_per_partition = div_ceil(num_embeddings, world_size)
         vocab_start_idx = rank * num_embeddings_per_partition
         vocab_end_idx = min((rank + 1) * num_embeddings_per_partition, num_embeddings)
-        return value[vocab_start_idx:vocab_end_idx, :].clone()
+        return value[vocab_start_idx:vocab_end_idx].clone()
     return value
 
 
@@ -127,7 +130,11 @@ def iter_root_safetensor_files_from_index(
 
 def _merge_info(key: str, rules: dict[str, MergeRule]) -> tuple[str, MergeRule] | None:
     for suffix, rule in rules.items():
-        if key.endswith(suffix + ".weight") or key.endswith(suffix) or key.count(suffix):
+        if (
+            key.endswith(suffix + ".weight")
+            or key.endswith(suffix)
+            or key.count(suffix)
+        ):
             return key.replace(suffix, rule.fused_suffix), rule
     return None
 
@@ -168,7 +175,10 @@ def iter_merged_tensors(
 
 # Quant scales consumed with their ``weight_packed``.
 CT_SCALE_SUFFIXES = (
-    ".weight_scale", ".weight_global_scale", ".input_global_scale", ".input_scale",
+    ".weight_scale",
+    ".weight_global_scale",
+    ".input_global_scale",
+    ".input_scale",
 )
 
 
@@ -182,7 +192,10 @@ class ShardReader:
 
     def __init__(self, model_path: str, device: torch.device):
         folder = download_hf_weight(model_path)
-        self._map = {name: os.path.join(folder, shard) for name, shard in safetensors_weight_map(folder).items()}
+        self._map = {
+            name: os.path.join(folder, shard)
+            for name, shard in safetensors_weight_map(folder).items()
+        }
         self._device = str(device)
         self._handles: dict[str, object] = {}
 
@@ -201,7 +214,9 @@ class ShardReader:
         file = self._map[name]
         h = self._handles.get(file)
         if h is None:
-            h = safetensors.safe_open(file, framework="pt", device=self._device).__enter__()
+            h = safetensors.safe_open(
+                file, framework="pt", device=self._device
+            ).__enter__()
             self._handles[file] = h
         return h.get_tensor(name)
 
@@ -214,7 +229,9 @@ class ShardReader:
         self._handles.clear()
 
 
-def nvfp4_parts_ct(f, raw_base: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+def nvfp4_parts_ct(
+    f, raw_base: str
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """compressed-tensors NVFP4 -> ``(packed uint8 [O, IN//2], block scale fp8 [O, IN//16], per-output-row global fp32 [O], dequant-side input_scale fp32 scalar or None)`` for the NVFP4 linear method."""
     w = f.get_tensor(raw_base + ".weight_packed")
     s = f.get_tensor(raw_base + ".weight_scale")
@@ -222,11 +239,15 @@ def nvfp4_parts_ct(f, raw_base: str) -> tuple[torch.Tensor, torch.Tensor, torch.
     g = (1.0 / wg).expand(w.shape[0]).contiguous()
     a = None
     if f.has(raw_base + ".input_global_scale"):
-        a = (1.0 / f.get_tensor(raw_base + ".input_global_scale").reshape(()).to(torch.float32))
+        a = 1.0 / f.get_tensor(raw_base + ".input_global_scale").reshape(()).to(
+            torch.float32
+        )
     return w, s, g, a
 
 
-def ct_nvfp4_fuse(base: str, parts_tuple: tuple, buf: dict, groups: dict[str, tuple[str, ...]]):
+def ct_nvfp4_fuse(
+    base: str, parts_tuple: tuple, buf: dict, groups: dict[str, tuple[str, ...]]
+):
     """Buffer a native NVFP4 fusion part ``(w, s, g, a)``; once complete, emit the concatenated ``.weight`` / ``.weight_scale`` / ``.weight_global`` (output-dim concat, each part keeps its own scales, so the fused FP4 weight is exact) plus the largest ``.input_scale`` when every part has one.
     ``[]`` while incomplete, ``None`` if ``base`` is not a fusion part of any group in ``groups``."""
     for fused_suffix, parts in groups.items():
@@ -253,7 +274,9 @@ def ct_nvfp4_fuse(base: str, parts_tuple: tuple, buf: dict, groups: dict[str, tu
     return None
 
 
-def ct_bf16_fuse(base: str, tensor: torch.Tensor, buf: dict, groups: dict[str, tuple[str, ...]]):
+def ct_bf16_fuse(
+    base: str, tensor: torch.Tensor, buf: dict, groups: dict[str, tuple[str, ...]]
+):
     """Buffer a bf16 fusion part; emit the concatenated ``.weight`` once complete, ``[]``
     while incomplete, ``None`` if ``base`` is not a part of any group in ``groups``."""
     for fused_suffix, parts in groups.items():
@@ -265,11 +288,18 @@ def ct_bf16_fuse(base: str, tensor: torch.Tensor, buf: dict, groups: dict[str, t
                 if len(slots) < len(parts):
                     return []
                 del buf[key]
-                return [(key + ".weight", torch.cat([slots[i] for i in range(len(parts))], dim=0))]
+                return [
+                    (
+                        key + ".weight",
+                        torch.cat([slots[i] for i in range(len(parts))], dim=0),
+                    )
+                ]
     return None
 
 
-def _expert_stack_info(key: str, expert_pattern: re.Pattern[str]) -> tuple[str, int] | None:
+def _expert_stack_info(
+    key: str, expert_pattern: re.Pattern[str]
+) -> tuple[str, int] | None:
     match = expert_pattern.match(key)
     if match is None:
         return None
@@ -308,10 +338,10 @@ def iter_stacked_experts(
 
 __all__ = [
     "MergeRule",
+    "iter_merged_tensors",
     "iter_root_safetensor_files_from_index",
+    "iter_stacked_experts",
     "iter_weight_files",
     "safetensors_weight_map",
-    "iter_merged_tensors",
-    "iter_stacked_experts",
     "shard_tensor",
 ]
