@@ -466,7 +466,7 @@ def test_compressed_draft_head_q4_and_vocab_q4_dynamic_context_and_tp2(tmp_path)
 
     # Test binary vocab file loader (.bin int32 format, matching PolyStrata draft_vocab.bin).
     bin_path = tmp_path / "draft_vocab.bin"
-    static_ids = list(range(0, 48)) + list(range(120, 128))
+    static_ids = list(range(48)) + list(range(120, 128))
     bin_path.write_bytes(struct.pack(f"<{len(static_ids)}i", *static_ids))
     assert load_static_vocab_ids(vocab, path=str(bin_path)) == static_ids
 
@@ -630,7 +630,8 @@ def test_dflash_one_row_verify_spec_max_batch_and_ring_recovery(monkeypatch):
 
     assert DFlashProposer.one_row_verify is True
 
-    # Verify FREETOKEN_SPEC_MAX_BATCH=auto caps MoE (>=64 experts) at 4, leaves dense None.
+    # Verify FREETOKEN_SPEC_MAX_BATCH=auto leaves C=8 uncapped on 512E DFlash2 MoE
+    # (break-even >= 15 on sm_89), caps when max_running_req exceeds break-even, and leaves dense None.
     stub_cls = SimpleNamespace(
         adjust_config=lambda c, o: None,
         num_steps=lambda c: (7, 7),
@@ -645,10 +646,21 @@ def test_dflash_one_row_verify_spec_max_batch_and_ring_recovery(monkeypatch):
         speculative_num_steps=7,
         max_running_req=8,
         speculative_max_batch_size=None,
-        model_config=SimpleNamespace(num_experts=512),
+        model_config=SimpleNamespace(num_experts=512, num_experts_per_tok=10),
     )
     SpecRunner.adjust_config(moe_cfg, lambda k, v: setattr(moe_cfg, k, v))
-    assert moe_cfg.speculative_max_batch_size == 4
+    assert moe_cfg.speculative_max_batch_size is None
+
+    moe_cfg_large = SimpleNamespace(
+        speculative_algorithm="dflash",
+        speculative_num_steps=7,
+        max_running_req=32,
+        speculative_max_batch_size=None,
+        model_config=SimpleNamespace(num_experts=512, num_experts_per_tok=10),
+    )
+    SpecRunner.adjust_config(moe_cfg_large, lambda k, v: setattr(moe_cfg_large, k, v))
+    assert moe_cfg_large.speculative_max_batch_size is not None
+    assert 8 < moe_cfg_large.speculative_max_batch_size < 32
 
     dense_cfg = SimpleNamespace(
         speculative_algorithm="dflash",

@@ -24,16 +24,18 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Sequence
 
 from freetoken.env import ENV
 
 MAX_TRACKED_VERIFY_TOKENS = 256
 MAX_TRACKED_BATCH_SIZE = 16
 NUM_BATCH_BUCKETS = 4
-DEFAULT_MOE_SPEC_MAX_BATCH = 4
+DEFAULT_MOE_SPEC_MAX_BATCH = 16
+MIN_AUTO_MOE_SPEC_MAX_BATCH = 4
 MOE_EXPERT_THRESHOLD = 64
+DEFAULT_MOE_ACTIVE_EXPERTS = 8
 
 ACCEPT_EMA_ALPHA = 0.20
 LATENCY_EMA_ALPHA = 0.15
@@ -60,8 +62,8 @@ def dflash_early_commit_enabled() -> bool:
     return bool(ENV.DFLASH_EARLY_COMMIT.value)
 
 
-def is_moe_target(config) -> bool:
-    """Return True when the target model has ``>= 64`` routed experts (e.g. Qwen3.8 512E, Qwen4 256E)."""
+def _moe_num_experts(config) -> int:
+    """Return the target model's routed expert count, or ``0`` for dense targets."""
     for obj in (
         getattr(config, "model_config", None),
         getattr(config, "hf_config", None),
@@ -70,21 +72,123 @@ def is_moe_target(config) -> bool:
             continue
         for attr in ("num_experts", "num_routed_experts", "n_routed_experts"):
             val = getattr(obj, attr, None)
-            if isinstance(val, int) and val >= MOE_EXPERT_THRESHOLD:
-                return True
+            if isinstance(val, int) and val > 0:
+                return val
         moe_cfg = getattr(obj, "moe_config", None)
         if moe_cfg is not None:
             val = getattr(moe_cfg, "num_experts", None)
-            if isinstance(val, int) and val >= MOE_EXPERT_THRESHOLD:
-                return True
-    return False
+            if isinstance(val, int) and val > 0:
+                return val
+    return 0
 
 
-def resolve_spec_max_batch(config) -> int | None:
+def _moe_active_experts(config) -> int:
+    """Return active routed experts per token (top-k), defaulting to 8."""
+    for obj in (
+        getattr(config, "model_config", None),
+        getattr(config, "hf_config", None),
+    ):
+        if obj is None:
+            continue
+        for attr in (
+            "num_experts_per_tok",
+            "top_k",
+            "num_selected_experts",
+        ):
+            val = getattr(obj, attr, None)
+            if isinstance(val, int) and val > 0:
+                return val
+        moe_cfg = getattr(obj, "moe_config", None)
+        if moe_cfg is not None:
+            for attr in ("num_experts_per_tok", "top_k"):
+                val = getattr(moe_cfg, attr, None)
+                if isinstance(val, int) and val > 0:
+                    return val
+    return DEFAULT_MOE_ACTIVE_EXPERTS
+
+
+def _detect_compute_capability() -> tuple[int, int] | None:
+    """Best-effort current CUDA compute capability ``(major, minor)``, or ``None`` on CPU."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            cap = torch.cuda.get_device_capability()
+            return int(cap[0]), int(cap[1])
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def is_moe_target(config) -> bool:
+    """Return True when the target model has ``>= 64`` routed experts (e.g. Qwen3.8 512E, Qwen4 256E)."""
+    return _moe_num_experts(config) >= MOE_EXPERT_THRESHOLD
+
+
+def auto_spec_max_batch(
+    config, *, compute_capability: tuple[int, int] | None = None
+) -> int | None:
+    """Estimate bandwidth-vs-compute break-even speculative batch cap for ``FREETOKEN_SPEC_MAX_BATCH=auto``.
+
+    Dense targets return ``None`` (uncapped). MoE targets (``>= 64`` routed experts) compute
+    a verify-token budget ``T_budget = B * (k + 1)`` scaled by:
+      - GPU compute-to-bandwidth ridge (``sm >= 90`` Hopper/Blackwell, ``sm >= 89`` Ada, ``sm < 89`` Ampere),
+      - speculative algorithm (parallel DFlash2 vs sequential drafters),
+      - expert sparsity ``num_experts / active_experts`` (higher sparsity keeps per-expert GEMMs
+        memory-bound to higher batch sizes: e.g. Qwen3.8 512E/k=4 -> 24, Qwen4 256E/k=5 -> 16 on sm_89),
+      - pure-CPU MoE strategy (``moe_strategy == "cpu"`` halves the budget; resident/hybrid stay full).
+    """
+    num_experts = _moe_num_experts(config)
+    if num_experts < MOE_EXPERT_THRESHOLD:
+        return None
+
+    cap = (
+        compute_capability
+        if compute_capability is not None
+        else _detect_compute_capability()
+    )
+    sm = (int(cap[0]) * 10 + int(cap[1])) if cap is not None else 89
+
+    algorithm = str(getattr(config, "speculative_algorithm", "") or "").strip().lower()
+    is_dflash = algorithm == "dflash"
+    spec_steps = int(getattr(config, "speculative_num_steps", 0) or 0)
+    if spec_steps <= 0:
+        spec_steps = 4 if is_dflash else 3
+    verify_width = spec_steps + 1
+
+    if sm >= 90:
+        base_tokens = 128.0 if is_dflash else 80.0
+    elif sm >= 89:
+        base_tokens = 96.0 if is_dflash else 64.0
+    else:
+        base_tokens = 80.0 if is_dflash else 48.0
+
+    active_experts = _moe_active_experts(config)
+    sparsity = num_experts / max(1, active_experts)
+    if sparsity >= 48.0:
+        scale = 1.25
+    elif sparsity >= 24.0:
+        scale = 1.0
+    else:
+        scale = 0.85
+
+    moe_strategy = (
+        str(getattr(config, "moe_strategy", "auto") or "auto").strip().lower()
+    )
+    if moe_strategy == "cpu":
+        scale *= 0.5
+
+    max_batch = int((base_tokens * scale) // verify_width)
+    return max(MIN_AUTO_MOE_SPEC_MAX_BATCH, max_batch)
+
+
+def resolve_spec_max_batch(
+    config, *, compute_capability: tuple[int, int] | None = None
+) -> int | None:
     """Resolve ``FREETOKEN_SPEC_MAX_BATCH`` when CLI ``--speculative-max-batch-size`` is unset.
 
-    Accepts ``"0"`` / ``"off"`` (disabled), a positive integer (e.g. ``"4"``), or ``"auto"``
-    (returns ``4`` for MoE targets with ``>= 64`` experts, else ``None``).
+    Accepts ``"0"`` / ``"off"`` (disabled), a positive integer (e.g. ``"16"``), or ``"auto"``
+    (model/spec-steps/hardware break-even cap via :func:`auto_spec_max_batch`).
     """
     raw = os.getenv("FREETOKEN_SPEC_MAX_BATCH")
     if raw is None or not raw.strip():
@@ -93,7 +197,7 @@ def resolve_spec_max_batch(config) -> int | None:
     if val in ("", "0", "off", "false", "none"):
         return None
     if val == "auto":
-        return DEFAULT_MOE_SPEC_MAX_BATCH if is_moe_target(config) else None
+        return auto_spec_max_batch(config, compute_capability=compute_capability)
     parsed = int(val)
     if parsed < 1:
         raise ValueError(
