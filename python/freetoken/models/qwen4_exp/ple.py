@@ -924,6 +924,12 @@ class PLELayer(BaseOP):
             and R.is_cuda
             and (meta.is_decode or meta.is_verify)
             and (fla is None or fla.track_boundary_row is None)
+            and key_raw.stride(1) == 1
+            and value.stride(1) == 1
+            and R.stride(1) == 1
+            and self.norm_key.weight.is_contiguous()
+            and self.norm_query.weight.is_contiguous()
+            and self.norm_conv.weight.is_contiguous()
         ):
             bs = int(meta.state_slots.numel())
             rows = R.shape[0] // bs if bs > 0 else 0
@@ -937,6 +943,8 @@ class PLELayer(BaseOP):
                 and R.shape[0] == bs * rows
                 and can_use_ple_fused(self.hidden_size, rows)
             ):
+                from freetoken.models.config import verify_invariant_enabled
+
                 verify_hist = None
                 if meta.is_verify:
                     handler = get_global_ctx().linear_state_pool.verify_handler(
@@ -960,6 +968,7 @@ class PLELayer(BaseOP):
                     is_verify=meta.is_verify,
                     verify_history=verify_hist,
                     fresh_slots=meta.fresh_slots,
+                    verify_invariant=verify_invariant_enabled(),
                 )
 
         key = self.norm_key.forward(key_raw)

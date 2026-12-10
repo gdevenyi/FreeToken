@@ -62,7 +62,8 @@ from freetoken.kernel.pcie_allreduce import (
     simulate_tp2_arena_all_reduce_fp32_to_out,
 )
 from freetoken.kernel.triton.ple_fused import (
-    _ple_fused_decode_verify_kernel,
+    _ple_fused_conv_state_kernel,
+    _ple_fused_gate_norm_kernel,
     can_use_ple_fused,
     ple_fused_decode_verify,
     ple_fused_reference,
@@ -709,30 +710,61 @@ def test_ple_fused_reference_parity_and_verify_window_consistency(monkeypatch):
 
 
 def test_ple_fused_triton_sm89_compile():
-    """Offline Triton sm_89 compile gate covering decode/verify x fresh_slots."""
+    """Offline Triton sm_89 compile gate covering both two-stage PLE kernels."""
+    import math
+
     import triton
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
 
     target = GPUTarget("cuda", 89, 32)
+    for verify_invariant in (False, True):
+        sig1 = {
+            "key_raw_ptr": "*bf16",
+            "value_ptr": "*bf16",
+            "r_ptr": "*bf16",
+            "w_key_ptr": "*bf16",
+            "w_query_ptr": "*bf16",
+            "w_conv_ptr": "*bf16",
+            "gated_ptr": "*bf16",
+            "xc_ptr": "*bf16",
+            "stride_k": "i32",
+            "stride_v": "i32",
+            "stride_r": "i32",
+            "stride_g": "i32",
+            "stride_xc": "i32",
+        }
+        consts1 = {
+            "EPS": 1e-6,
+            "SQRT_D": float(math.sqrt(64)),
+            "D": 64,
+            "BLOCK_D": 64,
+            "VERIFY_INVARIANT": verify_invariant,
+        }
+        c1 = triton.compile(
+            ASTSource(
+                fn=_ple_fused_gate_norm_kernel,
+                signature=sig1,
+                constexprs=consts1,
+            ),
+            target=target,
+            options={"num_warps": 2, "num_stages": 1},
+        )
+        assert c1.asm["ptx"]
+
     for is_verify in (False, True):
         for has_fresh in (False, True):
-            sig = {
-                "key_raw_ptr": "*bf16",
-                "value_ptr": "*bf16",
-                "r_ptr": "*bf16",
-                "w_key_ptr": "*bf16",
-                "w_query_ptr": "*bf16",
-                "w_conv_ptr": "*bf16",
+            sig2 = {
+                "gated_ptr": "*bf16",
+                "xc_ptr": "*bf16",
                 "conv_w_ptr": "*bf16",
                 "states_ptr": "*bf16",
                 "hist_ptr": "*bf16",
                 "state_slots_ptr": "*i64",
                 "fresh_slots_ptr": "*i1" if has_fresh else "*i64",
                 "out_ptr": "*bf16",
-                "stride_k": "i32",
-                "stride_v": "i32",
-                "stride_r": "i32",
+                "stride_g": "i32",
+                "stride_xc": "i32",
                 "stride_o": "i32",
                 "stride_cw_c": "i32",
                 "stride_cw_k": "i32",
@@ -742,29 +774,27 @@ def test_ple_fused_triton_sm89_compile():
                 "stride_h_b": "i32",
                 "stride_h_c": "i32",
                 "stride_h_t": "i32",
-                "rows": "i32",
-                "eps": "fp32",
-                "inv_sqrt_d": "fp32",
             }
-            consts = {
-                "HC": 4,
-                "D": 64,
-                "BLOCK_D": 64,
+            consts2 = {
+                "WIDTH": 256,
+                "BLOCK_C": 64,
                 "K_SIZE": 4,
                 "DILATION": 2,
                 "STATE_LEN": 6,
+                "ROWS": 4 if is_verify else 1,
                 "IS_VERIFY": is_verify,
                 "HAS_FRESH": has_fresh,
             }
-            src = ASTSource(
-                fn=_ple_fused_decode_verify_kernel,
-                signature=sig,
-                constexprs=consts,
+            c2 = triton.compile(
+                ASTSource(
+                    fn=_ple_fused_conv_state_kernel,
+                    signature=sig2,
+                    constexprs=consts2,
+                ),
+                target=target,
+                options={"num_warps": 2, "num_stages": 1},
             )
-            compiled = triton.compile(
-                src, target=target, options={"num_warps": 2, "num_stages": 1}
-            )
-            assert compiled.asm["ptx"]
+            assert c2.asm["ptx"]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
