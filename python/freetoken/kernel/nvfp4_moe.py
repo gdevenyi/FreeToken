@@ -86,6 +86,30 @@ def sm89_f16acc_enabled() -> bool:
     return env_bool("FREETOKEN_NVFP4_SM89_F16ACC", False)
 
 
+def sm89_f16acc_eligible(
+    a: torch.Tensor,
+    *,
+    block_m: int,
+    mul_routed_weight: bool,
+    kernel_top_k: int,
+) -> bool:
+    """Whether this sm_89 Gluon MoE prefill GEMM should use 2x-rate FP16-acc MMA.
+
+    Restricted to ``gate_up_proj`` (``not mul_routed_weight`` and ``kernel_top_k > 1``) where
+    activations are compact RMSNorm-bounded ``[M, H]`` hidden states (casting once to ``fp16``
+    eliminates inner-loop ``bf16->f32->f16`` conversion overhead). ``down_proj`` (``ic2 =
+    silu(gate) * up``) stays on exact BF16+FP32 accumulation to avoid outlier overflow/subnormal
+    underflow and residual-stream KLD drift.
+    """
+    return (
+        sm89_f16acc_enabled()
+        and block_m >= 64
+        and not mul_routed_weight
+        and kernel_top_k > 1
+        and a.dtype in (torch.bfloat16, torch.float16)
+    )
+
+
 def nvfp4_fused_swiglu_enabled() -> bool:
     """Whether gated activation is fused into sm_89 NVFP4 gate_up prefill (FREETOKEN_NVFP4_FUSED_SWIGLU, default 1)."""
     return env_bool("FREETOKEN_NVFP4_FUSED_SWIGLU", True)
@@ -743,12 +767,18 @@ def prefill_gemm(
             l2_discard = nvfp4_l2_discard_enabled()
             l2_bytes = torch.cuda.get_device_properties(a.device.index).L2_cache_size
             l2_keep_out = l2_discard and (c.numel() * c.element_size() <= l2_bytes // 2)
+            use_f16_acc = sm89_f16acc_eligible(
+                a,
+                block_m=cfg["BLOCK_SIZE_M"],
+                mul_routed_weight=mul_routed_weight,
+                kernel_top_k=kernel_top_k,
+            )
             gcfg = _gluon_prefill_config_sm89(
                 packed.shape[2] * 2,
                 cfg["BLOCK_SIZE_M"],
                 _device_rho_class(a.device.index),
                 group_size_m=_l2_group_size_m(a.device.index),
-                f16_acc=sm89_f16acc_enabled(),
+                f16_acc=use_f16_acc,
                 l2_evict_w=l2_discard,
                 l2_keep_out=l2_keep_out,
                 gated=bool(cfg.get("GATED", False)),
@@ -756,6 +786,10 @@ def prefill_gemm(
                 act_alpha=float(cfg.get("ACT_ALPHA", 1.702)),
                 act_limit=float(cfg.get("ACT_LIMIT", 7.0)),
             )
+            if use_f16_acc and a.dtype == torch.bfloat16:
+                # Cast compact [M, H] RMSNorm-bounded hidden states to fp16 ONCE outside the GEMM
+                # so the sm_89 Gluon kernel executes zero bf16->f32->f16 conversions in its K loop.
+                a = a.to(torch.float16).contiguous()
         else:
             gcfg = _gluon_prefill_config(
                 packed.shape[1], cfg["BLOCK_SIZE_M"], mul_routed_weight

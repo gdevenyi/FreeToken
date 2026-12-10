@@ -548,8 +548,8 @@ class TestFp8TensorMixedMoE:
 
 class TestSm89Nvfp4Prefill:
     def test_f16acc_e2m1_prescale_math_bit_exact(self):
-        # Verify e2m1 -> fp16 (* 2^-14) times scale*128 -> e2m1 * scale * 2^-7 has 0.0 error
-        # across all 16 e2m1 codes x all 254 finite e4m3 scales.
+        # Verify e2m1 -> fp16 (* 2^-14) times scale*32 -> e2m1 * scale * 2^-9 has 0.0 error
+        # across all 16 e2m1 codes x all 254 finite e4m3 scales (4x overflow headroom vs 2^-7).
         e2m1_vals = [
             0.0,
             0.5,
@@ -571,14 +571,14 @@ class TestSm89Nvfp4Prefill:
         all_u8 = torch.arange(256, dtype=torch.uint8)
         e4m3_f32 = all_u8.view(torch.float8_e4m3fn).float()
         s_f32 = e4m3_f32[e4m3_f32.isfinite()]
-        s_f16 = (s_f32 * 128.0).half()
+        s_f16 = (s_f32 * 32.0).half()
         assert s_f16.isfinite().all()
         for code, val in enumerate(e2m1_vals):
             q = code << 12
             h_bits = (q & 0x8000) | ((q >> 3) & 0x0E00)
             h = torch.tensor([h_bits], dtype=torch.uint16).view(torch.float16)
             assert h.item() == val * (2.0**-14)
-            prod = (h * s_f16).float() * 128.0
+            prod = (h * s_f16).float() * 512.0
             assert (prod - val * s_f32).abs().max().item() == 0.0
 
     def test_gluon_sm89_config_and_fused_swiglu_eligibility(self, monkeypatch):

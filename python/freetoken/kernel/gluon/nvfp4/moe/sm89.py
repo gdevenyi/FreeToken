@@ -8,7 +8,7 @@ into DotOperandLayout(0, mma_v2, 2) with no decoded-weight SMEM staging, and amp
 from __future__ import annotations
 
 import functools
-from typing import Any, Dict
+from typing import Any
 
 import torch
 import triton
@@ -192,14 +192,16 @@ def _prefill_nvfp4_moe_sm89_kernel(
         w_row_up = w_row0
 
     # Shared memory rings (no decoded-weight d_bufs); swizzle w_bufs to avoid 2-way bank conflicts on w32 loads
-    x_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BM, BK], gl.bfloat16)
+    A_IS_F16: gl.constexpr = a_ptr.dtype.element_ty == gl.float16
+    X_DTYPE: gl.constexpr = gl.float16 if A_IS_F16 else gl.bfloat16
+    x_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BM, BK], X_DTYPE)
     w_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BN, KB], gl.uint8)
     w32_layout: gl.constexpr = gl.NVMMASharedLayout(
         swizzle_byte_width=w_layout.swizzle_byte_width,
         element_bitwidth=32,
         rank=2,
     )
-    x_bufs = gl.allocate_shared_memory(gl.bfloat16, [STAGES, BM, BK], x_layout)
+    x_bufs = gl.allocate_shared_memory(X_DTYPE, [STAGES, BM, BK], x_layout)
     w_bufs = gl.allocate_shared_memory(gl.uint8, [STAGES, BN, KB], w_layout)
     s_bufs = gl.allocate_shared_memory(gl.uint8, [STAGES, BN, KS], SCALE_SMEM_LAYOUT)
     w32_bufs = w_bufs._reinterpret(gl.int32, [STAGES, BN, KW], w32_layout)
@@ -297,15 +299,21 @@ def _prefill_nvfp4_moe_sm89_kernel(
         async_copy.wait_group(STAGES - 1)
 
         cs = kk % STAGES
-        # Decode and issue mma_v2 one 32-K slice at a time to halve live decode registers and prevent spills
-        for k32 in gl.static_range(K32):
-            q = gl.reshape(
-                w32_bufs.index(cs).slice(k32 * 4, 4, dim=1).load(W_LOAD_LAYOUT),
-                [BN, 2, 2],
-            ).to(gl.uint32, bitcast=True)
-            q = gl.convert_layout(q, W3_LAYOUT, assert_trivial=True)
-            s = s_bufs.index(cs).slice(k32 * 2, 2, dim=1).load(S_LOAD_LAYOUT)
-            if F16_ACC:
+        # Decode and issue mma_v2 one 32-K slice at a time to halve live decode registers and prevent spills.
+        # In F16_ACC mode, accumulate each 64-K sub-tile (2 x K=32 slices) in FP16 tensor-core MMA
+        # with 2^-9 weight prescaling (max |w| = 5.25), then promote once to the FP32 outer accumulator:
+        # halves fp16->fp32 conversion overhead vs K=32 while keeping 4x overflow headroom.
+        if F16_ACC:
+            hacc = gl.zeros([BN, BM], gl.float16, MMA_LAYOUT)
+            for k32 in gl.static_range(K32):
+                if k32 % 2 == 0:
+                    hacc = gl.zeros([BN, BM], gl.float16, MMA_LAYOUT)
+                q = gl.reshape(
+                    w32_bufs.index(cs).slice(k32 * 4, 4, dim=1).load(W_LOAD_LAYOUT),
+                    [BN, 2, 2],
+                ).to(gl.uint32, bitcast=True)
+                q = gl.convert_layout(q, W3_LAYOUT, assert_trivial=True)
+                s = s_bufs.index(cs).slice(k32 * 2, 2, dim=1).load(S_LOAD_LAYOUT)
                 s2 = gl.expand_dims(scale_f16x2(s), 2)
                 w0, w1, w2, w3 = e2m1x8_f16x2(q, s2)
                 r0, r1, r2, r3 = gl.inline_asm_elementwise(
@@ -319,18 +327,21 @@ def _prefill_nvfp4_moe_sm89_kernel(
                 p = gl.reshape(gl.join(gl.join(r0, r2), gl.join(r1, r3)), [BN, 4, 4])
                 a_f16 = gl.reshape(gl.permute(_unpack_f16x2(p), (0, 2, 1, 3)), [BN, 32])
                 a = gl.convert_layout(a_f16, al, assert_trivial=True)
-                b = (
-                    x_bufs.index(cs)
-                    .slice(k32 * 32, 32, dim=1)
-                    .permute((1, 0))
-                    .load(bl)
-                    .to(gl.float16)
+                b_raw = (
+                    x_bufs.index(cs).slice(k32 * 32, 32, dim=1).permute((1, 0)).load(bl)
                 )
-                # 2x-rate sm_89 f16.f16.f16.f16 MMA; widen to fp32 every K=32 slice to avoid fp16 overflow
-                hacc = gl.zeros([BN, BM], gl.float16, MMA_LAYOUT)
+                b = b_raw if A_IS_F16 else b_raw.to(gl.float16)
                 hacc = mma_v2(a, b, hacc)
-                acc = acc + hacc.to(gl.float32)
-            else:
+                if k32 % 2 == 1 or k32 == K32 - 1:
+                    acc = acc + hacc.to(gl.float32)
+        else:
+            for k32 in gl.static_range(K32):
+                q = gl.reshape(
+                    w32_bufs.index(cs).slice(k32 * 4, 4, dim=1).load(W_LOAD_LAYOUT),
+                    [BN, 2, 2],
+                ).to(gl.uint32, bitcast=True)
+                q = gl.convert_layout(q, W3_LAYOUT, assert_trivial=True)
+                s = s_bufs.index(cs).slice(k32 * 2, 2, dim=1).load(S_LOAD_LAYOUT)
                 s2 = gl.expand_dims(scale_bf16x2(s), 2)
                 w0, w1, w2, w3 = e2m1x8_bf16x2(q, s2, NATIVE_BF16_MUL=False)
                 r0, r1, r2, r3 = gl.inline_asm_elementwise(
@@ -357,8 +368,8 @@ def _prefill_nvfp4_moe_sm89_kernel(
         [8, 1], [BN // 8, 32 * 8 // BN], [1, NW], [0, 1]
     )
     acc_out = gl.convert_layout(acc, out_l)
-    # 128 undoes the 2^-7 in F16_ACC; 256 undoes the 2^-8 in e2m1x8_bf16x2 + scale_bf16x2
-    SCALE_UNDO: gl.constexpr = 128.0 if F16_ACC else 256.0
+    # 512 undoes the 2^-9 in F16_ACC (e2m1*2^-14 * scale*2^5); 256 undoes the 2^-8 in BF16
+    SCALE_UNDO: gl.constexpr = 512.0 if F16_ACC else 256.0
     if GATED:
         r_out = gl.arange(0, BN, layout=gl.SliceLayout(1, out_l))
         half_col = gl.where(r_out < H2, r_out, r_out - H2)
@@ -435,7 +446,7 @@ def supports(
     """Whether :func:`prefill_gemm` can run this GEMM on an sm_89 GPU."""
     K = packed.shape[2] * 2
     return (
-        a.dtype == torch.bfloat16
+        a.dtype in (torch.bfloat16, torch.float16)
         and K % 64 == 0
         and packed.is_contiguous()
         and scale.is_contiguous()
@@ -461,7 +472,7 @@ def prefill_gemm(
     num_valid_tokens: int,
     top_k: int,
     mul_routed_weight: bool,
-    cfg: Dict[str, Any],
+    cfg: dict[str, Any],
 ) -> None:
     """Launch the sm_89 Gluon prefill GEMM with tile/pipeline constexprs in ``cfg``."""
     S, N, KB = packed.shape

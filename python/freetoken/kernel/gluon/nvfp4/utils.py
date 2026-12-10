@@ -73,20 +73,21 @@ def f16x2_mul(a, b):
 
 @gluon.jit
 def scale_f16x2(s):
-    """e4m3 scale bytes -> f16x2 words holding ``scale * 2^7`` twice (max 448 * 128 = 57344 <= 65504).
+    """e4m3 scale bytes -> f16x2 words holding ``scale * 2^5`` twice (max 448 * 32 = 14336 <= 65504).
 
-    Paired with :func:`e2m1x8_f16x2` (which encodes ``e2m1 * 2^-14``), the product is exact in FP16
-    and leaves a ``2^-7`` prescale factor (undone by ``* 128.0`` in the epilogue) to keep FP16-acc
-    MMA tiles away from FP16 overflow.
+    Paired with :func:`e2m1x8_f16x2` (which encodes ``e2m1 * 2^-14``), the product is bit-exact
+    in FP16 across all 16 e2m1 codes x 254 finite e4m3 scales and leaves a ``2^-9`` prescale
+    factor (undone by ``* 512.0`` in the epilogue; max ``|w| = 5.25`` vs ``21.0`` at ``2^-7``)
+    giving 4x more FP16-acc MMA headroom against activation outliers.
     """
-    s = (s.to(gl.float8e4nv, bitcast=True).to(gl.float32) * 128.0).to(gl.float16)
+    s = (s.to(gl.float8e4nv, bitcast=True).to(gl.float32) * 32.0).to(gl.float16)
     s = s.to(gl.uint16, bitcast=True).to(gl.uint32)
     return s | (s << 16)
 
 
 @gluon.jit
 def e2m1x8_f16x2(q, s2):
-    """8 e2m1 codes in a uint32 -> 4 f16x2 words in k order, each holding ``e2m1 * scale * 2^-7``."""
+    """8 e2m1 codes in a uint32 -> 4 f16x2 words in k order, each holding ``e2m1 * scale * 2^-9``."""
     # Each 16-bit half's top nibble (s, e1, e0, m0) lands at bit 15 (sign) and bits [11:9] (exp/mant),
     # mapping every e2m1 code (including 0 and subnormal 0.5) bit-exactly to e2m1 * 2^-14 in fp16.
     o0 = (q & 0x80008000) | ((q >> 3) & 0x0E000E00)
