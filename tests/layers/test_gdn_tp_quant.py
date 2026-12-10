@@ -614,16 +614,17 @@ def test_mxfp8_gdn_qsa_shared_expert_and_lm_head_tp2_numerical_parity():
         fused["model.layers.0.linear_attn.out_proj.weight_scale_inv"],
         dtype=torch.float32,
     )
-    out_tp2 = sum(
-        v_in.chunk(2, dim=-1)[r]
-        @ mxfp8_dequant(
+    w_out_shards = [
+        mxfp8_dequant(
             sharded[r]["model.layers.0.linear_attn.out_proj.weight"],
             sharded[r]["model.layers.0.linear_attn.out_proj.weight_scale_inv"],
             dtype=torch.float32,
-        ).T
+        )
         for r in (0, 1)
-    )
-    torch.testing.assert_close(out_tp2, v_in @ w_out_full.T, rtol=1e-5, atol=1e-5)
+    ]
+    assert torch.equal(torch.cat(w_out_shards, dim=1), w_out_full)
+    out_tp2 = sum(v_in.chunk(2, dim=-1)[r] @ w_out_shards[r].T for r in (0, 1))
+    torch.testing.assert_close(out_tp2, v_in @ w_out_full.T, rtol=1e-4, atol=1e-4)
 
     # Shared expert SwiGLU (MXFP8)
     w_gu_full = mxfp8_dequant(
