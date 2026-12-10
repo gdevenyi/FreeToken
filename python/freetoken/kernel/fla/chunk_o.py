@@ -1,8 +1,6 @@
 # Adapted from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/common/chunk_o.py
-# -*- coding: utf-8 -*-
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
-from typing import Optional
 
 import torch
 import triton
@@ -20,22 +18,41 @@ from freetoken.kernel.fla.utils import (
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
 
-# SM89 (100 KiB SMEM/SM) tuned config set (exllamav3 f9979baf), including the
-# exact baseline (BK=128, BV=64, nw=4, ns=2) so autotune never regresses.
+# Pre-tuned SM89 (100 KiB SMEM/SM) static config: BK=128, BV=128 fits in 65.5 KiB SMEM
+# with 0 register spills (197 regs/thread, nw=8) and halves redundant q/k/g loads and
+# q @ k^T matmuls across the V=128 dimension compared to BV=64.
+_CHUNK_O_SM89_ADA_CONFIG = triton.Config(
+    {"BK": 128, "BV": 128}, num_warps=8, num_stages=2
+)
+_CHUNK_O_BASELINE_CONFIG = triton.Config(
+    {"BK": 128, "BV": 64}, num_warps=4, num_stages=2
+)
+# Single-config list retained for API/test compatibility; zero runtime autotune search.
 _CHUNK_O_AUTOTUNE_CONFIGS = [
-    triton.Config({"BK": 128, "BV": 64}, num_warps=4, num_stages=2),
-    triton.Config({"BK": 128, "BV": 64}, num_warps=4, num_stages=3),
-    triton.Config({"BK": 128, "BV": 64}, num_warps=8, num_stages=2),
-    triton.Config({"BK": 64, "BV": 64}, num_warps=4, num_stages=2),
-    triton.Config({"BK": 64, "BV": 64}, num_warps=4, num_stages=3),
-    triton.Config({"BK": 64, "BV": 64}, num_warps=8, num_stages=2),
-    triton.Config({"BK": 64, "BV": 128}, num_warps=8, num_stages=2),
-    triton.Config({"BK": 32, "BV": 32}, num_warps=2, num_stages=3),
+    _CHUNK_O_SM89_ADA_CONFIG if check_shared_mem("ada") else _CHUNK_O_BASELINE_CONFIG
 ]
-if check_shared_mem("ada"):
-    _CHUNK_O_AUTOTUNE_CONFIGS.append(
-        triton.Config({"BK": 128, "BV": 128}, num_warps=8, num_stages=3)
-    )
+
+
+def select_sm89_chunk_o_config(
+    K: int,
+    V: int,
+    BT: int,
+    *,
+    has_ada_smem: bool | None = None,
+) -> tuple[int, int, int, int]:
+    """Static pre-tuned SM89 ``(BK, BV, num_warps, num_stages)`` for ``chunk_fwd_kernel_o``.
+
+    Eliminates runtime multi-config Triton autotune stalls while keeping the fast SM89
+    ``BK=128, BV=128`` tile geometry (0 spills, 65.5 KiB SMEM on Ada for ``BT=64``;
+    16-24 KiB SMEM with ``num_warps=4`` for short ``BT <= 32``).
+    """
+    ada = check_shared_mem("ada") if has_ada_smem is None else bool(has_ada_smem)
+    if ada and K >= 128 and V >= 128:
+        nw = 8 if BT >= 64 else 4
+        return (128, 128, nw, 2)
+    bk = 128 if K >= 128 else max(32, triton.next_power_of_2(max(1, K)))
+    bv = 64 if V >= 64 else max(32, triton.next_power_of_2(max(1, V)))
+    return (bk, bv, 4, 2)
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -149,9 +166,9 @@ def chunk_fwd_o(
     k: torch.Tensor,
     v: torch.Tensor,
     h: torch.Tensor,
-    g: Optional[torch.Tensor] = None,  # cumsum of log decay
-    scale: Optional[float] = None,
-    cu_seqlens: Optional[torch.LongTensor] = None,
+    g: torch.Tensor | None = None,  # cumsum of log decay
+    scale: float | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
 ) -> torch.Tensor:
     B, T, Hg, K, V = *q.shape, v.shape[-1]
@@ -166,51 +183,33 @@ def chunk_fwd_o(
 
     o = torch.zeros_like(v)
 
-    def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), NT, B * H)
-
     if fla_autotune_sm89_enabled():
-        chunk_fwd_kernel_o_autotuned[grid](
-            q,
-            k,
-            v,
-            h,
-            g,
-            o,
-            cu_seqlens,
-            chunk_indices,
-            scale,
-            T=T,
-            H=H,
-            Hg=Hg,
-            K=K,
-            V=V,
-            BT=BT,
-            USE_G=g is not None,
-            IS_VARLEN=cu_seqlens is not None,
-        )
+        bk, bv, nw, ns = select_sm89_chunk_o_config(K, V, BT)
     else:
-        chunk_fwd_kernel_o[grid](
-            q,
-            k,
-            v,
-            h,
-            g,
-            o,
-            cu_seqlens,
-            chunk_indices,
-            scale,
-            T=T,
-            H=H,
-            Hg=Hg,
-            K=K,
-            V=V,
-            BT=BT,
-            BK=128,
-            BV=64,
-            USE_G=g is not None,
-            IS_VARLEN=cu_seqlens is not None,
-            num_warps=4,
-            num_stages=2,
-        )
+        bk, bv, nw, ns = 128, 64, 4, 2
+
+    grid = (triton.cdiv(V, bv), NT, B * H)
+    chunk_fwd_kernel_o[grid](
+        q,
+        k,
+        v,
+        h,
+        g,
+        o,
+        cu_seqlens,
+        chunk_indices,
+        scale,
+        T=T,
+        H=H,
+        Hg=Hg,
+        K=K,
+        V=V,
+        BT=BT,
+        BK=bk,
+        BV=bv,
+        USE_G=g is not None,
+        IS_VARLEN=cu_seqlens is not None,
+        num_warps=nw,
+        num_stages=ns,
+    )
     return o
