@@ -192,8 +192,10 @@ if _HAS_TRITON:
             k1 = k1 + W1
         # 24-bit open-interval uniform in (0, 1) -> exact fp32 Gumbel(0, 1).
         u24 = (c0 >> 8).to(tl.float32)
-        u = (u24 + 0.5) * (1.0 / 16777216.0)
-        return -tl.log(-tl.log(u))
+        half = tl.full((), 0.5, dtype=tl.float32)
+        inv24 = tl.full((), 1.0 / 16777216.0, dtype=tl.float32)
+        u = (u24 + half) * inv24
+        return (-tl.log(-tl.log(u))).to(tl.float32)
 
     @triton.jit
     def _gumbel_argmax_dense_kernel(
@@ -206,14 +208,16 @@ if _HAS_TRITON:
         BLOCK_V: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
-        seed = tl.load(seeds_ptr + row)
-        pos = tl.load(pos_ptr + row)
+        seed = tl.load(seeds_ptr + row).to(tl.int64)
+        pos = tl.load(pos_ptr + row).to(tl.int64)
         k0 = (seed & 0xFFFFFFFF).to(tl.uint32)
         k1 = ((seed >> 32) & 0xFFFFFFFF).to(tl.uint32)
         p_lo = (pos & 0xFFFFFFFF).to(tl.uint32)
         p_hi = ((pos >> 32) & 0xFFFFFFFF).to(tl.uint32)
 
-        best_score = float("-inf")
+        neg_inf = tl.full((), float("-inf"), dtype=tl.float32)
+        eps_p = tl.full((), 1e-38, dtype=tl.float32)
+        best_score = neg_inf
         best_id = tl.full((), 0, dtype=tl.int64)
         offs_base = tl.arange(0, BLOCK_V)
         for v0 in range(0, vocab_size, BLOCK_V):
@@ -224,9 +228,9 @@ if _HAS_TRITON:
             ).to(tl.float32)
             g = _philox_gumbel_u32(vid.to(tl.uint32), p_lo, p_hi, k0, k1)
             score = tl.where(
-                mask & (p > 0.0), tl.log(tl.maximum(p, 1e-38)) + g, float("-inf")
-            )
-            blk_max = tl.max(score, axis=0)
+                mask & (p > 0.0), tl.log(tl.maximum(p, eps_p)) + g, neg_inf
+            ).to(tl.float32)
+            blk_max = tl.max(score, axis=0).to(tl.float32)
             # Tie-break to lowest token id.
             blk_id = tl.min(tl.where(score == blk_max, vid, vocab_size), axis=0).to(
                 tl.int64
@@ -234,9 +238,62 @@ if _HAS_TRITON:
             take = (blk_max > best_score) | (
                 (blk_max == best_score) & (blk_id < best_id)
             )
-            best_score = tl.where(take, blk_max, best_score)
-            best_id = tl.where(take, blk_id, best_id)
+            best_score = tl.where(take, blk_max, best_score).to(tl.float32)
+            best_id = tl.where(take, blk_id, best_id).to(tl.int64)
         tl.store(out_ptr + row, best_id)
+
+    @triton.jit
+    def _gumbel_argmax_support_kernel(
+        probs_ptr,  # [R, K] fp32
+        ids_ptr,  # [R, K] int64
+        seeds_ptr,  # [R] int64
+        pos_ptr,  # [R] int64
+        out_ptr,  # [R] int64
+        K,
+        probs_row_stride,
+        ids_row_stride,
+        BLOCK_K: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        seed = tl.load(seeds_ptr + row).to(tl.int64)
+        pos = tl.load(pos_ptr + row).to(tl.int64)
+        k0 = (seed & 0xFFFFFFFF).to(tl.uint32)
+        k1 = ((seed >> 32) & 0xFFFFFFFF).to(tl.uint32)
+        p_lo = (pos & 0xFFFFFFFF).to(tl.uint32)
+        p_hi = ((pos >> 32) & 0xFFFFFFFF).to(tl.uint32)
+
+        sentinel_id = tl.full((), 9223372036854775807, dtype=tl.int64)
+        neg_inf = tl.full((), float("-inf"), dtype=tl.float32)
+        eps_p = tl.full((), 1e-38, dtype=tl.float32)
+        best_score = neg_inf
+        best_id = sentinel_id
+        offs_base = tl.arange(0, BLOCK_K)
+        for c0 in range(0, K, BLOCK_K):
+            cid = c0 + offs_base
+            mask = cid < K
+            p = tl.load(
+                probs_ptr + row * probs_row_stride + cid, mask=mask, other=0.0
+            ).to(tl.float32)
+            tid = tl.load(
+                ids_ptr + row * ids_row_stride + cid, mask=mask, other=sentinel_id
+            ).to(tl.int64)
+            g = _philox_gumbel_u32((tid & 0xFFFFFFFF).to(tl.uint32), p_lo, p_hi, k0, k1)
+            score = tl.where(
+                mask & (p > 0.0), tl.log(tl.maximum(p, eps_p)) + g, neg_inf
+            ).to(tl.float32)
+            blk_max = tl.max(score, axis=0).to(tl.float32)
+            blk_id = tl.min(
+                tl.where(mask & (score == blk_max), tid, sentinel_id), axis=0
+            ).to(tl.int64)
+            take = (blk_max > best_score) | (
+                (blk_max == best_score) & (blk_id < best_id)
+            )
+            best_score = tl.where(take, blk_max, best_score).to(tl.float32)
+            best_id = tl.where(take, blk_id, best_id).to(tl.int64)
+        out_id = tl.where(
+            best_id == sentinel_id, tl.full((), 0, dtype=tl.int64), best_id
+        )
+        tl.store(out_ptr + row, out_id)
 
 
 def gumbel_argmax_probs(
@@ -285,6 +342,30 @@ def gumbel_argmax_support(
     Deterministic lowest-token-id tie breaking matches the dense path bit-for-bit whenever
     the target distribution's nonzero mass lies inside ``sup_ids``.
     """
+    if probs.is_cuda and sup_ids.is_cuda and _HAS_TRITON:
+        rows, k_sup = probs.shape
+        dev = probs.device
+        out = torch.empty((rows,), dtype=torch.int64, device=dev)
+        if rows == 0 or k_sup == 0:
+            return out.zero_()
+        probs_c = probs.float().contiguous()
+        ids_c = sup_ids.to(device=dev, dtype=torch.int64).contiguous()
+        block_k = min(max(16, triton.next_power_of_2(k_sup)), 1024)
+        warps = 1 if block_k <= 64 else (2 if block_k <= 256 else 4)
+        _gumbel_argmax_support_kernel[(rows,)](
+            probs_c,
+            ids_c,
+            seeds.to(device=dev, dtype=torch.int64).contiguous(),
+            positions.to(device=dev, dtype=torch.int64).contiguous(),
+            out,
+            k_sup,
+            probs_c.stride(0),
+            ids_c.stride(0),
+            BLOCK_K=block_k,
+            num_warps=warps,
+        )
+        return out
+
     g = philox_gumbel_noise(seeds, positions, sup_ids)
     log_p = torch.where(
         probs > 0.0,

@@ -119,9 +119,56 @@ class SpecRunner:
         self._adaptive_skipped_drafts: int = 0
         self._timing_host_bufs: list[torch.Tensor] | None = None
         self._timing_host_idx: int = 0
+        self._suffix_bufs = None
+        self._suffix_buf_idx: int = 0
+        self._verify_gumbel_bufs = None
+        self._verify_gumbel_idx: int = 0
         self._suffix = SuffixDraftManager(
             model_path=getattr(config, "model_path", None)
         )
+
+    def _ensure_suffix_bufs(self, bs: int):
+        bufs = getattr(self, "_suffix_bufs", None)
+        if (
+            bufs is not None
+            and bufs[0][0].shape[0] >= bs
+            and bufs[1][0].shape[1] == self.k
+        ):
+            return bufs
+        cap = max(
+            bs, int(getattr(getattr(self, "config", None), "max_running_req", 0)) + 1
+        )
+        pin = self.device.type == "cuda"
+        h_idx = [torch.empty(cap, dtype=torch.int64, pin_memory=pin) for _ in range(2)]
+        h_toks = [
+            torch.empty((cap, self.k), dtype=torch.int64, pin_memory=pin)
+            for _ in range(2)
+        ]
+        d_idx = torch.empty(cap, dtype=torch.int64, device=self.device)
+        d_toks = torch.empty((cap, self.k), dtype=torch.int64, device=self.device)
+        bufs = (h_idx, h_toks, d_idx, d_toks)
+        self._suffix_bufs = bufs
+        return bufs
+
+    def _ensure_verify_gumbel_bufs(self, bs: int, dev: torch.device):
+        bufs = getattr(self, "_verify_gumbel_bufs", None)
+        if bufs is not None and bufs[0][0].shape[0] >= bs and bufs[2].device == dev:
+            return bufs
+        cap = max(
+            bs, int(getattr(getattr(self, "config", None), "max_running_req", 0)) + 1
+        )
+        pin = dev.type == "cuda"
+        h_seeds = [
+            torch.empty(cap, dtype=torch.int64, pin_memory=pin) for _ in range(2)
+        ]
+        h_starts = [
+            torch.empty(cap, dtype=torch.int64, pin_memory=pin) for _ in range(2)
+        ]
+        d_seeds = torch.empty(cap, dtype=torch.int64, device=dev)
+        d_starts = torch.empty(cap, dtype=torch.int64, device=dev)
+        bufs = (h_seeds, h_starts, d_seeds, d_starts)
+        self._verify_gumbel_bufs = bufs
+        return bufs
 
     def _ensure_propose_bufs(self, bs: int):
         bufs = getattr(self, "_propose_bufs", None)
@@ -350,14 +397,15 @@ class SpecRunner:
         if suffix is not None and suffix.enabled:
             bypass_rows, partial_hits = suffix.try_propose_batch(reqs, self.k)
             if bypass_rows is not None:
-                if nb:
-                    toks_t = torch.tensor(
-                        bypass_rows, dtype=torch.int64, pin_memory=True
-                    ).to(self.device, non_blocking=True)
-                else:
-                    toks_t = torch.tensor(
-                        bypass_rows, dtype=torch.int64, device=self.device
-                    )
+                _, h_toks_b, _, d_toks_b = self._ensure_suffix_bufs(bs)
+                s_idx = getattr(self, "_suffix_buf_idx", 0)
+                self._suffix_buf_idx = 1 - s_idx
+                h_toks = h_toks_b[s_idx][:bs]
+                h_toks_np = h_toks.numpy()
+                for row_i, toks in enumerate(bypass_rows):
+                    h_toks_np[row_i] = toks
+                toks_t = d_toks_b[:bs]
+                toks_t.copy_(h_toks, non_blocking=nb)
                 self._proposal = SpecProposal(toks_t)
                 self._last_drafted_count = bs * self.k
                 self._last_draft_cpu_ms = 0.0
@@ -404,19 +452,21 @@ class SpecRunner:
         if partial_hits:
             draft_ids = proposal.draft_token_ids.clone()
             hit_idx_list = sorted(partial_hits)
-            hit_vals = [partial_hits[i] for i in hit_idx_list]
-            if nb:
-                h_idx = torch.tensor(
-                    hit_idx_list, dtype=torch.int64, pin_memory=True
-                ).to(self.device, non_blocking=True)
-                h_toks = torch.tensor(hit_vals, dtype=torch.int64, pin_memory=True).to(
-                    self.device, non_blocking=True
-                )
-            else:
-                h_idx = torch.tensor(
-                    hit_idx_list, dtype=torch.int64, device=self.device
-                )
-                h_toks = torch.tensor(hit_vals, dtype=torch.int64, device=self.device)
+            nh = len(hit_idx_list)
+            h_idx_b, h_toks_b, d_idx_b, d_toks_b = self._ensure_suffix_bufs(nh)
+            s_idx = getattr(self, "_suffix_buf_idx", 0)
+            self._suffix_buf_idx = 1 - s_idx
+            h_idx_h = h_idx_b[s_idx][:nh]
+            h_toks_h = h_toks_b[s_idx][:nh]
+            h_idx_np = h_idx_h.numpy()
+            h_toks_np = h_toks_h.numpy()
+            for j, req_i in enumerate(hit_idx_list):
+                h_idx_np[j] = req_i
+                h_toks_np[j] = partial_hits[req_i]
+            h_idx = d_idx_b[:nh]
+            h_toks = d_toks_b[:nh]
+            h_idx.copy_(h_idx_h, non_blocking=nb)
+            h_toks.copy_(h_toks_h, non_blocking=nb)
             draft_ids.index_copy_(0, h_idx, h_toks)
             if proposal.draft_support_probs is not None:
                 q_mod = proposal.draft_support_probs.clone()
@@ -489,16 +539,23 @@ class SpecRunner:
         gumbel_seeds_t = gumbel_starts_t = None
         if use_gumbel:
             seeds_map = getattr(self, "_gumbel_seeds", {})
-            gumbel_seeds_t = torch.tensor(
-                [int(seeds_map.get(r.uid, 0)) for r in batch.reqs],
-                dtype=torch.int64,
-                device=logits.device,
+            h_gs_b, h_gp_b, d_gs_b, d_gp_b = self._ensure_verify_gumbel_bufs(
+                bs, logits.device
             )
-            gumbel_starts_t = torch.tensor(
-                [int(r.cached_len) for r in batch.reqs],
-                dtype=torch.int64,
-                device=logits.device,
-            )
+            g_idx = getattr(self, "_verify_gumbel_idx", 0)
+            self._verify_gumbel_idx = 1 - g_idx
+            h_gs = h_gs_b[g_idx][:bs]
+            h_gp = h_gp_b[g_idx][:bs]
+            h_gs_np = h_gs.numpy()
+            h_gp_np = h_gp.numpy()
+            for i, r in enumerate(batch.reqs):
+                h_gs_np[i] = int(seeds_map.get(r.uid, 0))
+                h_gp_np[i] = int(r.cached_len)
+            nb_v = logits.device.type == "cuda"
+            gumbel_seeds_t = d_gs_b[:bs]
+            gumbel_starts_t = d_gp_b[:bs]
+            gumbel_seeds_t.copy_(h_gs, non_blocking=nb_v)
+            gumbel_starts_t.copy_(h_gp, non_blocking=nb_v)
 
         used_sparse = False
         if is_local_shard:

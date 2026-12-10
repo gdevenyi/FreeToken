@@ -22,8 +22,9 @@ from __future__ import annotations
 
 import os
 from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Callable, Sequence
+from pathlib import Path
 
 from freetoken.env import ENV
 
@@ -126,21 +127,23 @@ class JsonCueState:
         self._tail.append(c)
         tlen = len(self._tail)
         if not self.saw_json_struct:
-            if tlen >= 2 and self._tail[-2] in ("{", "[") and self._tail[-1] == '"':
-                self.saw_json_struct = True
-            elif (
-                tlen >= 3
-                and self._tail[-3] == '"'
-                and self._tail[-2] == ":"
+            if (
+                tlen >= 2
+                and self._tail[-2] in ("{", "[")
                 and self._tail[-1] == '"'
-            ):
-                self.saw_json_struct = True
-            elif (
-                tlen == 4
-                and self._tail[0] == '"'
-                and self._tail[1] == ":"
-                and self._tail[2] in (" ", "\t")
-                and self._tail[3] == '"'
+                or (
+                    tlen >= 3
+                    and self._tail[-3] == '"'
+                    and self._tail[-2] == ":"
+                    and self._tail[-1] == '"'
+                )
+                or (
+                    tlen == 4
+                    and self._tail[0] == '"'
+                    and self._tail[1] == ":"
+                    and self._tail[2] in (" ", "\t")
+                    and self._tail[3] == '"'
+                )
             ):
                 self.saw_json_struct = True
         if struct_only:
@@ -280,7 +283,7 @@ class SilenceTracker:
 class ShadowSam:
     """Compact linear-time Suffix Automaton over a token sequence with rightmost continuation propagation."""
 
-    __slots__ = ("_tokens", "_link", "_len", "_edges", "_last_valid")
+    __slots__ = ("_edges", "_last_valid", "_len", "_link", "_tokens")
 
     def __init__(self) -> None:
         self._tokens: list[int] = []
@@ -541,11 +544,38 @@ class SuffixDrafter:
     def append(self, tokens: Sequence[int]) -> None:
         if not tokens:
             return
-        start = len(self._hist)
-        self._hist.extend(int(t) for t in tokens)
-        end = len(self._hist)
+        h = self._hist
+        start = len(h)
+        h.extend(int(t) for t in tokens)
+        end = len(h)
+        table3 = self._table3
+        table6 = self._table6
+        ways = WAYS
         for pos in range(max(2, start), end):
-            self._index_position(pos)
+            k3 = (h[pos - 2], h[pos - 1], h[pos])
+            s3 = table3.get(k3)
+            if s3 is not None:
+                s3.append(pos)
+                if len(s3) > ways:
+                    del s3[0]
+            else:
+                table3[k3] = [pos]
+            if pos >= 5:
+                k6 = (
+                    h[pos - 5],
+                    h[pos - 4],
+                    h[pos - 3],
+                    h[pos - 2],
+                    h[pos - 1],
+                    h[pos],
+                )
+                s6 = table6.get(k6)
+                if s6 is not None:
+                    s6.append(pos)
+                    if len(s6) > ways:
+                        del s6[0]
+                else:
+                    table6[k6] = [pos]
         self._compact_if_needed()
 
     def sync_history(self, full_tokens: Sequence[int]) -> None:
@@ -570,6 +600,14 @@ class SuffixDrafter:
             cur_n = 0
         if new_n > cur_n:
             self.append(full_tokens[cur_n:new_n])
+
+    def sync_history_tensor(self, ids, hi: int) -> None:
+        """O(delta) incremental history sync from a CPU token tensor (avoids O(N) ``.tolist()`` per step)."""
+        cur_n = len(self._hist)
+        if hi < cur_n:
+            self.sync_history(ids[:hi].tolist())
+        elif hi > cur_n:
+            self.append(ids[cur_n:hi].tolist())
 
     def _scan_shadow_cues(self) -> None:
         if not self.enable_shadow or self._codec is None or self._prompt_len <= 0:
@@ -795,6 +833,16 @@ class SuffixDraftManager:
         self._drafters: dict[int, SuffixDrafter] = {}
         self.bypass_steps: int = 0
         self.spliced_reqs: int = 0
+        # Pre-load local HF shadow tokenizer during engine init (before server READY) so
+        # the first user request never stalls on synchronous AutoTokenizer.from_pretrained().
+        if (
+            self.enabled
+            and self.enable_shadow
+            and self._codec is None
+            and self._model_path
+            and Path(self._model_path).exists()
+        ):
+            self._get_codec()
 
     def _get_codec(self) -> ShadowCodec | None:
         if not self.enable_shadow:
@@ -830,7 +878,7 @@ class SuffixDraftManager:
             prompt_len = int(getattr(req, "prompt_len", 0) or ids.numel())
             d.set_prompt_len(prompt_len)
             end = min(int(getattr(req, "device_len", ids.numel())), ids.numel())
-            d.sync_history(ids[:end].tolist())
+            d.sync_history_tensor(ids, end)
 
     def try_propose_batch(
         self, reqs: Sequence, k: int
@@ -854,7 +902,7 @@ class SuffixDraftManager:
                 continue
             d = self.get_or_create(req)
             hi = min(int(req.cached_len) + 1, ids.numel())
-            d.sync_history(ids[:hi].tolist())
+            d.sync_history_tensor(ids, hi)
             toks, mlen, _ = d.propose(k)
             if mlen >= self.bypass_min and len(toks) == k:
                 all_rows.append(toks)
@@ -882,7 +930,7 @@ class SuffixDraftManager:
             ids = getattr(req, "input_ids", None)
             if ids is not None and ids.numel() > 0:
                 hi = min(int(req.cached_len) + 1, ids.numel())
-                d.sync_history(ids[:hi].tolist())
+                d.sync_history_tensor(ids, hi)
             need = k_target - len(row)
             ext, mlen, _ = d.propose_after(row, need)
             if mlen >= self.min_match and ext:

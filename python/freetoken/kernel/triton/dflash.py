@@ -8,6 +8,7 @@ import torch
 import triton
 import triton.language as tl
 from freetoken.env import ENV
+from freetoken.spec.gumbel import _philox_gumbel_u32
 
 
 def dflash_fused_conv_norm_enabled() -> bool:
@@ -775,6 +776,136 @@ def selector_walk(ids, unary, state, anchor, pre, suc, temperature, greedy, unif
         temperature,
         greedy,
         uniforms,
+        tokens,
+        q,
+        SLOTS=slots,
+        TOP_K=top_k,
+        RANK=pre.shape[1],
+        num_warps=4,
+    )
+    return tokens, q
+
+
+@triton.jit
+def _selector_gumbel_kernel(
+    ids_ptr,
+    unary_ptr,
+    state_ptr,
+    anchor_ptr,
+    pre_ptr,
+    suc_ptr,
+    temp_ptr,
+    greedy_ptr,
+    u_ptr,
+    starts_ptr,
+    gumbel_seeds_ptr,
+    gumbel_mask_ptr,
+    tok_ptr,
+    q_ptr,
+    SLOTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    RANK: tl.constexpr,
+):
+    """1-launch CUDA-graph-safe DFlash2 lattice walk with coupled Philox4x32 Gumbel-Max."""
+    b = tl.program_id(0).to(tl.int64)
+    c = tl.arange(0, TOP_K)
+    r = tl.arange(0, RANK)
+    temperature = tl.maximum(tl.load(temp_ptr + b).to(tl.float32), 1e-6)
+    greedy = tl.load(greedy_ptr + b) != 0
+    use_gumbel = (tl.load(gumbel_mask_ptr + b) != 0) & (~greedy)
+    seed = tl.load(gumbel_seeds_ptr + b).to(tl.int64)
+    k0 = (seed & 0xFFFFFFFF).to(tl.uint32)
+    k1 = ((seed >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    start_pos = tl.load(starts_ptr + b).to(tl.int64)
+    prev = tl.load(anchor_ptr + b).to(tl.int64)
+    sentinel_id = tl.full((), 9223372036854775807, dtype=tl.int64)
+    neg_inf = tl.full((), float("-inf"), dtype=tl.float32)
+    eps_p = tl.full((), 1e-38, dtype=tl.float32)
+
+    for slot in tl.static_range(SLOTS):
+        base = (b * SLOTS + slot) * TOP_K
+        cand = tl.load(ids_ptr + base + c).to(tl.int64)
+        w = tl.load(pre_ptr + prev * RANK + r).to(tl.float32) * tl.load(
+            state_ptr + (b * SLOTS + slot) * RANK + r
+        ).to(tl.float32)
+        keys = tl.load(suc_ptr + cand[:, None] * RANK + r[None, :]).to(tl.float32)
+        scores = tl.load(unary_ptr + base + c).to(tl.float32) + tl.sum(
+            keys * w[None, :], axis=1
+        )
+
+        # Greedy path (lowest candidate index on tie, matching _selector_kernel).
+        best_s = tl.max(scores, axis=0)
+        g_idx = tl.min(tl.where(scores == best_s, c, TOP_K), axis=0)
+        greedy_probs = tl.where(c == g_idx, 1.0, 0.0).to(tl.float32)
+        greedy_tok = tl.sum(tl.where(c == g_idx, cand, 0), axis=0).to(tl.int64)
+
+        # Softmax distribution for non-greedy rows.
+        scaled = scores / temperature
+        e = tl.exp(scaled - tl.max(scaled, axis=0))
+        soft_probs = (e / tl.sum(e, axis=0)).to(tl.float32)
+
+        # Seeded / standard inverse-CDF path.
+        u = tl.load(u_ptr + b * SLOTS + slot).to(tl.float32)
+        cdf_idx = tl.minimum(
+            tl.sum(tl.where(u >= tl.cumsum(soft_probs, axis=0), 1, 0), axis=0),
+            TOP_K - 1,
+        )
+        cdf_idx = tl.max(tl.where((c <= cdf_idx) & (soft_probs > 0.0), c, 0), axis=0)
+        cdf_tok = tl.sum(tl.where(c == cdf_idx, cand, 0), axis=0).to(tl.int64)
+
+        # Coupled Philox4x32 Gumbel-Max path (lowest token-id tie-break).
+        pos = start_pos + slot
+        p_lo = (pos & 0xFFFFFFFF).to(tl.uint32)
+        p_hi = ((pos >> 32) & 0xFFFFFFFF).to(tl.uint32)
+        g = _philox_gumbel_u32((cand & 0xFFFFFFFF).to(tl.uint32), p_lo, p_hi, k0, k1)
+        g_scores = tl.where(
+            soft_probs > 0.0,
+            tl.log(tl.maximum(soft_probs, eps_p)) + g,
+            neg_inf,
+        ).to(tl.float32)
+        max_gs = tl.max(g_scores, axis=0).to(tl.float32)
+        gumbel_tok = tl.min(tl.where(g_scores == max_gs, cand, sentinel_id), axis=0).to(
+            tl.int64
+        )
+
+        probs = tl.where(greedy, greedy_probs, soft_probs)
+        prev = tl.where(greedy, greedy_tok, tl.where(use_gumbel, gumbel_tok, cdf_tok))
+        tl.store(q_ptr + base + c, probs)
+        tl.store(tok_ptr + b * SLOTS + slot, prev)
+
+
+def selector_walk_gumbel(
+    ids: torch.Tensor,
+    unary: torch.Tensor,
+    state: torch.Tensor,
+    anchor: torch.Tensor,
+    pre: torch.Tensor,
+    suc: torch.Tensor,
+    temperature: torch.Tensor,
+    greedy: torch.Tensor,
+    uniforms: torch.Tensor,
+    starts: torch.Tensor,
+    gumbel_seeds: torch.Tensor,
+    gumbel_mask: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """1-launch Triton DFlash2 candidate lattice walk with coupled Philox4x32 Gumbel-Max."""
+    bs, slots, top_k = ids.shape
+    dev = ids.device
+    tokens = torch.empty(bs, slots, dtype=torch.int64, device=dev)
+    q = torch.empty(bs, slots, top_k, dtype=torch.float32, device=dev)
+    _selector_gumbel_kernel[(bs,)](
+        ids.contiguous(),
+        unary.contiguous(),
+        state.contiguous(),
+        anchor.to(device=dev, dtype=torch.int64).contiguous(),
+        pre,
+        suc,
+        temperature.float().contiguous(),
+        greedy.contiguous(),
+        uniforms.float().contiguous(),
+        starts.to(device=dev, dtype=torch.int64).contiguous(),
+        gumbel_seeds.to(device=dev, dtype=torch.int64).contiguous(),
+        gumbel_mask.contiguous(),
         tokens,
         q,
         SLOTS=slots,

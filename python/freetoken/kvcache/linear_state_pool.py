@@ -691,17 +691,18 @@ class LinearVerifyScratch:
             return 0
 
         by_bank: dict[int, tuple[list[int], list[int], list[int]]] = {}
+        ctrl_np = self._ctrl_master.numpy() if self._ctrl_master is not None else None
         for s in target:
             row, cnt, bank = self._pending.pop(s)
             rows_b, slots_b, counts_b = by_bank.setdefault(bank, ([], [], []))
             rows_b.append(row)
             slots_b.append(s)
             counts_b.append(cnt)
-            if self._ctrl_master is not None:
+            if ctrl_np is not None:
                 base = s * 3
-                self._ctrl_master[base] = 0
-                self._ctrl_master[base + 1] = 0
-                self._ctrl_master[base + 2] = 0
+                ctrl_np[base] = 0
+                ctrl_np[base + 1] = 0
+                ctrl_np[base + 2] = 0
 
         for bank, (rows_b, slots_b, counts_b) in by_bank.items():
             meta = self._stage_meta(rows_b, slots_b, counts_b)
@@ -722,15 +723,16 @@ class LinearVerifyScratch:
             return dropped
         want = set(_normalize_slots(slots))
         dropped = 0
+        ctrl_np = self._ctrl_master.numpy() if self._ctrl_master is not None else None
         for s in want:
             if s in self._pending:
                 del self._pending[s]
                 dropped += 1
-                if self._ctrl_master is not None:
+                if ctrl_np is not None:
                     base = s * 3
-                    self._ctrl_master[base] = 0
-                    self._ctrl_master[base + 1] = 0
-                    self._ctrl_master[base + 2] = 0
+                    ctrl_np[base] = 0
+                    ctrl_np[base + 1] = 0
+                    ctrl_np[base + 2] = 0
         if dropped:
             self._sync_ctrl()
         return dropped
@@ -765,20 +767,26 @@ class LinearVerifyScratch:
             self.flush(pool, missed)
 
         assert self._ctrl_master is not None
+        ctrl_np = self._ctrl_master.numpy()
         for row_i, s, c in zip(rows, slots, counts):
             s_i = int(s)
             c_i = int(c)
             if s_i <= 0 or c_i <= 0:
                 self._pending.pop(s_i, None)
+                if s_i > 0:
+                    base = s_i * 3
+                    ctrl_np[base] = 0
+                    ctrl_np[base + 1] = 0
+                    ctrl_np[base + 2] = 0
                 continue
             self._pending[s_i] = (row_i, c_i, cur_bank)
             base = s_i * 3
-            self._ctrl_master[base] = row_i
-            self._ctrl_master[base + 1] = c_i
-            self._ctrl_master[base + 2] = cur_bank
+            ctrl_np[base] = row_i
+            ctrl_np[base + 1] = c_i
+            ctrl_np[base + 2] = cur_bank
 
         self._write_bank = 1 - cur_bank
-        self._ctrl_master[-1] = self._write_bank
+        ctrl_np[-1] = self._write_bank
         self._sync_ctrl()
 
 

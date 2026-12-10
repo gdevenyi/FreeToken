@@ -16,7 +16,10 @@ from freetoken.engine.sample import (
     make_device_tensor,
     step_uniform,
 )
-from freetoken.kernel.triton.dflash import ring_attention_workspace
+from freetoken.kernel.triton.dflash import (
+    ring_attention_workspace,
+    selector_walk_gumbel,
+)
 from freetoken.models.dflash.config import tp_heads
 from freetoken.models.gguf.reader import is_gguf_path
 from freetoken.spec.adaptive import dflash_early_commit_enabled
@@ -304,6 +307,18 @@ class DFlashProposer(Proposer):
         self._early_commit_inflight: bool = False
         self._early_committed_batch: Batch | None = None
         self._gumbel_seeds_ref: dict[int, int] | None = None
+        self._gumbel_in_graph: bool = False
+        self._gumbel_graph_in: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._gumbel_host_bufs: (
+            tuple[
+                list[torch.Tensor],
+                list[torch.Tensor],
+                torch.Tensor,
+                torch.Tensor,
+            ]
+            | None
+        ) = None
+        self._gumbel_buf_idx: int = 0
         self._graph_grammar_bufs: tuple[torch.Tensor, torch.Tensor] | None = None
         state = self.draft.state_dict()
         size_bytes = sum(t.nbytes for t in state.values())
@@ -367,6 +382,24 @@ class DFlashProposer(Proposer):
         self._propose_host_bufs = bufs
         return bufs
 
+    def _ensure_gumbel_host_bufs(self, cap: int):
+        bufs = getattr(self, "_gumbel_host_bufs", None)
+        if bufs is not None and bufs[0][0].shape[0] >= cap:
+            return bufs
+        size = max(
+            cap, int(getattr(getattr(self, "config", None), "max_running_req", 0)) + 1
+        )
+        pin = self.device.type == "cuda"
+        h_seeds = [
+            torch.empty(size, dtype=torch.int64, pin_memory=pin) for _ in range(2)
+        ]
+        h_mask = [torch.empty(size, dtype=torch.bool, pin_memory=pin) for _ in range(2)]
+        d_seeds = torch.empty(size, dtype=torch.int64, device=self.device)
+        d_mask = torch.empty(size, dtype=torch.bool, device=self.device)
+        bufs = (h_seeds, h_mask, d_seeds, d_mask)
+        self._gumbel_host_bufs = bufs
+        return bufs
+
     # ------------------------------------------------------------------ lifecycle
 
     def attach(self, ctx: DraftContext) -> None:
@@ -416,6 +449,8 @@ class DFlashProposer(Proposer):
         self._early_commit_done = None
         self._early_commit_inflight = False
         self._early_committed_batch = None
+        self._gumbel_in_graph = False
+        self._gumbel_graph_in = None
         self._graph_grammar_bufs = None
         self.dflash_ring = self.window = self.aux_buf = None
         self._seen.clear()
@@ -506,6 +541,21 @@ class DFlashProposer(Proposer):
         bs, slots, top_k = candidate_ids.shape
         dev = candidate_ids.device
         sel = self.draft.candidate_selector
+        if candidate_ids.is_cuda:
+            return selector_walk_gumbel(
+                candidate_ids,
+                unary_logits,
+                sel.hidden_projection.forward(pred),
+                pending,
+                sel.predecessor_codebook,
+                sel.successor_codebook,
+                temperature,
+                greedy,
+                uniforms,
+                starts,
+                gumbel_seeds,
+                gumbel_mask,
+            )
         state = sel.hidden_projection.forward(pred).float()
         pre = sel.predecessor_codebook
         suc = sel.successor_codebook
@@ -745,11 +795,21 @@ class DFlashProposer(Proposer):
             torch.zeros(max_bs, k, top_k, dtype=torch.int64, device=dev),
             torch.zeros(max_bs, k, top_k, dtype=torch.float32, device=dev),
         )
-        # Static post-graph buffers for grammar-constrained / Gumbel-coupled candidate filtering so
-        # constrained, Gumbel, and mixed batches still replay the captured DFlash transformer + LM-head graph.
+        # Static post-graph buffers for grammar-constrained (and dynamic Gumbel) candidate filtering so
+        # constrained and mixed batches still replay the captured DFlash transformer + LM-head graph.
         self._graph_grammar_bufs = (
             torch.zeros(max_bs, k, self.hidden, dtype=self.dtype, device=dev),
             torch.zeros(max_bs, k, top_k, dtype=torch.float32, device=dev),
+        )
+        gumbel_in_graph = gumbel_verify_enabled()
+        self._gumbel_in_graph = gumbel_in_graph
+        self._gumbel_graph_in = (
+            (
+                torch.zeros(max_bs, dtype=torch.int64, device=dev),
+                torch.zeros(max_bs, dtype=torch.bool, device=dev),
+            )
+            if gumbel_in_graph
+            else None
         )
         n = max_bs * self.block
         self._inject_in = (
@@ -759,8 +819,20 @@ class DFlashProposer(Proposer):
         )
 
         def draft(bs: int) -> None:
+            g_seeds = (
+                self._gumbel_graph_in[0][:bs]
+                if self._gumbel_graph_in is not None
+                else None
+            )
+            g_mask = (
+                self._gumbel_graph_in[1][:bs]
+                if self._gumbel_graph_in is not None
+                else None
+            )
             tokens, cand, q, pred, unary = self._draft_with_candidates(
-                *(t[:bs] for t in self._in)
+                *(t[:bs] for t in self._in),
+                gumbel_seeds=g_seeds,
+                gumbel_mask=g_mask,
             )
             for out, got in zip(self._out, (tokens, cand, q)):
                 out[:bs].copy_(got)
@@ -857,6 +929,7 @@ class DFlashProposer(Proposer):
         draft_head = getattr(self.draft, "_draft_head", None)
         if draft_head is None or draft_head.vocab_map is None:
             return
+        batched_ids: list[int] = []
         for req in reqs:
             ids = getattr(req, "input_ids", None)
             if ids is None or ids.numel() == 0:
@@ -865,13 +938,15 @@ class DFlashProposer(Proposer):
                 end = min(int(req.device_len), ids.numel())
                 start = max(0, min(int(req.cached_len), end))
                 if end > start:
-                    draft_head.note_tokens(ids[start:end].tolist())
+                    batched_ids.extend(ids[start:end].tolist())
             else:
                 # Stage the recent committed window ending at cached_len (CPU tensor, zero GPU sync).
                 hi = min(int(req.cached_len) + 1, ids.numel())
                 lo = max(0, hi - (self.block + 2))
                 if hi > lo:
-                    draft_head.note_tokens(ids[lo:hi].tolist())
+                    batched_ids.extend(ids[lo:hi].tolist())
+        if batched_ids:
+            draft_head.note_tokens(batched_ids)
 
     def _maybe_recover_ring(self, reqs: list[Req]) -> None:
         """Rebuild any missing context-ring tail positions from ``self.window`` before drafting."""
@@ -915,27 +990,35 @@ class DFlashProposer(Proposer):
     def _gumbel_inputs(
         self, reqs: list[Req], greedy: list[bool]
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """Build ``(gumbel_seeds [bs] int64, gumbel_mask [bs] bool)`` when coupled Gumbel verify is active."""
+        """Build ``(gumbel_seeds [bs] int64, gumbel_mask [bs] bool)`` via pinned staging when coupled Gumbel verify is active."""
         seeds_ref = getattr(self, "_gumbel_seeds_ref", None)
         if seeds_ref is None or not gumbel_verify_enabled() or all(greedy):
             return None, None
-        seeds_list: list[int] = []
-        mask_list: list[bool] = []
+        bs = len(reqs)
         any_gumbel = False
-        for req, g in zip(reqs, greedy):
+        h_seeds_b, h_mask_b, d_seeds_b, d_mask_b = self._ensure_gumbel_host_bufs(bs)
+        buf_i = getattr(self, "_gumbel_buf_idx", 0)
+        self._gumbel_buf_idx = 1 - buf_i
+        h_seeds = h_seeds_b[buf_i][:bs]
+        h_mask = h_mask_b[buf_i][:bs]
+        h_seeds_np = h_seeds.numpy()
+        h_mask_np = h_mask.numpy()
+        for i, (req, g) in enumerate(zip(reqs, greedy)):
             if not g and req.sampling_params.seed is None and req.uid in seeds_ref:
-                seeds_list.append(int(seeds_ref[req.uid]))
-                mask_list.append(True)
+                h_seeds_np[i] = int(seeds_ref[req.uid])
+                h_mask_np[i] = True
                 any_gumbel = True
             else:
-                seeds_list.append(0)
-                mask_list.append(False)
+                h_seeds_np[i] = 0
+                h_mask_np[i] = False
         if not any_gumbel:
             return None, None
-        return (
-            make_device_tensor(seeds_list, torch.int64, self.device),
-            make_device_tensor(mask_list, torch.bool, self.device),
-        )
+        nb = self.device.type == "cuda"
+        d_seeds = d_seeds_b[:bs]
+        d_mask = d_mask_b[:bs]
+        d_seeds.copy_(h_seeds, non_blocking=nb)
+        d_mask.copy_(h_mask, non_blocking=nb)
+        return d_seeds, d_mask
 
     def propose(
         self, reqs: list[Req], rows: torch.Tensor, pending: torch.Tensor
@@ -948,6 +1031,10 @@ class DFlashProposer(Proposer):
         greedy = [r.sampling_params.is_greedy for r in reqs]
         gumbel_seeds, gumbel_mask = self._gumbel_inputs(reqs, greedy)
         use_gumbel = gumbel_seeds is not None
+        gumbel_captured = (
+            bool(getattr(self, "_gumbel_in_graph", False))
+            and getattr(self, "_gumbel_graph_in", None) is not None
+        )
         tp_info = getattr(self, "_tp_info", None)
         tp_size = getattr(tp_info, "size", 1) if tp_info is not None else 1
         if tp_size > 1:
@@ -957,20 +1044,23 @@ class DFlashProposer(Proposer):
                 getattr(r.sampling_params, "structured_output", None) is not None
                 for r in reqs
             )
-            has_post_select = has_active_grammar or (
-                gumbel_verify_enabled()
+            needs_gumbel_post = (
+                (not gumbel_captured)
+                and gumbel_verify_enabled()
                 and any(
                     not g and r.sampling_params.seed is None
                     for r, g in zip(reqs, greedy)
                 )
             )
+            has_post_select = has_active_grammar or needs_gumbel_post
         else:
             has_active_grammar = any(
                 getattr(r, "grammar_matcher", None) is not None
                 and not getattr(r, "grammar_waiting_reasoning_end", False)
                 for r in reqs
             )
-            has_post_select = has_active_grammar or use_gumbel
+            needs_gumbel_post = (not gumbel_captured) and use_gumbel
+            has_post_select = has_active_grammar or needs_gumbel_post
         has_graph_grammar_bufs = getattr(self, "_graph_grammar_bufs", None) is not None
         padded = (
             next((b for b in sorted(self._graphs) if b >= bs), None)
@@ -1019,6 +1109,17 @@ class DFlashProposer(Proposer):
             g_temps[:padded].copy_(temps, non_blocking=True)
             g_flags[:padded].copy_(flags, non_blocking=True)
             g_uniforms[:padded].copy_(uniforms)
+            if gumbel_captured and self._gumbel_graph_in is not None:
+                g_gseeds, g_gmask = self._gumbel_graph_in
+                if gumbel_seeds is not None and gumbel_mask is not None:
+                    g_gseeds[:bs].copy_(gumbel_seeds)
+                    g_gmask[:bs].copy_(gumbel_mask)
+                    if pad:
+                        g_gseeds[bs:padded].zero_()
+                        g_gmask[bs:padded].zero_()
+                else:
+                    g_gseeds[:padded].zero_()
+                    g_gmask[:padded].zero_()
             self._graphs[padded].replay()
             tokens, cand, q = (t[:bs] for t in self._out)
             if has_post_select and self._graph_grammar_bufs is not None:
