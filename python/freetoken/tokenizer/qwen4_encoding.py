@@ -109,12 +109,27 @@ def _build_ordinary_backend(tokenizer: PreTrainedTokenizerBase) -> Any | None:
 
 
 def _is_qwen4_tokenizer(tokenizer: PreTrainedTokenizerBase) -> bool:
-    """Detect Qwen4's ``tokenizer-compat`` (or native Qwen4) tokenizer without false positives
-    on Qwen3.5/3.6/3.8 or custom ``--chat-template`` overrides."""
+    """Detect Qwen4's ``tokenizer-compat`` (or native/GGUF Qwen4) tokenizer without false
+    positives on Qwen3.5/3.6/3.8 or custom ``--chat-template`` overrides."""
     tpl = getattr(tokenizer, "chat_template", None)
-    if not isinstance(tpl, str) or "Reasoning effort is set to " not in tpl:
+    if (
+        not isinstance(tpl, str)
+        or "Reasoning effort is set to " not in tpl
+        # Qwen3.8 templates also contain "Reasoning effort is set to xhigh/low. ..." prose
+        # under ``resolved_reasoning_effort``; Qwen4 builds ``'Reasoning effort is set to ' + effort``.
+        or "resolved_reasoning_effort" in tpl
+        or "Please think carefully" in tpl
+    ):
         return False
     special = set(getattr(tokenizer, "all_special_tokens", None) or ())
+    # GGUF-loaded PreTrainedTokenizerFast registers control/user-defined tokens on the Rust
+    # backend's added_tokens_decoder rather than populating all_special_tokens.
+    added = getattr(tokenizer, "added_tokens_decoder", None)
+    if isinstance(added, dict):
+        for tok in added.values():
+            content = getattr(tok, "content", None)
+            if content:
+                special.add(content)
     return all(tok in special for tok in _REQUIRED_SPECIAL_TOKENS)
 
 

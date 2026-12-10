@@ -319,8 +319,15 @@ def resolve_force_reasoning(
     """Single source of truth for whether the chat template pre-opens a reasoning block."""
     ctk = chat_template_kwargs or {}
     if parser_name == "qwen3":
-        return ctk.get("enable_thinking") is not False and not ctk.get(
-            "continue_final_message"
+        effort = ctk.get("reasoning_effort")
+        effort_off = isinstance(effort, str) and effort.strip().lower() in (
+            "off",
+            "none",
+        )
+        return (
+            ctk.get("enable_thinking") is not False
+            and not (effort_off and ctk.get("enable_thinking") is not True)
+            and not ctk.get("continue_final_message")
         )
     if parser_name == "qwen4":
         toggle = ctk["thinking"] if "thinking" in ctk else ctk.get("enable_thinking")
@@ -682,7 +689,11 @@ def build_structured_output_spec(
             ctk.get("enable_thinking") is False
             or ctk.get("thinking") is False
             or ctk.get("thinking_mode") == "disabled"
-            or (reasoning_parser == "qwen4" and effort_off)
+            or (
+                reasoning_parser in ("qwen3", "qwen4")
+                and effort_off
+                and ctk.get("enable_thinking") is not True
+            )
         ):
             spec.ban_tag = _REASONING_TAGS[reasoning_parser][0]
 

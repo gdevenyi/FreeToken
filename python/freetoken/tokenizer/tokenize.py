@@ -24,9 +24,11 @@ if TYPE_CHECKING:
     from freetoken.mm.processor import MMProcessor
 
 from .effort import (
+    THINKING_OFF_KWARGS,
     THINKING_ON_KWARGS,
     EffortProfile,
     ThinkingProfile,
+    effective_efforts,
     probe_effort_profile,
     probe_thinking_profile,
     quantize_effort,
@@ -327,8 +329,7 @@ class PrefixCache:
         safe: set[int] = set()
         for tid, tok in added.items():
             content = getattr(tok, "content", "") or ""
-            if len(content) > max_added_len:
-                max_added_len = len(content)
+            max_added_len = max(max_added_len, len(content))
             if (
                 content
                 and not getattr(tok, "normalized", True)
@@ -961,16 +962,39 @@ class TokenizeManager:
         if "reasoning_effort" not in chat_template_kwargs:
             return chat_template_kwargs
         raw = chat_template_kwargs.get("reasoning_effort")
+        norm = raw.strip().lower() if isinstance(raw, str) else None
         # Qwen4 natively accepts reasoning_effort="off" (and OpenAI's "none" synonym); preserve
         # it instead of letting effort_profile drop it to the default "high" gear.
-        if (
-            self._qwen4_encoder is not None
-            and isinstance(raw, str)
-            and raw.strip().lower() in ("off", "none")
-        ):
+        if self._qwen4_encoder is not None and norm in ("off", "none"):
             if raw == "off":
                 return chat_template_kwargs
             return {**chat_template_kwargs, "reasoning_effort": "off"}
+        # For Jinja / non-Qwen4 templates (including Unsloth Qwen4/Qwen3.8 GGUFs and safetensors
+        # Qwen3.8), ``reasoning_effort="off"`` / ``"none"`` disables thinking unless the caller
+        # explicitly enabled thinking in the same kwargs. Dropping it to the template default
+        # would silently turn thinking ON.
+        if (
+            norm in ("off", "none")
+            and chat_template_kwargs.get("enable_thinking") is not True
+            and chat_template_kwargs.get("thinking") is not True
+        ):
+            profile = self.thinking_profile()
+            efforts = effective_efforts(profile.efforts)
+            if norm in efforts:
+                if raw == norm:
+                    return chat_template_kwargs
+                return {**chat_template_kwargs, "reasoning_effort": norm}
+            if profile.toggleable:
+                sanitized = {
+                    k: v
+                    for k, v in chat_template_kwargs.items()
+                    if k != "reasoning_effort"
+                }
+                for k, v in THINKING_OFF_KWARGS.items():
+                    sanitized.setdefault(k, v)
+                return sanitized
+            if "none" in efforts:
+                return {**chat_template_kwargs, "reasoning_effort": "none"}
         mapped = quantize_effort(raw, self.effort_profile())
         if mapped == raw:
             return chat_template_kwargs
