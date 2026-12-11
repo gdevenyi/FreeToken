@@ -519,25 +519,52 @@ class OffloadMoELayer(MoELayer):
         ):
             # A short extension touches a fraction of each layer's experts, so fetch those. A streamed
             # forward zeroes staging slots this path may register, so no layer streams beside it.
-            if self.ep_size > 1 and not (topk_ids >= 0).any():
-                return torch.zeros_like(hidden_states)
-            slot_ids = self._ensure_unique(cache, topk_ids)
+            flat = topk_ids.reshape(-1)
+            if self.ep_size > 1:
+                valid = flat >= 0
+                if not valid.any():
+                    return torch.zeros_like(hidden_states)
+                uniq, inverse = torch.unique(flat[valid], return_inverse=True)
+            else:
+                valid = None
+                uniq, inverse = torch.unique(flat, return_inverse=True)
+            n = int(uniq.numel())
+            pool = cache.active_pool_slots(self.layer_id)
+            assert pool > 0, f"layer {self.layer_id}'s MoE slot pool has 0 active slots"
             pool_views = cache.pool_bank_views(self.layer_id)
             pool_alphas = cache.alphas_for_slots(self.layer_id)
+            if n > pool:
+                # Mixed-quant unified caches can allocate a small per-format pool (< num_experts)
+                # for a rare layer (e.g. a 1-layer quant group in Unsloth UD-Q4_K_XL). Partition
+                # unique routed experts into waves of <= pool slots and sum partial outputs without
+                # touching prefill staging buffers or evicting other pools.
+                return self._prefill_routed_waves(
+                    cache,
+                    hidden_states,
+                    topk_weights,
+                    topk_ids,
+                    uniq,
+                    inverse,
+                    valid,
+                    pool,
+                    pool_views,
+                    pool_alphas,
+                )
+            slot_ids = self._ensure_unique(cache, topk_ids)
             if 0 < _SMALL_PREFILL_GROUPED_ROUTES <= topk_ids.numel():
                 flat_slots = slot_ids.reshape(-1)
                 if self.ep_size > 1:
-                    valid = (topk_ids.reshape(-1) >= 0) & (flat_slots >= 0)
-                    if not valid.any():
+                    valid_slots = (flat >= 0) & (flat_slots >= 0)
+                    if not valid_slots.any():
                         return torch.zeros_like(hidden_states)
                     uniq_slots, inv_valid = torch.unique(
-                        flat_slots[valid], return_inverse=True
+                        flat_slots[valid_slots], return_inverse=True
                     )
                     inactive_fill = -1 if self.skips_inactive_slots else 0
                     mapped = torch.full_like(
                         flat_slots, inactive_fill, dtype=torch.int32
                     )
-                    mapped[valid] = inv_valid.to(torch.int32)
+                    mapped[valid_slots] = inv_valid.to(torch.int32)
                 else:
                     uniq_slots, inv = torch.unique(flat_slots, return_inverse=True)
                     mapped = inv.to(torch.int32)
@@ -604,6 +631,114 @@ class OffloadMoELayer(MoELayer):
         cache.release_prefill_layer(self.layer_id, step)
         return out
 
+    def _admit_unique_ids(
+        self, cache: OffloadMoeCache, uniq: torch.Tensor
+    ) -> torch.Tensor:
+        """Admit a 1D tensor of <= active_pool_slots unique expert ids and return their slot ids."""
+        n = int(uniq.numel())
+        pool = cache.active_pool_slots(self.layer_id)
+        assert n <= pool, (
+            f"{n} routed experts exceed layer {self.layer_id}'s {pool}-slot pool"
+        )
+        admitted = uniq.to(torch.int32).contiguous()
+        if cache.cache_policy == "crf":
+            # CRF stores forward ClassLRU leases in usage; chunked lru_ensure would overwrite
+            # Chunk 0's usage with bare step and let Chunk 1 self-evict Chunk 0's slots mid-layer.
+            cache.admit_experts_crf(self.layer_id, admitted)
+        else:
+            for start in range(0, n, _ENSURE_CHUNK_IDS):
+                part = admitted[
+                    start : start + _ENSURE_CHUNK_IDS
+                ]  # a contiguous view: ensure rewrites it in place
+                cache.ensure_experts(self.layer_id, part)
+                cache.copy_missing()
+        return admitted
+
+    def _prefill_routed_waves(
+        self,
+        cache: OffloadMoeCache,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        uniq: torch.Tensor,
+        inverse: torch.Tensor,
+        valid: torch.Tensor | None,
+        pool: int,
+        pool_views: tuple[torch.Tensor, ...],
+        pool_alphas: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> torch.Tensor:
+        """Split a small prefill whose unique routed experts exceed this layer's pool into
+        <= pool waves and sum each wave's partial MoE output without touching staging buffers."""
+        n = int(uniq.numel())
+        flat = topk_ids.reshape(-1)
+        flat_w = topk_weights.reshape(-1)
+        pads = cache.bank_pad_bytes(self.layer_id)
+        out: torch.Tensor | None = None
+        for start in range(0, n, pool):
+            end = min(start + pool, n)
+            wave_admitted = self._admit_unique_ids(cache, uniq[start:end])
+            in_wave_valid = (inverse >= start) & (inverse < end)
+            if valid is None:
+                wave_mask = in_wave_valid
+            else:
+                wave_mask = torch.zeros_like(valid)
+                wave_mask[valid] = in_wave_valid
+            wave_local_idx = (inverse[in_wave_valid] - start).to(torch.int32)
+            wave_weights = torch.where(wave_mask, flat_w, 0.0).view_as(topk_weights)
+            wave_active_routes = int(wave_mask.sum().item())
+            use_compact = 0 < _SMALL_PREFILL_GROUPED_ROUTES <= wave_active_routes and (
+                self.ep_size > 1
+                or (not self.has_bias and not self.apply_router_weight_on_input)
+            )
+            if use_compact:
+                idx = wave_admitted.long()
+                compact_views = tuple(
+                    _select_bank_rows(v, idx, pad) for v, pad in zip(pool_views, pads)
+                )
+                compact_alphas = (
+                    None
+                    if pool_alphas is None
+                    else (
+                        pool_alphas[0].index_select(0, idx),
+                        pool_alphas[1].index_select(0, idx),
+                    )
+                )
+                inactive_fill = (
+                    -1 if (self.skips_inactive_slots and self.ep_size > 1) else 0
+                )
+                mapped = torch.full_like(flat, inactive_fill, dtype=torch.int32)
+                mapped[wave_mask] = wave_local_idx
+                wave_out = self._expert_gemm(
+                    cache,
+                    hidden_states,
+                    wave_weights,
+                    mapped.view_as(topk_ids),
+                    views=compact_views,
+                    n=int(wave_admitted.numel()),
+                    alphas=compact_alphas,
+                    is_prefill=True,
+                )
+            else:
+                can_skip = self.skips_inactive_slots and (
+                    self.ep_size > 1 or cache.decode_target == "hybrid"
+                )
+                inactive_fill = -1 if can_skip else int(wave_admitted[0].item())
+                wave_slots = torch.full_like(flat, inactive_fill, dtype=torch.int32)
+                wave_slots[wave_mask] = wave_admitted[wave_local_idx]
+                wave_out = self._expert_gemm(
+                    cache,
+                    hidden_states,
+                    wave_weights,
+                    wave_slots.view_as(topk_ids),
+                    views=pool_views,
+                    n=None,
+                    alphas=pool_alphas,
+                    is_prefill=False,
+                )
+            out = wave_out if out is None else out + wave_out
+        assert out is not None
+        return out
+
     def _ensure_unique(
         self, cache: OffloadMoeCache, topk_ids: torch.Tensor
     ) -> torch.Tensor:
@@ -624,29 +759,13 @@ class OffloadMoELayer(MoELayer):
         else:
             valid = None
             uniq, inverse = torch.unique(flat, return_inverse=True)
-        n = uniq.numel()
         # Each ensure stamps a newer LRU step, so a later chunk evicts the earlier chunks' slots
         # only once every other slot of the layer's pool is gone.
-        pool = cache.active_pool_slots(self.layer_id)
-        assert n <= pool, (
-            f"{n} routed experts exceed layer {self.layer_id}'s {pool}-slot pool"
-        )
-        uniq = uniq.to(torch.int32)
-        if cache.cache_policy == "crf":
-            # CRF stores forward ClassLRU leases in usage; chunked lru_ensure would overwrite
-            # Chunk 0's usage with bare step and let Chunk 1 self-evict Chunk 0's slots mid-layer.
-            cache.admit_experts_crf(self.layer_id, uniq)
-        else:
-            for start in range(0, n, _ENSURE_CHUNK_IDS):
-                part = uniq[
-                    start : start + _ENSURE_CHUNK_IDS
-                ]  # a contiguous view: ensure rewrites it in place
-                cache.ensure_experts(self.layer_id, part)
-                cache.copy_missing()
+        admitted = self._admit_unique_ids(cache, uniq)
         if valid is not None:
-            out[valid] = uniq[inverse]
+            out[valid] = admitted[inverse]
             return out.view_as(topk_ids)
-        return uniq[inverse].view_as(topk_ids)
+        return admitted[inverse].view_as(topk_ids)
 
     def _wait_prefill_overlap(
         self, cache: OffloadMoeCache, step: int
