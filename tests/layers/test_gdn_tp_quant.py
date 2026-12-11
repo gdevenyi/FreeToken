@@ -1401,3 +1401,250 @@ def test_real_dec10_local_inference_lab_qwen4_mxfp8_lm_head_and_vision_tp2():
             269,
         )
         assert tuple(sd["visual.merger.linear_fc2.weight_scale"].shape) == (2048, 144)
+
+
+def test_iter_weights_include_vision_normalizes_quantized_vision_at_tp2(
+    tmp_path, monkeypatch
+):
+    """Regression test for #151: iter_weights(include_vision=True) must run quantized
+    visual.* tensors (MXFP8 attn + W4A16_NVFP4 mlp/merger with scalar weight_scale_2)
+    through _DenseReader before _shard_vision at TP=2."""
+    import safetensors.torch
+    from freetoken.layers.quantization import without_online
+    from freetoken.models.qwen3_vl.vision import Qwen3VLVisionModel
+    from freetoken.models.qwen4_exp.weight import iter_weights
+
+    # Minimal Qwen4Exp VL config matching local-inference-lab/Qwen4-35B-A3B-NVFP4 vision geometry
+    # scaled down cleanly while keeping odd/indivisible NVFP4 group on blocks.0.mlp (144/2=72 not /16)
+    # and divisible NVFP4 group on merger (256/2=128 /16).
+    H_vis, N_heads, I_vis, merge = 64, 4, 144, 2
+    merged = H_vis * merge * merge  # 256 -> 128/rank (divisible by 16)
+    H_out = 64
+    cfg_dict = {
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": H_out,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "layer_types": ["indexed_attention"],
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 32,
+            "shared_expert_intermediate_size": 32,
+            "vocab_size": 64,
+            "hc_count": 4,
+            "hc_lowrank": 16,
+            "indexer_n_heads": 2,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 16,
+            "indexer_compress_ratio": 2,
+            "indexer_budget": 16,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "ngram_head_dim": 16,
+            "ple_embed_dim": 16,
+            "ple_conv_kernel_size": 4,
+            "ngram_vocab_size_base": 64,
+            "make_ngram_vocab_size_divisible_by": 16,
+            "split_ngram_parts": 1,
+            "eos_token_id": 2,
+            "bos_token_id": 1,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 16,
+            "linear_value_head_dim": 16,
+            "linear_conv_kernel_dim": 4,
+            "hidden_act": "silu",
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 1024,
+            "ple_layer_ids": [],
+            "rope_parameters": {
+                "rope_theta": 1000000.0,
+                "partial_rotary_factor": 0.25,
+            },
+        },
+        "vision_config": {
+            "depth": 1,
+            "hidden_size": H_vis,
+            "num_heads": N_heads,
+            "intermediate_size": I_vis,
+            "out_hidden_size": H_out,
+            "in_channels": 3,
+            "patch_size": 2,
+            "temporal_patch_size": 2,
+            "spatial_merge_size": merge,
+            "num_position_embeddings": 16,
+            "deepstack_visual_indexes": [],
+        },
+    }
+    quant_dict = {
+        "producer": {"name": "modelopt", "version": "0.35.0"},
+        "quantization": {
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "model.visual.blocks.0.attn.qkv": {
+                    "quant_algo": "MXFP8",
+                    "group_size": 32,
+                },
+                "model.visual.blocks.0.attn.proj": {
+                    "quant_algo": "MXFP8",
+                    "group_size": 32,
+                },
+                "model.visual.blocks.0.mlp.linear_fc1": {
+                    "quant_algo": "W4A16_NVFP4",
+                    "group_size": 16,
+                },
+                "model.visual.blocks.0.mlp.linear_fc2": {
+                    "quant_algo": "W4A16_NVFP4",
+                    "group_size": 16,
+                },
+                "model.visual.merger.linear_fc1": {
+                    "quant_algo": "W4A16_NVFP4",
+                    "group_size": 16,
+                },
+                "model.visual.merger.linear_fc2": {
+                    "quant_algo": "W4A16_NVFP4",
+                    "group_size": 16,
+                },
+            },
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg_dict))
+    (tmp_path / "hf_quant_config.json").write_text(json.dumps(quant_dict))
+
+    tensors = {
+        "model.visual.patch_embed.proj.weight": torch.zeros(
+            H_vis, 3, 2, 2, 2, dtype=torch.bfloat16
+        ),
+        "model.visual.patch_embed.proj.bias": torch.zeros(H_vis, dtype=torch.bfloat16),
+        "model.visual.pos_embed.weight": torch.zeros(16, H_vis, dtype=torch.bfloat16),
+        "model.visual.blocks.0.norm1.weight": torch.ones(H_vis, dtype=torch.bfloat16),
+        "model.visual.blocks.0.norm1.bias": torch.zeros(H_vis, dtype=torch.bfloat16),
+        "model.visual.blocks.0.norm2.weight": torch.ones(H_vis, dtype=torch.bfloat16),
+        "model.visual.blocks.0.norm2.bias": torch.zeros(H_vis, dtype=torch.bfloat16),
+        "model.visual.blocks.0.attn.qkv.weight": torch.zeros(
+            3 * H_vis, H_vis, dtype=torch.float8_e4m3fn
+        ),
+        "model.visual.blocks.0.attn.qkv.weight_scale": torch.full(
+            (3 * H_vis, H_vis // 32), 127, dtype=torch.uint8
+        ),
+        "model.visual.blocks.0.attn.qkv.bias": torch.zeros(
+            3 * H_vis, dtype=torch.bfloat16
+        ),
+        "model.visual.blocks.0.attn.proj.weight": torch.zeros(
+            H_vis, H_vis, dtype=torch.float8_e4m3fn
+        ),
+        "model.visual.blocks.0.attn.proj.weight_scale": torch.full(
+            (H_vis, H_vis // 32), 127, dtype=torch.uint8
+        ),
+        "model.visual.blocks.0.attn.proj.bias": torch.zeros(
+            H_vis, dtype=torch.bfloat16
+        ),
+        "model.visual.blocks.0.mlp.linear_fc1.weight": torch.zeros(
+            I_vis, H_vis // 2, dtype=torch.uint8
+        ),
+        "model.visual.blocks.0.mlp.linear_fc1.weight_scale": torch.ones(
+            I_vis, H_vis // 16, dtype=torch.float8_e4m3fn
+        ),
+        "model.visual.blocks.0.mlp.linear_fc1.weight_scale_2": torch.tensor(
+            0.25, dtype=torch.float32
+        ),
+        "model.visual.blocks.0.mlp.linear_fc1.bias": torch.zeros(
+            I_vis, dtype=torch.bfloat16
+        ),
+        "model.visual.blocks.0.mlp.linear_fc2.weight": torch.zeros(
+            H_vis, I_vis // 2, dtype=torch.uint8
+        ),
+        "model.visual.blocks.0.mlp.linear_fc2.weight_scale": torch.ones(
+            H_vis, I_vis // 16, dtype=torch.float8_e4m3fn
+        ),
+        "model.visual.blocks.0.mlp.linear_fc2.weight_scale_2": torch.tensor(
+            0.25, dtype=torch.float32
+        ),
+        "model.visual.blocks.0.mlp.linear_fc2.bias": torch.zeros(
+            H_vis, dtype=torch.bfloat16
+        ),
+        "model.visual.merger.norm.weight": torch.ones(H_vis, dtype=torch.bfloat16),
+        "model.visual.merger.norm.bias": torch.zeros(H_vis, dtype=torch.bfloat16),
+        "model.visual.merger.linear_fc1.weight": torch.zeros(
+            merged, merged // 2, dtype=torch.uint8
+        ),
+        "model.visual.merger.linear_fc1.weight_scale": torch.ones(
+            merged, merged // 16, dtype=torch.float8_e4m3fn
+        ),
+        "model.visual.merger.linear_fc1.weight_scale_2": torch.tensor(
+            0.5, dtype=torch.float32
+        ),
+        "model.visual.merger.linear_fc1.bias": torch.zeros(
+            merged, dtype=torch.bfloat16
+        ),
+        "model.visual.merger.linear_fc2.weight": torch.zeros(
+            H_out, merged // 2, dtype=torch.uint8
+        ),
+        "model.visual.merger.linear_fc2.weight_scale": torch.ones(
+            H_out, merged // 16, dtype=torch.float8_e4m3fn
+        ),
+        "model.visual.merger.linear_fc2.weight_scale_2": torch.tensor(
+            0.5, dtype=torch.float32
+        ),
+        "model.visual.merger.linear_fc2.bias": torch.zeros(H_out, dtype=torch.bfloat16),
+    }
+    safetensors.torch.save_file(tensors, str(tmp_path / "model.safetensors"))
+
+    monkeypatch.setenv("FREETOKEN_FP8_DENSE", "0")
+    monkeypatch.setenv("FREETOKEN_INT8_DENSE", "0")
+    monkeypatch.setenv("FREETOKEN_HC_INT8", "0")
+    monkeypatch.setenv("FREETOKEN_FP8_LMHEAD", "0")
+
+    from freetoken.utils.hf import cached_load_hf_config
+
+    hf_cfg = cached_load_hf_config(str(tmp_path))
+    spec = get_model_spec(hf_cfg.architectures[0])
+    qcfg = checkpoint_quant_config(str(tmp_path), hf_cfg, spec)
+    vis_quant = without_online(qcfg)
+    vc = parse_config(hf_cfg).vision_config
+    assert vc is not None
+
+    prev_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        for rank in (0, 1):
+            _enter_tp(rank, 2, uses_shard_specs=False)
+            set_quant_config(qcfg)
+            loaded = dict(
+                iter_weights(
+                    str(tmp_path),
+                    torch.device("cpu"),
+                    include_moe_experts=False,
+                    include_non_moe=True,
+                    include_vision=True,
+                )
+            )
+            with torch.device("meta"):
+                vis_model = Qwen3VLVisionModel(vc, quant_config=vis_quant)
+            expected = {f"visual.{k}": v for k, v in vis_model.state_dict().items()}
+            assert set(loaded) == set(expected)
+            for k, exp_t in expected.items():
+                got_t = loaded[k]
+                assert got_t.shape == exp_t.shape, (rank, k, got_t.shape, exp_t.shape)
+                assert got_t.dtype == exp_t.dtype, (rank, k, got_t.dtype, exp_t.dtype)
+            # Merger NVFP4 global scale normalized from scalar () -> [local_rows] and [H_out]
+            assert loaded["visual.merger.linear_fc1.weight_global"].shape == (
+                merged // 2,
+            )
+            assert loaded["visual.merger.linear_fc2.weight_global"].shape == (H_out,)
+            # Odd-group ViT MLP (144/2=72 not div by 16) stays replicated
+            assert loaded["visual.blocks.0.mlp.linear_fc1.weight_global"].shape == (
+                I_vis,
+            )
+            assert loaded["visual.blocks.0.mlp.linear_fc2.weight_scale"].shape == (
+                H_vis,
+                I_vis // 16,
+            )
+    finally:
+        torch.set_default_dtype(prev_dtype)
+        _enter_tp(0, 1, uses_shard_specs=False)

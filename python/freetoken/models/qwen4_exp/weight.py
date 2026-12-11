@@ -797,9 +797,13 @@ def iter_weights(
     stacked = include_moe_experts and parse_config(hf_config).expert_quant == "none"
     if not include_non_moe and not stacked:
         return
+    from freetoken.layers.quantization import without_online
+
     spec = get_model_spec(hf_config.architectures[0])
     quant = get_quant_config()
+    vis_quant = without_online(quant) if quant is not None else None
     reader = _DenseReader(quant, spec.packed_modules_mapping)
+    vision_reader = _DenseReader(vis_quant, spec.packed_modules_mapping)
     # the sharding geometry and the fp8 split need the parsed config, under the QuantConfig the builder saw; a plain TP=1 read never touches it
     needs_config = (
         tp.size > 1
@@ -833,7 +837,7 @@ def iter_weights(
                     continue
                 tensor = f.get_tensor(raw_name)
                 emitted = (
-                    None
+                    vision_reader.add(name, tensor)
                     if name.startswith(VISION_KEY_PREFIXES)
                     else reader.add(name, tensor)
                 )
@@ -843,13 +847,13 @@ def iter_weights(
                     for fused_name, fused_tensor in emitted:
                         yield from emit(fused_name, fused_tensor)
 
-    if reader.pending:
-        lines = reader.missing()
-        shown = "\n  ".join(lines[:8]) + (
-            f"\n  ... {len(lines) - 8} more" if len(lines) > 8 else ""
+    missing = reader.missing() + vision_reader.missing()
+    if missing:
+        shown = "\n  ".join(missing[:8]) + (
+            f"\n  ... {len(missing) - 8} more" if len(missing) > 8 else ""
         )
         raise ValueError(
-            f"checkpoint is missing tensors the quant config declares for {len(lines)} modules:\n  {shown}"
+            f"checkpoint is missing tensors the quant config declares for {len(missing)} modules:\n  {shown}"
         )
     if (fp8 or lmhead) and device.type == "cuda":
         # hand the bf16 originals and fp32 temporaries back, so the expert-cache planner (free VRAM after load) sees the halved dense footprint
