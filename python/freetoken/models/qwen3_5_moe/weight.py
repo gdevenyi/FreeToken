@@ -552,6 +552,24 @@ def _tp_shard_fp8_tensor_expert(
     return tensor[lo : lo + n].contiguous()
 
 
+def _tp_shard_mxfp8_expert(
+    role: str, tensor: torch.Tensor, inter: int, tp_size: int, tp_rank: int
+) -> torch.Tensor:
+    """Slice one MXFP8 (group=32) expert tensor along the intermediate axis for TP>1 (EP=1)."""
+    group = 32
+    assert inter % tp_size == 0, f"mxfp8 expert I={inter} not divisible by TP={tp_size}"
+    n = inter // tp_size
+    assert n % group == 0, (
+        f"mxfp8 expert TP shard {n} must cover whole {group}-wide groups"
+    )
+    lo = tp_rank * n
+    if role == "down":
+        return tensor[:, lo : lo + n].contiguous()
+    if role == "down_scale":
+        return tensor[:, lo // group : (lo + n) // group].contiguous()
+    return tensor[lo : lo + n].contiguous()
+
+
 def iter_expert_pieces(
     model_path,
     config,
@@ -562,17 +580,18 @@ def iter_expert_pieces(
     workers: int = 8,
     chunk: int = 8 << 20,
 ):
-    """Block-FP8 or per-channel/per-tensor FP8 routed experts, one piece per expert:
+    """Block-FP8, per-channel/per-tensor FP8, or MXFP8 routed experts, one piece per expert:
     ``{gate, up, down}`` fp8 codes and their ``_scale`` companions, named as the checkpoint's
     dialect stores them. Supports TP=1, TP>1 (intermediate-sharded when EP=1), EP>1
     (expert-sharded via ``--moe-ep``), and partial ``layers`` for mixed-quant checkpoints."""
-    if kind not in (QuantKind.FP8_BLOCK, QuantKind.FP8_TENSOR):
+    if kind not in (QuantKind.FP8_BLOCK, QuantKind.FP8_TENSOR, QuantKind.MXFP8):
         return None
     from freetoken.models.config import moe_ep_slice
     from freetoken.models.weight import experts_scattered, iter_expert_tensors_parallel
     from freetoken.moe.expert_pieces import per_expert_pieces
 
     is_block = kind is QuantKind.FP8_BLOCK
+    is_mxfp8 = kind is QuantKind.MXFP8
     tp = get_tp_info()
     L, E, H, I, dense = _moe_dims(config)
     ep_size, ep_offset, local_experts = moe_ep_slice(
@@ -580,17 +599,20 @@ def iter_expert_pieces(
     )
     tp_shard = ep_size == 1 and tp.size > 1
     if tp_shard:
-        if I % tp.size != 0 or (is_block and (I // tp.size) % 128 != 0):
+        align = 128 if is_block else (32 if is_mxfp8 else 1)
+        if I % tp.size != 0 or (align > 1 and (I // tp.size) % align != 0):
             raise ValueError(
-                f"qwen3_5_moe fp8 expert TP={tp.size} needs intermediate {I} / {tp.size}"
-                + (" divisible by 128" if is_block else "")
+                f"qwen3_5_moe {kind.value} expert TP={tp.size} needs intermediate {I} / {tp.size}"
+                + (f" divisible by {align}" if align > 1 else "")
                 + "; use --moe-ep"
             )
     keep = None if layers is None else set(layers)
-    scale_role = "weight_scale_inv" if is_block else "weight_scale"
-    scale = get_quant_config().stored_tensors(kind)[scale_role].name
-    key_re = re.compile(_FP8_EXPERT_KEY_RE.format(scale=re.escape(scale)))
-    suffix = {"weight": "", scale: "_scale"}
+    scale_role = "weight_scale_inv" if (is_block or is_mxfp8) else "weight_scale"
+    stored_scale = get_quant_config().stored_tensors(kind)[scale_role]
+    scale_names = (stored_scale.name, *stored_scale.aliases)
+    scale_alt = "|".join(re.escape(s) for s in scale_names)
+    key_re = re.compile(_FP8_EXPERT_KEY_RE.format(scale=scale_alt))
+    suffix = {"weight": "", **{s: "_scale" for s in scale_names}}
 
     def locate(raw_name: str):
         m = key_re.match(raw_name)
@@ -606,7 +628,11 @@ def iter_expert_pieces(
             return None
         return li, e - ep_offset, m["proj"] + suffix[m["kind"]]
 
-    shard_fn = _tp_shard_fp8_expert if is_block else _tp_shard_fp8_tensor_expert
+    shard_fn = (
+        _tp_shard_fp8_expert
+        if is_block
+        else (_tp_shard_mxfp8_expert if is_mxfp8 else _tp_shard_fp8_tensor_expert)
+    )
 
     def _maybe_shard(tensors):
         if not tp_shard:
@@ -629,15 +655,24 @@ def iter_expert_pieces(
     def _serial():
         reader = ShardReader(model_path, torch.device("cpu"))
         try:
+            layer_ids = range(L) if keep is None else sorted(keep)
+            resolved_scale = stored_scale.name
+            if len(scale_names) > 1 and layer_ids and local_experts > 0:
+                probe_base = f"model.language_model.layers.{dense + layer_ids[0]}.mlp.experts.{ep_offset}.gate_proj"
+                for cand in scale_names:
+                    if reader.has(f"{probe_base}.{cand}"):
+                        resolved_scale = cand
+                        break
+            serial_kinds = ("weight", resolved_scale)
             for li in tqdm(
-                range(L) if keep is None else sorted(keep),
-                desc="Loading fp8 experts (serial)",
+                layer_ids,
+                desc=f"Loading {kind.value} experts (serial)",
                 disable=not tp.is_primary(),
             ):
                 for e in range(ep_offset, ep_offset + local_experts):
                     base = f"model.language_model.layers.{dense + li}.mlp.experts.{e}"
                     for proj in ("gate", "up", "down"):
-                        for kind_name, suf in suffix.items():
+                        for kind_name in serial_kinds:
                             name = f"{base}.{proj}_proj.{kind_name}"
                             yield name, reader.get_tensor(name)
         finally:
