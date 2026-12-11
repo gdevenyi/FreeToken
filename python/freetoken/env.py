@@ -144,22 +144,22 @@ class EnvClassSingleton:
     # speculative decoding optimizations (opt/spec-decode)
     # TP>1 sparse top-k all-gather for verify logits (falls back to full gather when grammar/logprobs/penalties/top_k>64 need it)
     DFLASH_SPARSE_VERIFY = EnvBool(True)
-    # DFlash2 draft lm_head compression/quantization: off | q4 | vocab_q4 (target verify head stays full-vocab exact, KL=0.0)
-    DFLASH_DRAFT_HEAD = EnvStr("off")
+    # DFlash2 draft lm_head compression/quantization: vocab_q4 (default) | q4 | off (target verify head stays full-vocab exact, KL=0.0)
+    DFLASH_DRAFT_HEAD = EnvStr("vocab_q4")
     # Optional static draft vocab file (.bin int32, .json list, or newline text) for FREETOKEN_DFLASH_DRAFT_HEAD=vocab_q4
     DFLASH_VOCAB_PATH = EnvStr("")
     # Default static compressed draft vocab size when FREETOKEN_DFLASH_VOCAB_PATH is unset (BPE frequency prefix + special tail)
     DFLASH_VOCAB_SIZE = EnvInt(106496)
     # Adaptive speculative draft controller (batch-bucket EMA + calibrated survival pruning + 16-round refresh); 0 = fixed-k (for deterministic KLD)
     ADAPTIVE_DRAFT = EnvBool(True)
-    # Speculative batch-size cap: "0" = off (CLI only), positive int (e.g. "16"), or "auto" (model/spec-steps/hardware MoE break-even)
-    SPEC_MAX_BATCH = EnvStr("0")
+    # Speculative batch-size cap: "auto" (default: model/spec-steps/hardware MoE break-even), "0"/"off" (CLI only), or positive int (e.g. "16")
+    SPEC_MAX_BATCH = EnvStr("auto")
     # Overlap DFlash2 context KV commit on an auxiliary CUDA stream right after target forward_logits completes
     DFLASH_EARLY_COMMIT = EnvBool(True)
-    # Permutation-invariant Philox4x32 Gumbel-Max coupled speculative drafting and verification (KL=0.0)
-    GUMBEL_VERIFY = EnvBool(False)
-    # Pure-CPU zero-VRAM Suffix Automaton + lazy JSON/diff shadow matcher (Mode A GPU bypass + Mode B tail grafting; KL=0.0)
-    SUFFIX_DRAFT = EnvBool(False)
+    # Permutation-invariant Philox4x32 Gumbel-Max coupled speculative drafting and verification (KL=0.0, default on)
+    GUMBEL_VERIFY = EnvBool(True)
+    # Pure-CPU zero-VRAM Suffix Automaton + lazy JSON/diff shadow matcher (Mode A GPU bypass + Mode B tail grafting; KL=0.0, default on)
+    SUFFIX_DRAFT = EnvBool(True)
     # Minimum suffix match length (tokens) for CPU suffix draft proposals
     SUFFIX_MIN_MATCH = EnvInt(4)
     # Minimum suffix match length (tokens) required to bypass the GPU DFlash2 forward pass completely
@@ -189,8 +189,8 @@ class EnvClassSingleton:
 
     # GDN linear-attention optimizations (P0 #7)
     GDN_DEFERRED_COMMIT = EnvBool(True)
-    # Opt-in SM89 FLA Triton autotune (off by default: autotune keys on sequence length T and stalls fresh lengths)
-    FLA_AUTOTUNE_SM89 = EnvBool(False)
+    # Static SM89-tuned FLA Triton tiles in l2norm/chunk_o (0 = generic FLA path)
+    FLA_AUTOTUNE_SM89 = EnvBool(True)
     GDN_HIGH_SM_SPLIT = EnvBool(True)
 
     # PLE n-gram & last-chunk prefill optimizations (P0 #10, #11b)

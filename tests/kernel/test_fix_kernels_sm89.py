@@ -92,11 +92,11 @@ def _ptxas_sm89_stats(ptx: str) -> tuple[int, int, int]:
 
 
 # ==============================================================================
-# 0. Git defaults gate (all 3 toggles MUST remain OFF by default until GPU A/B)
+# 0. Git defaults gate (FLA_AUTOTUNE_SM89 promoted ON; PLE_FUSED & F16ACC opt-in)
 # ==============================================================================
 
 
-def test_sm89_kernel_toggles_default_off(monkeypatch):
+def test_sm89_kernel_toggles_defaults(monkeypatch):
     for name in (
         "FREETOKEN_PLE_FUSED",
         "FREETOKEN_FLA_AUTOTUNE_SM89",
@@ -105,12 +105,15 @@ def test_sm89_kernel_toggles_default_off(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
     assert ENV.PLE_FUSED.value is False
-    assert ENV.FLA_AUTOTUNE_SM89.value is False
+    assert ENV.FLA_AUTOTUNE_SM89.value is True
     assert ENV.NVFP4_SM89_F16ACC.value is False
 
     assert ple_fused_enabled() is False
-    assert fla_autotune_sm89_enabled() is False
+    assert fla_autotune_sm89_enabled() is True
     assert nvfp4_moe.sm89_f16acc_enabled() is False
+
+    monkeypatch.setenv("FREETOKEN_FLA_AUTOTUNE_SM89", "0")
+    assert fla_autotune_sm89_enabled() is False
 
 
 # ==============================================================================

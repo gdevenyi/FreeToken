@@ -35,7 +35,7 @@ MAX_NEEDLE = 32
 
 
 def suffix_draft_enabled() -> bool:
-    """Whether ``FREETOKEN_SUFFIX_DRAFT`` is active (default False)."""
+    """Whether ``FREETOKEN_SUFFIX_DRAFT`` is active (default True)."""
     raw = os.getenv("FREETOKEN_SUFFIX_DRAFT")
     if raw is not None and raw.strip():
         return raw.strip().lower() in ("1", "true", "yes", "on")

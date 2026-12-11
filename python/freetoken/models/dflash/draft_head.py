@@ -1,13 +1,13 @@
 """Online 4-bit W4A16 (``uint4b8`` g32) & dynamic vocab-compressed draft ``lm_head`` for DFlash2.
 
 Controlled by ``FREETOKEN_DFLASH_DRAFT_HEAD``:
-  - ``off`` (default): DFlash2 scores the full target ``lm_head`` directly.
+  - ``vocab_q4`` (default): combines 4-bit W4A16 quantization over a static compressed vocabulary
+    (default ~106K low-rank BPE tokens + special tail, or ``FREETOKEN_DFLASH_VOCAB_PATH``)
+    with a CUDA-graph-safe dynamic prompt/context ring buffer (~8x less HBM read).
   - ``q4``: online-quantizes the local target ``lm_head`` shard to symmetric 4-bit group-32
     (Marlin ``uint4b8`` on CUDA ``sm_89`` when available, Triton W4A16 fallback, exact CPU ref),
     cutting draft head HBM reads by ~3.5x.
-  - ``vocab_q4``: combines 4-bit W4A16 quantization over a static compressed vocabulary
-    (default ~106K low-rank BPE tokens + special tail, or ``FREETOKEN_DFLASH_VOCAB_PATH``)
-    with a CUDA-graph-safe 1,024-row dynamic prompt/context ring buffer (~8x less HBM read).
+  - ``off``: DFlash2 scores the full target ``lm_head`` directly.
 
 The target model's ``lm_head`` is read-only and untouched; target verification still scores
 the full vocabulary so ``KL = 0.0`` always holds.
@@ -53,10 +53,10 @@ except Exception:  # noqa: BLE001
 
 
 def draft_head_mode() -> str:
-    """Resolve ``FREETOKEN_DFLASH_DRAFT_HEAD`` (``off`` | ``q4`` | ``vocab_q4``)."""
+    """Resolve ``FREETOKEN_DFLASH_DRAFT_HEAD`` (``vocab_q4`` | ``q4`` | ``off``, default ``vocab_q4``)."""
     raw = os.getenv("FREETOKEN_DFLASH_DRAFT_HEAD")
     if raw is None or not raw.strip():
-        raw = str(ENV.DFLASH_DRAFT_HEAD.value or "off")
+        raw = str(ENV.DFLASH_DRAFT_HEAD.value or "vocab_q4")
     mode = raw.strip().lower()
     if mode in ("0", "false", "no", "none", ""):
         return "off"
@@ -784,14 +784,18 @@ def _extract_local_lm_head_weights(
         return w[:count].to(dtype=dtype)
     if w.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         sc = getattr(lm_head, "weight_scale", None)
-        if sc is None:
+        if sc is None or sc.dtype == torch.uint8:
             return None
         w_slice = w[:count]
         if sc.ndim == 0:
             return (w_slice.float() * sc.float()).to(dtype=dtype)
         if sc.ndim == 1 and sc.shape[0] >= count:
             return (w_slice.float() * sc[:count].float().unsqueeze(1)).to(dtype=dtype)
-        if sc.ndim == 2 and sc.shape[0] >= count:
+        if (
+            sc.ndim == 2
+            and sc.shape[0] >= count
+            and sc.shape[1] in (1, w_slice.shape[1])
+        ):
             return (w_slice.float() * sc[:count].float()).to(dtype=dtype)
         return None
     if w.dtype == torch.int8:
@@ -829,13 +833,15 @@ def _extract_target_rows_bf16(
         return sub.to(dtype=dtype)
     if sub.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         sc = getattr(lm_head, "weight_scale", None)
-        if sc is None:
+        if sc is None or sc.dtype == torch.uint8:
             return None
         if sc.ndim == 0:
             return (sub.float() * sc.float()).to(dtype=dtype)
         s_sub = sc.index_select(0, local_rows).float()
         if s_sub.ndim == 1:
             s_sub = s_sub.unsqueeze(1)
+        elif s_sub.ndim != 2 or s_sub.shape[1] not in (1, sub.shape[1]):
+            return None
         return (sub.float() * s_sub).to(dtype=dtype)
     if sub.dtype == torch.int8:
         sc = getattr(lm_head, "weight_scale", None)

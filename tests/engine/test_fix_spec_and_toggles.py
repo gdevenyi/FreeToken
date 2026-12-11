@@ -580,19 +580,66 @@ def test_triton_sm89_offline_compile_gumbel_and_w4a16_kernels():
 # ==============================================================================
 
 
-def test_linear_verify_scratch_ctrl_zeroes_nonpositive_count_and_matches_defaults():
-    """LinearVerifyScratch clears stale ctrl_master entries on c_i <= 0 and env.py preserves safe defaults."""
+def test_linear_verify_scratch_ctrl_zeroes_nonpositive_count_and_matches_defaults(
+    monkeypatch,
+):
+    """LinearVerifyScratch clears stale ctrl_master entries on c_i <= 0 and env.py enforces promoted defaults."""
     from freetoken.env import ENV
+    from freetoken.kernel.fla.utils import fla_autotune_sm89_enabled
     from freetoken.kvcache.linear_state_pool import LinearVerifyScratch
+    from freetoken.models.dflash.draft_head import (
+        DFlashCompressedDraftHead,
+        draft_head_mode,
+    )
+    from freetoken.spec.gumbel import gumbel_verify_enabled
+    from freetoken.spec.suffix import suffix_draft_enabled
 
-    # Verify Dec 9 rollback defaults stay strictly OFF.
+    for name in (
+        "FREETOKEN_PLE_FUSED",
+        "FREETOKEN_NVFP4_SM89_F16ACC",
+        "FREETOKEN_FLA_AUTOTUNE_SM89",
+        "FREETOKEN_SPEC_MAX_BATCH",
+        "FREETOKEN_DFLASH_DRAFT_HEAD",
+        "FREETOKEN_GUMBEL_VERIFY",
+        "FREETOKEN_SUFFIX_DRAFT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    # Opt-in toggles stay strictly OFF by default.
     assert ENV.PLE_FUSED.default_value is False
-    assert ENV.FLA_AUTOTUNE_SM89.default_value is False
     assert ENV.NVFP4_SM89_F16ACC.default_value is False
-    assert ENV.SPEC_MAX_BATCH.default_value == "0"
-    assert ENV.DFLASH_DRAFT_HEAD.default_value == "off"
-    assert ENV.GUMBEL_VERIFY.default_value is False
-    assert ENV.SUFFIX_DRAFT.default_value is False
+
+    # 5 promoted zero-trade-off Phase 1 winners default ON.
+    assert ENV.FLA_AUTOTUNE_SM89.default_value is True
+    assert ENV.SPEC_MAX_BATCH.default_value == "auto"
+    assert ENV.DFLASH_DRAFT_HEAD.default_value == "vocab_q4"
+    assert ENV.GUMBEL_VERIFY.default_value is True
+    assert ENV.SUFFIX_DRAFT.default_value is True
+
+    assert fla_autotune_sm89_enabled() is True
+    assert draft_head_mode() == "vocab_q4"
+    assert gumbel_verify_enabled() is True
+    assert suffix_draft_enabled() is True
+
+    # Under default vocab_q4, tiny non-32-divisible or MXFP8/block-FP8 lm_heads skip gracefully.
+    tiny_head = SimpleNamespace(embedding_dim=12, bias=None, vocab_range=(0, 32))
+    assert DFlashCompressedDraftHead.build_from_lm_head(tiny_head) is None
+    mxfp8_head = SimpleNamespace(
+        embedding_dim=64,
+        bias=None,
+        vocab_range=(0, 32),
+        weight=torch.zeros(32, 64, dtype=torch.float8_e4m3fn),
+        weight_scale=torch.ones(32, 2, dtype=torch.uint8),
+    )
+    assert DFlashCompressedDraftHead.build_from_lm_head(mxfp8_head) is None
+    block_fp8_head = SimpleNamespace(
+        embedding_dim=64,
+        bias=None,
+        vocab_range=(0, 32),
+        weight=torch.zeros(32, 64, dtype=torch.float8_e4m3fn),
+        weight_scale=torch.ones(32, 2, dtype=torch.float32),
+    )
+    assert DFlashCompressedDraftHead.build_from_lm_head(block_fp8_head) is None
 
     pool = SimpleNamespace(
         recurrent_states=torch.zeros(1, 4, 2, 4, 4, dtype=torch.float32),

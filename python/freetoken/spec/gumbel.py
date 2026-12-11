@@ -46,7 +46,7 @@ except Exception:  # noqa: BLE001
 
 
 def gumbel_verify_enabled() -> bool:
-    """Whether ``FREETOKEN_GUMBEL_VERIFY`` is active (default False)."""
+    """Whether ``FREETOKEN_GUMBEL_VERIFY`` is active (default True)."""
     raw = os.getenv("FREETOKEN_GUMBEL_VERIFY")
     if raw is not None and raw.strip():
         return raw.strip().lower() in ("1", "true", "yes", "on")

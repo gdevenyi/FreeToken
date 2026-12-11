@@ -192,7 +192,7 @@ def resolve_spec_max_batch(
     """
     raw = os.getenv("FREETOKEN_SPEC_MAX_BATCH")
     if raw is None or not raw.strip():
-        raw = str(ENV.SPEC_MAX_BATCH.value or "0")
+        raw = str(ENV.SPEC_MAX_BATCH.value or "auto")
     val = raw.strip().lower()
     if val in ("", "0", "off", "false", "none"):
         return None

@@ -497,8 +497,10 @@ class SpecRunner:
             self._active_timing_events = None
         use_gumbel = (
             gumbel_verify_enabled()
-            and sample_args.temperatures is not None
-            and not sample_args.all_non_greedy_seeded
+            and sample_args is not None
+            and getattr(sample_args, "temperatures", None) is not None
+            and not getattr(sample_args, "all_non_greedy_seeded", False)
+            and getattr(batch, "reqs", None) is not None
         )
         if use_gumbel:
             self._ensure_gumbel_seeds(batch.reqs)
