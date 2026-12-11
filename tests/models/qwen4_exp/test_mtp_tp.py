@@ -81,6 +81,36 @@ def _quantize_fp8_block(
     return q, scale.to(torch.float32)
 
 
+def _quantize_nvfp4(
+    w: torch.Tensor,
+    *,
+    effective_global: float = 0.25,
+    reciprocal: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack ``w [rows, cols]`` to NVFP4 (uint8 codes, e4m3 per-16 scales, fp32 global).
+
+    ``effective_global`` is the dequant-side multiplier (``fp4 * scale * effective_global``).
+    Compressed-tensors stores ``1 / effective_global`` (``reciprocal=True``);
+    ModelOpt stores ``effective_global`` directly (``reciprocal=False``).
+    """
+    from freetoken.models.qwen4_exp.weight import _E2M1_LUT
+
+    rows, cols = w.shape
+    assert cols % 16 == 0, (rows, cols)
+    blocks = w.float().view(rows, cols // 16, 16)
+    amax = blocks.abs().amax(dim=-1).clamp_min(1e-4)
+    block_scale = (amax / (6.0 * effective_global)).clamp(1e-4, E4M3_MAX).to(FP8)
+    scaled = blocks / (block_scale.float().unsqueeze(-1) * effective_global)
+    diffs = (scaled.unsqueeze(-1) - _E2M1_LUT.view(1, 1, 1, 16)).abs()
+    codes = diffs.argmin(dim=-1).to(torch.uint8).view(rows, cols // 2, 2)
+    packed = (codes[..., 0] | (codes[..., 1] << 4)).contiguous()
+    stored_global = torch.tensor(
+        [1.0 / effective_global if reciprocal else effective_global],
+        dtype=torch.float32,
+    )
+    return packed, block_scale.contiguous(), stored_global
+
+
 def _write_mtp_checkpoint(
     folder: Path,
     hf_dict: dict,
@@ -176,6 +206,35 @@ def _write_mtp_checkpoint(
                 q, s = _quantize_fp8_block(bf16(r, c), 128)
                 tensors[f"{mlp}.experts.{e}.{proj}.weight"] = q
                 tensors[f"{mlp}.experts.{e}.{proj}.weight_scale_inv"] = s
+    elif expert_mode == "per_expert_nvfp4_ct":
+        for e in range(E):
+            for proj, r, c, g_eff in (
+                ("gate_proj", I, H, 0.25),
+                ("up_proj", I, H, 0.5),
+                ("down_proj", H, I, 0.125),
+            ):
+                p, s, gs = _quantize_nvfp4(
+                    bf16(r, c), effective_global=g_eff, reciprocal=True
+                )
+                tensors[f"{mlp}.experts.{e}.{proj}.weight_packed"] = p
+                tensors[f"{mlp}.experts.{e}.{proj}.weight_scale"] = s
+                tensors[f"{mlp}.experts.{e}.{proj}.weight_global_scale"] = gs
+    elif expert_mode == "per_expert_nvfp4_modelopt":
+        for e in range(E):
+            for proj, r, c, g_eff in (
+                ("gate_proj", I, H, 0.25),
+                ("up_proj", I, H, 0.5),
+                ("down_proj", H, I, 0.125),
+            ):
+                p, s, gs = _quantize_nvfp4(
+                    bf16(r, c), effective_global=g_eff, reciprocal=False
+                )
+                tensors[f"{mlp}.experts.{e}.{proj}.weight"] = p
+                tensors[f"{mlp}.experts.{e}.{proj}.weight_scale"] = s
+                tensors[f"{mlp}.experts.{e}.{proj}.weight_scale_2"] = gs
+                tensors[f"{mlp}.experts.{e}.{proj}.input_scale"] = torch.tensor(
+                    [0.75], dtype=torch.float32
+                )
     else:
         raise ValueError(expert_mode)
 
@@ -1045,4 +1104,226 @@ def test_verify_graph_sizes_split_at_the_limit_and_keep_a_graph_for_it(
             made["narrow"] == narrow
             and made["narrow_rows"] == 1
             and made["draft"] == (narrow, 1)
+        )
+
+
+_THINKINGCAP_NVFP4 = {
+    "quant_method": "compressed-tensors",
+    "format": "nvfp4-pack-quantized",
+    "quantization_status": "compressed",
+    "config_groups": {
+        "group_0": {
+            "targets": [r"re:.*mlp\.experts\.\d+\.(gate_proj|up_proj|down_proj)$"],
+            "weights": {
+                "num_bits": 4,
+                "type": "float",
+                "strategy": "tensor_group",
+                "group_size": 16,
+                "symmetric": True,
+                "dynamic": False,
+                "scale_dtype": "torch.float8_e4m3fn",
+            },
+            "input_activations": None,
+            "output_activations": None,
+            "format": "nvfp4-pack-quantized",
+        }
+    },
+    "ignore": [],
+}
+
+
+def test_dequant_nvfp4_nibble_order_and_emitted():
+    """Verify NVFP4 dequant matches low-nibble-first E2M1 LUT, 16-wide e4m3 scales, and scalar/per-row globals."""
+    from freetoken.models.qwen4_exp.weight import (
+        _E2M1_LUT,
+        _dequant_emitted,
+        _dequant_nvfp4,
+    )
+
+    # Row 0 covers codes 0..15 (group 0) and 15..0 (group 1); row 1 alternates negative/positive codes.
+    codes = torch.tensor(
+        [
+            list(range(16)) + list(reversed(range(16))),
+            [(i * 7 + 3) % 16 for i in range(32)],
+        ],
+        dtype=torch.uint8,
+    )
+    packed = (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()
+    scale = torch.tensor([[1.5, 0.5], [2.0, 0.25]], dtype=FP8)
+
+    # Scalar global scale
+    g_scalar = torch.tensor([0.25], dtype=torch.float32)
+    got_scalar = _dequant_nvfp4(packed, scale, g_scalar)
+    expected_scalar = (
+        _E2M1_LUT[codes.long()] * scale.float().repeat_interleave(16, dim=-1) * 0.25
+    ).to(torch.bfloat16)
+    assert torch.equal(got_scalar, expected_scalar)
+
+    # Per-row global scale
+    g_row = torch.tensor([0.25, 0.5], dtype=torch.float32)
+    got_row = _dequant_nvfp4(packed, scale, g_row)
+    expected_row = (
+        _E2M1_LUT[codes.long()]
+        * scale.float().repeat_interleave(16, dim=-1)
+        * g_row.view(2, 1)
+    ).to(torch.bfloat16)
+    assert torch.equal(got_row, expected_row)
+
+    # _dequant_emitted also dequantizes NVFP4 dense MTP weights using _dequant_nvfp4
+    emitted = _dequant_emitted(
+        [
+            ("mtp.fc_embedding.weight", packed),
+            ("mtp.fc_embedding.weight_scale", scale),
+            ("mtp.fc_embedding.weight_global", g_row),
+        ]
+    )
+    assert len(emitted) == 1
+    assert emitted[0][0] == "mtp.fc_embedding.weight"
+    assert torch.equal(emitted[0][1], expected_row)
+
+
+@pytest.mark.parametrize("moe_inter", [128, 48])
+@pytest.mark.parametrize("fp8_dense", ["0", "1"])
+def test_compressed_tensors_nvfp4_mtp_loads_and_matches_tp2_parity(
+    tmp_path, monkeypatch, cpu_rope, moe_inter, fp8_dense
+):
+    """ThinkingCap-NVFP4 uses compressed-tensors W4A16 NVFP4 (weight_packed/weight_scale/weight_global_scale)
+    on mtp.layers.0.mlp.experts.* with reciprocal weight_global_scale and bf16 dense mtp.* tensors."""
+    from freetoken.models.qwen4_exp.weight import (
+        _dequant_nvfp4,
+        iter_mtp_expert_pieces,
+    )
+
+    monkeypatch.setenv("FREETOKEN_FP8_DENSE", fp8_dense)
+    ckpt = tmp_path / f"thinkingcap_nvfp4_i{moe_inter}_fp8{fp8_dense}"
+    hf = _hf_dict(quant_cfg=_THINKINGCAP_NVFP4, moe_intermediate_size=moe_inter)
+    _write_mtp_checkpoint(
+        ckpt, hf, expert_mode="per_expert_nvfp4_ct", dense_fp8_block=False
+    )
+
+    hf_obj = cached_load_hf_config(str(ckpt))
+    packed_map = get_model_spec(
+        "Qwen4ExpForConditionalGeneration"
+    ).packed_modules_mapping
+    quant = QuantConfig.from_hf(hf_obj, name_map=NameMap(packed=packed_map))
+    set_quant_config(quant)
+    mc = with_resident_moe(replace(parse_config(hf_obj), quant=quant))
+
+    # TP=1 pieces: weight_global_scale must be inverted (reciprocal -> dequant-side fp32)
+    _set_tp(monkeypatch, 0, 1)
+    tp1_pieces = {}
+    for bank_layer, e0, e1, piece in iter_mtp_expert_pieces(str(ckpt)):
+        assert bank_layer == 0 and e1 == e0 + 1
+        assert piece["gate"].dtype is torch.uint8
+        assert piece["gate_scale"].dtype is FP8
+        assert piece["gate_global"].dtype is torch.float32
+        assert torch.allclose(piece["gate_global"], torch.tensor([[0.25]]))
+        assert torch.allclose(piece["up_global"], torch.tensor([[0.5]]))
+        assert torch.allclose(piece["down_global"], torch.tensor([[0.125]]))
+        tp1_pieces[e0] = piece
+    assert len(tp1_pieces) == 8
+
+    # TP=2 full draft load on CPU: dequantized & sharded into resident bf16 banks per rank
+    drafts = []
+    for rank in range(2):
+        _set_tp(monkeypatch, rank, 2)
+        draft = Qwen4ExpMTPDraft.load(
+            mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16
+        )
+        moe = draft.layers.op_list[0].mlp.experts
+        assert moe._expert_banks["gate_up"].dtype is torch.bfloat16
+        assert moe._expert_banks["down"].dtype is torch.bfloat16
+        assert moe._expert_banks["gate_up"].shape == (8, 2 * (moe_inter // 2), 128)
+        assert moe._expert_banks["down"].shape == (8, 128, moe_inter // 2)
+        drafts.append(draft)
+
+    # Sharded bf16 banks recombine bit-for-bit to the full NVFP4 dequantized weights,
+    # and the TP=2 partial MLP sums match the full expert forward.
+    x = torch.randn(4, 128, dtype=torch.bfloat16)
+    g0, u0 = (
+        drafts[0].layers.op_list[0].mlp.experts._expert_banks["gate_up"].chunk(2, dim=1)
+    )
+    g1, u1 = (
+        drafts[1].layers.op_list[0].mlp.experts._expert_banks["gate_up"].chunk(2, dim=1)
+    )
+    d0 = drafts[0].layers.op_list[0].mlp.experts._expert_banks["down"]
+    d1 = drafts[1].layers.op_list[0].mlp.experts._expert_banks["down"]
+    for e, p in tp1_pieces.items():
+        ref_gate = _dequant_nvfp4(p["gate"][0], p["gate_scale"][0], p["gate_global"][0])
+        ref_up = _dequant_nvfp4(p["up"][0], p["up_scale"][0], p["up_global"][0])
+        ref_down = _dequant_nvfp4(p["down"][0], p["down_scale"][0], p["down_global"][0])
+        assert torch.equal(torch.cat([g0[e], g1[e]], dim=0), ref_gate)
+        assert torch.equal(torch.cat([u0[e], u1[e]], dim=0), ref_up)
+        assert torch.equal(torch.cat([d0[e], d1[e]], dim=1), ref_down)
+
+        y_ref = (torch.nn.functional.silu(x @ ref_gate.T) * (x @ ref_up.T)) @ ref_down.T
+        y_tp = (torch.nn.functional.silu(x @ g0[e].T) * (x @ u0[e].T)) @ d0[e].T + (
+            torch.nn.functional.silu(x @ g1[e].T) * (x @ u1[e].T)
+        ) @ d1[e].T
+        torch.testing.assert_close(y_tp, y_ref, rtol=1e-2, atol=2e-2)
+
+
+def test_modelopt_nvfp4_mtp_preserves_non_reciprocal_globals_and_shards_at_tp2(
+    tmp_path, monkeypatch, cpu_rope
+):
+    """ModelOpt NVFP4 (weight/weight_scale/weight_scale_2/input_scale) stores non-reciprocal globals."""
+    from freetoken.models.qwen4_exp.weight import (
+        _dequant_nvfp4,
+        iter_mtp_expert_pieces,
+    )
+
+    monkeypatch.setenv("FREETOKEN_FP8_DENSE", "0")
+    ckpt = tmp_path / "modelopt_nvfp4_mtp"
+    hf = _hf_dict(quant_cfg=NVIDIA_NVFP4, moe_intermediate_size=128)
+    _write_mtp_checkpoint(
+        ckpt, hf, expert_mode="per_expert_nvfp4_modelopt", dense_fp8_block=False
+    )
+
+    hf_obj = cached_load_hf_config(str(ckpt))
+    packed_map = get_model_spec(
+        "Qwen4ExpForConditionalGeneration"
+    ).packed_modules_mapping
+    quant = QuantConfig.from_hf(hf_obj, name_map=NameMap(packed=packed_map))
+    set_quant_config(quant)
+    mc = with_resident_moe(replace(parse_config(hf_obj), quant=quant))
+
+    _set_tp(monkeypatch, 0, 1)
+    tp1_pieces = {}
+    for bank_layer, e0, e1, piece in iter_mtp_expert_pieces(str(ckpt)):
+        assert bank_layer == 0 and e1 == e0 + 1
+        assert torch.allclose(piece["gate_global"], torch.tensor([[0.25]]))
+        assert torch.allclose(piece["up_global"], torch.tensor([[0.5]]))
+        assert torch.allclose(piece["down_global"], torch.tensor([[0.125]]))
+        assert torch.allclose(piece["gate_input"], torch.tensor([[0.75]]))
+        tp1_pieces[e0] = piece
+    assert len(tp1_pieces) == 8
+
+    drafts = []
+    for rank in range(2):
+        _set_tp(monkeypatch, rank, 2)
+        drafts.append(
+            Qwen4ExpMTPDraft.load(
+                mc, _dummy_target(), str(ckpt), torch.device("cpu"), torch.bfloat16
+            )
+        )
+    g0, u0 = (
+        drafts[0].layers.op_list[0].mlp.experts._expert_banks["gate_up"].chunk(2, dim=1)
+    )
+    g1, u1 = (
+        drafts[1].layers.op_list[0].mlp.experts._expert_banks["gate_up"].chunk(2, dim=1)
+    )
+    d0 = drafts[0].layers.op_list[0].mlp.experts._expert_banks["down"]
+    d1 = drafts[1].layers.op_list[0].mlp.experts._expert_banks["down"]
+    for e, p in tp1_pieces.items():
+        assert torch.equal(
+            torch.cat([g0[e], g1[e]], dim=0),
+            _dequant_nvfp4(p["gate"][0], p["gate_scale"][0], p["gate_global"][0]),
+        )
+        assert torch.equal(
+            torch.cat([u0[e], u1[e]], dim=0),
+            _dequant_nvfp4(p["up"][0], p["up_scale"][0], p["up_global"][0]),
+        )
+        assert torch.equal(
+            torch.cat([d0[e], d1[e]], dim=1),
+            _dequant_nvfp4(p["down"][0], p["down_scale"][0], p["down_global"][0]),
         )

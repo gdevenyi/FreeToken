@@ -864,7 +864,41 @@ def iter_weights(
 _MTP_EXPERTS_PREFIX = "mtp.layers.0.mlp.experts."
 _MTP_EXPERT_RE = re.compile(
     re.escape(_MTP_EXPERTS_PREFIX)
-    + r"(?:(?P<expert>\d+)\.(?P<proj>gate|up|down)_proj\.(?P<kind>weight|weight_scale_inv)|(?P<stacked>gate_up|down)_proj)$"
+    + r"(?:(?P<expert>\d+)\.(?P<proj>gate|up|down)_proj\."
+    + r"(?P<kind>weight|weight_packed|weight_scale_inv|weight_scale|weight_global_scale|weight_scale_2|input_scale|input_global_scale)"
+    + r"|(?P<stacked>gate_up|down)_proj)$"
+)
+_MTP_EXPERT_KIND_SUFFIX = {
+    "weight": "",
+    "weight_packed": "",
+    "weight_scale_inv": "_scale",
+    "weight_scale": "_scale",
+    "weight_global_scale": "_global",
+    "weight_scale_2": "_global",
+    "input_scale": "_input",
+    "input_global_scale": "_input",
+}
+_MTP_RECIPROCAL_KINDS = frozenset({"weight_global_scale", "input_global_scale"})
+_E2M1_LUT = torch.tensor(
+    [
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        3.0,
+        4.0,
+        6.0,
+        -0.0,
+        -0.5,
+        -1.0,
+        -1.5,
+        -2.0,
+        -3.0,
+        -4.0,
+        -6.0,
+    ],
+    dtype=torch.float32,
 )
 
 
@@ -880,6 +914,32 @@ def _dequant_fp8_block(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tenso
         .repeat_interleave(bc, dim=1)[:, :cols]
     )
     return (weight.to(torch.float32) * s).to(torch.bfloat16)
+
+
+def _dequant_nvfp4(
+    packed: torch.Tensor, scale: torch.Tensor, global_scale: torch.Tensor
+) -> torch.Tensor:
+    """Dequantize NVFP4 ``packed [rows, cols // 2]`` uint8 + ``scale [rows, cols // 16]`` e4m3
+    + non-reciprocal ``global_scale`` fp32 (scalar or per-row) to bf16 ``[rows, cols]``."""
+    rows, in_packed = packed.shape
+    cols = in_packed * 2
+    lut = _E2M1_LUT.to(packed.device)
+    nibbles = torch.stack((packed & 0xF, (packed >> 4) & 0xF), dim=-1)
+    vals = lut[nibbles.to(torch.int64)]
+    s = scale.to(torch.float32)
+    g = global_scale.to(torch.float32).reshape(-1)
+    if g.numel() == 1:
+        s = s * float(g.item())
+    else:
+        s = s * g.view(rows, 1)
+    if cols % 16 == 0 and s.shape[-1] == cols // 16:
+        return (
+            (vals.reshape(rows, s.shape[-1], 16) * s.unsqueeze(-1))
+            .reshape(rows, cols)
+            .to(torch.bfloat16)
+        )
+    s_full = s.repeat_interleave(16, dim=-1)[:, :cols]
+    return (vals.reshape(rows, cols) * s_full).to(torch.bfloat16)
 
 
 def _dequant_emitted(
@@ -900,9 +960,16 @@ def _dequant_emitted(
         return [(weight_key, _dequant_fp8_block(w, scale_inv))]
     if f"{base}.weight_scale" in by_name:
         if f"{base}.weight_global" in by_name:
-            raise ValueError(
-                f"{weight_key}: NVFP4 MTP dense projection cannot be TP-dequantized on the fly"
-            )
+            return [
+                (
+                    weight_key,
+                    _dequant_nvfp4(
+                        w,
+                        by_name[f"{base}.weight_scale"],
+                        by_name[f"{base}.weight_global"],
+                    ),
+                )
+            ]
         s = by_name[f"{base}.weight_scale"].to(torch.float32)
         if s.ndim == 1:
             s = s.unsqueeze(1)
@@ -910,26 +977,108 @@ def _dequant_emitted(
     return emitted
 
 
+def _dequant_mtp_fp8_proj(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    if scale.dtype == torch.uint8:
+        from freetoken.kernel.triton.mxfp8_linear import mxfp8_dequant
+
+        return mxfp8_dequant(weight, scale, dtype=torch.bfloat16)
+    if scale.ndim == 2:
+        return _dequant_fp8_block(weight, scale)
+    s = scale.to(torch.float32)
+    if s.ndim == 1:
+        s = s.unsqueeze(1)
+    return (weight.to(torch.float32) * s).to(torch.bfloat16)
+
+
 def _shard_mtp_expert_pieces(pieces, rank: int, world: int):
     for bank_layer, e0, e1, piece in pieces:
         if "gate_up" in piece:
             gate, up = piece["gate_up"].chunk(2, dim=1)
             down = piece["down"]
+        elif "gate_global" in piece:
+            gate_p, up_p, down_p = piece["gate"], piece["up"], piece["down"]
+            local_i = div_even(gate_p.shape[1], world)
+            lo, hi = rank * local_i, (rank + 1) * local_i
+            if local_i % 16 == 0:
+                gate_s = torch.stack(
+                    [
+                        _dequant_nvfp4(
+                            w[lo:hi],
+                            s[lo:hi],
+                            g.reshape(-1)[lo:hi] if g.numel() > 1 else g,
+                        )
+                        for w, s, g in zip(
+                            gate_p, piece["gate_scale"], piece["gate_global"]
+                        )
+                    ]
+                )
+                up_s = torch.stack(
+                    [
+                        _dequant_nvfp4(
+                            w[lo:hi],
+                            s[lo:hi],
+                            g.reshape(-1)[lo:hi] if g.numel() > 1 else g,
+                        )
+                        for w, s, g in zip(up_p, piece["up_scale"], piece["up_global"])
+                    ]
+                )
+                down_s = torch.stack(
+                    [
+                        _dequant_nvfp4(
+                            w[:, lo // 2 : hi // 2], s[:, lo // 16 : hi // 16], g
+                        )
+                        for w, s, g in zip(
+                            down_p, piece["down_scale"], piece["down_global"]
+                        )
+                    ]
+                )
+                yield (
+                    bank_layer,
+                    e0,
+                    e1,
+                    {
+                        "gate_up": torch.cat([gate_s, up_s], dim=1).contiguous(),
+                        "down": down_s.contiguous(),
+                    },
+                )
+                continue
+            gate = torch.stack(
+                [
+                    _dequant_nvfp4(w, s, g)
+                    for w, s, g in zip(
+                        gate_p, piece["gate_scale"], piece["gate_global"]
+                    )
+                ]
+            )
+            up = torch.stack(
+                [
+                    _dequant_nvfp4(w, s, g)
+                    for w, s, g in zip(up_p, piece["up_scale"], piece["up_global"])
+                ]
+            )
+            down = torch.stack(
+                [
+                    _dequant_nvfp4(w, s, g)
+                    for w, s, g in zip(
+                        down_p, piece["down_scale"], piece["down_global"]
+                    )
+                ]
+            )
         else:
             gate, up, down = piece["gate"], piece["up"], piece["down"]
             if "gate_scale" in piece:
                 gate = torch.stack(
                     [
-                        _dequant_fp8_block(w, s)
+                        _dequant_mtp_fp8_proj(w, s)
                         for w, s in zip(gate, piece["gate_scale"])
                     ]
                 )
                 up = torch.stack(
-                    [_dequant_fp8_block(w, s) for w, s in zip(up, piece["up_scale"])]
+                    [_dequant_mtp_fp8_proj(w, s) for w, s in zip(up, piece["up_scale"])]
                 )
                 down = torch.stack(
                     [
-                        _dequant_fp8_block(w, s)
+                        _dequant_mtp_fp8_proj(w, s)
                         for w, s in zip(down, piece["down_scale"])
                     ]
                 )
@@ -1008,8 +1157,13 @@ def iter_mtp_weights(
 
 
 def iter_mtp_expert_pieces(model_path: str):
-    """The MTP head's routed experts: the stacked bf16 pair, or per-expert projections with their block-fp8 scales."""
+    """The MTP head's routed experts: stacked bf16 pair, block/channel/MX FP8, or NVFP4
+    (compressed-tensors ``weight_packed``/``weight_scale``/``weight_global_scale`` or
+    ModelOpt ``weight``/``weight_scale``/``weight_scale_2``)."""
     from freetoken.moe.expert_pieces import iter_extra_layer_expert_pieces
+
+    reciprocal_roles: set[str] = set()
+    scale_roles: set[str] = set()
 
     def locate(name: str):
         m = _MTP_EXPERT_RE.match(name)
@@ -1017,11 +1171,34 @@ def iter_mtp_expert_pieces(model_path: str):
             return None
         if m["stacked"]:
             return None, m["stacked"]
-        return int(m["expert"]), m["proj"] + (
-            "_scale" if m["kind"] == "weight_scale_inv" else ""
-        )
+        kind = m["kind"]
+        role = m["proj"] + _MTP_EXPERT_KIND_SUFFIX[kind]
+        if kind in _MTP_RECIPROCAL_KINDS:
+            reciprocal_roles.add(role)
+        if role.endswith(("_global", "_input")):
+            scale_roles.add(role)
+        return int(m["expert"]), role
 
     pieces = iter_extra_layer_expert_pieces(model_path, _MTP_EXPERTS_PREFIX, locate)
+    if scale_roles:
+
+        def _normalize_scales(src):
+            for bank_layer, e0, e1, piece in src:
+                yield (
+                    bank_layer,
+                    e0,
+                    e1,
+                    {
+                        r: (
+                            1.0 / t.to(torch.float32)
+                            if r in reciprocal_roles
+                            else (t.to(torch.float32) if r in scale_roles else t)
+                        )
+                        for r, t in piece.items()
+                    },
+                )
+
+        pieces = _normalize_scales(pieces)
     tp = get_tp_info()
     if tp.size > 1:
         return _shard_mtp_expert_pieces(pieces, tp.rank, tp.size)
